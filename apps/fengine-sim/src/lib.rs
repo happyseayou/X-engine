@@ -11,9 +11,9 @@ use std::{
     time::{Duration, Instant},
     time::{SystemTime, UNIX_EPOCH},
 };
-use xengine_config::{parse_mac, SimulatorConfig, SimulatorPattern};
+use xengine_config::{parse_mac, SimulatorConfig, SimulatorPattern, TransportBackend};
 use xengine_protocol::{Stage1Header, PAYLOAD_BYTES};
-use xengine_xdp::packet::{build_wire_packet, WireSpec};
+use xengine_xdp::packet::{build_wire_packet, write_wire_packet, WireSpec};
 
 #[derive(Debug, Default, Clone)]
 pub struct GeneratorStats {
@@ -31,6 +31,7 @@ pub struct Generator {
     spectrum: u64,
     cursor: usize,
     packet_ordinal: u64,
+    unix_sec: u64,
     payload_cycle: Vec<Vec<u8>>,
     rng: SmallRng,
     reorder: VecDeque<Vec<u8>>,
@@ -46,6 +47,10 @@ impl Generator {
             SimulatorPattern::Random { seed } => seed,
             _ => 0x2701_2026,
         };
+        let unix_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let mut this = Self {
             config,
             source_mac,
@@ -53,6 +58,7 @@ impl Generator {
             spectrum: 0,
             cursor: 0,
             packet_ordinal: 0,
+            unix_sec,
             payload_cycle: Vec::new(),
             rng: SmallRng::seed_from_u64(seed),
             reorder: VecDeque::new(),
@@ -85,13 +91,18 @@ impl Generator {
             block,
             self.spectrum.saturating_sub((self.cursor == 0) as u64),
         );
-        header.tx_time_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
+        header.sample0 = header
+            .sample0
+            .saturating_add(self.config.t510.epoch_sample0);
+        header.epoch_mode = self.config.t510.epoch_mode;
+        header.scale_id = self.config.t510.scale_id;
+        header.fft_shift = self.config.t510.fft_shift;
+        header.spec_sample_rate_hz = self.config.t510.spec_sample_rate_hz;
+        header.pps_count = header.sample0 / 245_760_000;
+        header.unix_sec = self.unix_sec.saturating_add(header.pps_count);
         let payload_slot = (header.sample0 / xengine_protocol::SAMPLE0_STRIDE_RAW as u64) as usize
             % self.payload_cycle.len();
-        let source_port = 44_000 + board * 16 + block;
+        let source_port = header.source_port();
         let mut packet = build_wire_packet(&WireSpec {
             source_mac: self.source_mac,
             destination_mac: self.destination_mac,
@@ -128,6 +139,54 @@ impl Generator {
         Ok(Some(packet))
     }
 
+    /// Allocation-free full-rate packet generation. Impairments intentionally
+    /// remain on `next_wire_packet`, where owning/reordering frames is needed.
+    pub fn next_wire_packet_into(&mut self, packet: &mut [u8]) -> Result<()> {
+        if !self.config.pacing.full_rate {
+            bail!("allocation-free generator is reserved for full-rate mode");
+        }
+        let block_count = self.config.blocks.len();
+        let board_count = self.config.board_ids.len();
+        let board_slot = self.cursor / block_count;
+        let block_slot = self.cursor % block_count;
+        let board = self.config.board_ids[board_slot];
+        let block = self.config.blocks[block_slot];
+        self.packet_ordinal += 1;
+        self.cursor += 1;
+        if self.cursor == block_count * board_count {
+            self.cursor = 0;
+            self.spectrum += 1;
+        }
+        let spectrum = self.spectrum.saturating_sub((self.cursor == 0) as u64);
+        let mut header = Stage1Header::new(board, block, spectrum);
+        header.sample0 = header
+            .sample0
+            .saturating_add(self.config.t510.epoch_sample0);
+        header.epoch_mode = self.config.t510.epoch_mode;
+        header.scale_id = self.config.t510.scale_id;
+        header.fft_shift = self.config.t510.fft_shift;
+        header.spec_sample_rate_hz = self.config.t510.spec_sample_rate_hz;
+        header.pps_count = header.sample0 / 245_760_000;
+        header.unix_sec = self.unix_sec.saturating_add(header.pps_count);
+        let payload_slot = (header.sample0 / xengine_protocol::SAMPLE0_STRIDE_RAW as u64) as usize
+            % self.payload_cycle.len();
+        write_wire_packet(
+            packet,
+            &WireSpec {
+                source_mac: self.source_mac,
+                destination_mac: self.destination_mac,
+                source_ip: self.config.source_ip,
+                destination_ip: self.config.destination_ip,
+                source_port: header.source_port(),
+                destination_port: header.destination_port(),
+                header,
+                payload: &self.payload_cycle[payload_slot],
+            },
+        )?;
+        self.stats.generated += 1;
+        Ok(())
+    }
+
     pub fn packets_per_second(&self) -> u64 {
         u64::from(self.config.pacing.spectrum_rate_hz)
             * self.config.blocks.len() as u64
@@ -135,7 +194,14 @@ impl Generator {
     }
     pub fn target_bits_per_second(&self) -> f64 {
         self.packets_per_second() as f64
-            * xengine_xdp::packet::WIRE_PACKET_BYTES as f64
+            * xengine_xdp::packet::WIRE_ON_MEDIUM_BYTES as f64
+            * 8.0
+            * self.config.pacing.rate_scale
+    }
+
+    pub fn udp_payload_bits_per_second(&self) -> f64 {
+        self.packets_per_second() as f64
+            * xengine_protocol::UDP_PAYLOAD_BYTES as f64
             * 8.0
             * self.config.pacing.rate_scale
     }
@@ -185,8 +251,8 @@ pub fn validate_generated_packet(config: SimulatorConfig) -> Result<()> {
     let mut generator = Generator::new(config)?;
     for _ in 0..1024 {
         if let Some(wire) = generator.next_wire_packet()? {
-            let (port, data) = xengine_xdp::packet::udp_payload(&wire)?;
-            xengine_protocol::Stage1Header::validate_datagram(data, port)?;
+            let (source, destination, data) = xengine_xdp::packet::udp_payload(&wire)?;
+            xengine_protocol::Stage1Header::validate_datagram(data, source, destination)?;
             return Ok(());
         }
     }
@@ -199,6 +265,18 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();
     ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))?;
+    if let Some(start_ns) = config.pacing.start_unix_ns {
+        loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            if now >= start_ns {
+                break;
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
     let mut workers = Vec::new();
     for (worker_index, &queue) in config.tx_queues.iter().enumerate() {
         let mut worker_config = config.clone();
@@ -220,26 +298,70 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                     if let Some(&cpu) = worker_config.cpu_affinity.get(worker_index) {
                         pin_current_thread(cpu)?;
                     }
-                    let mut socket = xengine_xdp::socket::AfXdpSocket::bind(
-                        &worker_config.interface,
-                        queue,
-                        &worker_config.xdp,
-                        false,
-                        true,
-                    )?;
+                    enum TxSocket {
+                        AfXdp(Box<xengine_xdp::socket::AfXdpSocket>),
+                        PacketMmap(xengine_xdp::packet_mmap::PacketMmapTx),
+                    }
+                    let mut socket = match worker_config.transport.backend {
+                        TransportBackend::AfXdp => {
+                            TxSocket::AfXdp(Box::new(xengine_xdp::socket::AfXdpSocket::bind(
+                                &worker_config.interface,
+                                queue,
+                                &worker_config.xdp,
+                                false,
+                                true,
+                            )?))
+                        }
+                        TransportBackend::PacketMmap => {
+                            let workers = worker_config.transport.worker_count.max(1);
+                            let total = worker_config.transport.ring_mb * 1024 * 1024;
+                            let block = worker_config.transport.block_mb * 1024 * 1024;
+                            let per_worker = (total / workers).max(block);
+                            TxSocket::PacketMmap(xengine_xdp::packet_mmap::PacketMmapTx::open(
+                                &worker_config.interface,
+                                xengine_xdp::packet_mmap::PacketMmapOptions {
+                                    ring_bytes: per_worker - per_worker % block,
+                                    block_bytes: block,
+                                    frame_bytes: worker_config.transport.frame_kb * 1024,
+                                    batch_size: worker_config.transport.batch_size,
+                                    poll_timeout_ms: 10,
+                                },
+                                worker_config.pacing.burst_packets,
+                            )?)
+                        }
+                    };
                     let mut generator = Generator::new(worker_config.clone())?;
+                    let mut full_rate_packet = vec![0u8; xengine_xdp::packet::WIRE_PACKET_BYTES];
                     let start = Instant::now();
                     let mut emitted = 0u64;
                     while running.load(Ordering::Relaxed) {
-                        if let Some(packet) = generator.next_wire_packet()? {
+                        if worker_config
+                            .pacing
+                            .spectra_limit
+                            .is_some_and(|limit| generator.spectrum >= limit)
+                        {
+                            break;
+                        }
+                        let owned_packet;
+                        let packet = if worker_config.pacing.full_rate {
+                            generator.next_wire_packet_into(&mut full_rate_packet)?;
+                            Some(full_rate_packet.as_slice())
+                        } else {
+                            owned_packet = generator.next_wire_packet()?;
+                            owned_packet.as_deref()
+                        };
+                        if let Some(packet) = packet {
                             let mut stalls = 0u64;
-                            while !socket.send(&packet)? {
+                            let sent = |socket: &mut TxSocket, packet: &[u8]| -> Result<bool> {
+                                match socket {
+                                    TxSocket::AfXdp(socket) => socket.send(packet),
+                                    TxSocket::PacketMmap(socket) => socket.send(packet),
+                                }
+                            };
+                            while !sent(&mut socket, packet)? {
                                 stalls += 1;
                                 if stalls == 1_000_000 {
-                                    bail!(
-                                        "AF_XDP TX queue {queue} stalled after {stalls} retries: {:?}",
-                                        socket.tx_debug_state()
-                                    );
+                                    bail!("TX worker {queue} stalled after {stalls} retries");
                                 }
                                 if !running.load(Ordering::Relaxed) {
                                     break;
@@ -247,8 +369,8 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                                 std::hint::spin_loop();
                             }
                             emitted += 1;
-                            if !worker_config.pacing.full_rate
-                                || worker_config.pacing.rate_scale < 1.0
+                            if emitted
+                                .is_multiple_of(worker_config.pacing.burst_packets.max(1) as u64)
                             {
                                 let target = Duration::from_secs_f64(
                                     emitted as f64
@@ -308,6 +430,8 @@ mod tests {
             board_ids: vec![0, 1],
             tx_queues: vec![0],
             cpu_affinity: vec![],
+            transport: TransportConfig::default(),
+            t510: T510SimulatorHeaderConfig::default(),
             xdp: XdpConfig {
                 mode: XdpMode::ZeroCopy,
                 frame_size: 4096,
@@ -321,6 +445,8 @@ mod tests {
                 rate_scale: 1.,
                 burst_packets: 64,
                 full_rate: false,
+                start_unix_ns: None,
+                spectra_limit: None,
             },
             impairments: Default::default(),
         }
@@ -331,9 +457,27 @@ mod tests {
         let mut frames = vec![];
         for _ in 0..8 {
             let w = g.next_wire_packet().unwrap().unwrap();
-            let (p, d) = xengine_xdp::packet::udp_payload(&w).unwrap();
-            frames.push(Stage1Header::validate_datagram(d, p).unwrap().0.frame_id);
+            let (source, destination, data) = xengine_xdp::packet::udp_payload(&w).unwrap();
+            frames.push(
+                Stage1Header::validate_datagram(data, source, destination)
+                    .unwrap()
+                    .0
+                    .frame_id,
+            );
         }
         assert_eq!(frames, &[8, 9, 8, 9, 24, 25, 24, 25]);
+    }
+
+    #[test]
+    fn full_rate_generator_reuses_caller_buffer() {
+        let mut config = config();
+        config.pacing.full_rate = true;
+        let mut generator = Generator::new(config).unwrap();
+        let mut wire = vec![0u8; xengine_xdp::packet::WIRE_PACKET_BYTES];
+        generator.next_wire_packet_into(&mut wire).unwrap();
+        let (source, destination, datagram) = xengine_xdp::packet::udp_payload(&wire).unwrap();
+        let (header, _) = Stage1Header::validate_datagram(datagram, source, destination).unwrap();
+        assert_eq!(header.block_index, 8);
+        assert_eq!(header.board_id, 0);
     }
 }

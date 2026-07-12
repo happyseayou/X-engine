@@ -1,33 +1,45 @@
 # X-engine
 
-Stage 2 implementation of the distributed, frequency-sharded X-engine described
+Stage 3 implementation of the distributed, frequency-sharded X-engine described
 in `reports/docs/stage27j_distributed_xengine_architecture_v0_2.html`.
 
-The workspace contains the temporary Stage 27j protocol, an out-of-order packet
-assembler, CPU reference and CUDA correlators, an AF_XDP multi-buffer transport,
-MPI orchestration, collective Parallel-HDF5 output, gRPC control, Prometheus
-metrics, a 10 Hz telemetry service, a standalone Web monitor, and an F-engine
-traffic simulator.
+The workspace contains a strict T510 Stage 27j protocol, out-of-order packet
+assemblers, CUDA correlation, MPI orchestration, collective Parallel-HDF5,
+gRPC control, Prometheus metrics, 10 Hz telemetry, a Web monitor and an
+F-engine traffic simulator. The T510 v2 128-byte SPEC header is pinned to
+F-engine commit `3db07526e04b60dfee00a07421dea8942e7268b1`.
 
-Validate with `scripts/build_and_test_stage2.sh`. Run the two-rank functional
-MPI-IO probe with `scripts/run_mpi_selftest_two_nodes.sh`. The science process and
-monitor have separate launchers; the monitor never joins `MPI_COMM_WORLD`.
+The Stage 3 production transport is TPACKET_V3/PACKET_FANOUT on receive and a
+PACKET_TX_RING simulator. Each Spark node sends four logical boards and eight
+frequency blocks to the other node: 960,000 packets/s, 63.898 Gbps T510 UDP
+payload and 64.404 Gbps on-medium wire rate in each direction. AF_XDP remains
+available for Stage 2 regression and low-rate diagnosis.
 
-For separate lifecycle control from spark-1, use
-`scripts/start_xengine_oneclick.sh` for monitor + MPI X-engine only, then
-`scripts/start_fengine_sim_oneclick.sh` for the two simulators. The simulator
-script defaults to `rate_scale=0.01` (about 10x the previous test rate) and
-`--rate-scale` can raise it further below full rate. The older
-`scripts/start_stage2_oneclick.sh` still starts all components together.
-The NIC must have at least 8 combined queues: X-engine uses RX 0..3 and the
-simulator uses TX 4..7. Its RSS indirection table must still target only RX
-0..3, otherwise XDP passes simulator packets that arrive on 4..7.
-If AF_XDP bind reports `Operation not supported` with the production zero-copy
-configuration, use `--xdp-copy` for a functional low-rate validation run.
-If the kernel rejects BPF/AF_XDP with `Operation not permitted`, run
-`scripts/install_stage2_capabilities.sh` once on each node and set
-`XENGINE_BIN=/usr/local/lib/xengine-stage2/xengine` and
-`FENGINE_SIM_BIN=/usr/local/lib/xengine-stage2/fengine-sim` when launching.
+Validate code and GPU capacity with:
 
-This stage still does not authorize an XDP attach or full-rate traffic on the
-management/NFS interface. See `reports/stage2_mpi_parallel_hdf5_monitor.md`.
+```bash
+scripts/build_and_test_stage3.sh
+```
+
+Install local capability binaries on both nodes with
+`scripts/install_stage3_capabilities.sh`. The destructive full-rate run is
+guarded and must only be used in a maintenance window:
+
+```bash
+export I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes
+scripts/run_stage3_acceptance.sh
+```
+
+This executes 1%, 10%, 25%, 50%, 75% ramps followed by an exact 600-second
+full-rate run. Node tuning, firewall rules and CPU governors are restored after
+every run. Unknown pre-existing XDP programs are never detached.
+
+See `reports/stage3_fullrate_closed_loop.md` for implemented gates and the
+current distinction between offline validation and hardware acceptance.
+
+## Stage 2 compatibility
+
+The previous baseline is tagged `stage2`. Its configs and launchers remain in
+place. Validate it with `scripts/build_and_test_stage2.sh`; run its MPI-IO probe
+with `scripts/run_mpi_selftest_two_nodes.sh`. The Stage 2 AF_XDP launchers remain
+limited to low-rate functional diagnosis on the management/NFS interface.

@@ -198,8 +198,14 @@ pub struct Metrics {
     pub duplicate_packets: IntCounter,
     pub late_packets: IntCounter,
     pub assembly_queue_depth: IntGauge,
+    pub assembly_queue_high_water: IntGauge,
+    pub packet_mmap_drops: IntGauge,
+    pub packet_mmap_freeze_queue: IntGauge,
+    pub sequence_gaps: IntCounter,
+    pub processing_lag_spectra: IntGauge,
     pub gpu_batches: IntCounter,
     pub gpu_errors: IntCounter,
+    pub gpu_batch_latency_us: IntGauge,
     pub completed_integrations: IntCounter,
     pub writer_bytes: IntCounter,
     pub writer_errors: IntCounter,
@@ -208,6 +214,7 @@ pub struct Metrics {
     pub mpi_collective_latency_us: IntGauge,
     pub mpi_collective_mode: IntGauge,
     pub hdf5_window_slot: IntGauge,
+    pub hdf5_throughput_mib_s_x1000: IntGauge,
 }
 impl Metrics {
     pub fn new() -> Result<Self> {
@@ -223,7 +230,7 @@ impl Metrics {
             accepted_packets: metric!(
                 IntCounter,
                 "xengine_packets_accepted_total",
-                "Accepted Stage 1 packets"
+                "Accepted strict T510 Stage 27j SPEC packets"
             ),
             invalid_packets: metric!(
                 IntCounter,
@@ -241,8 +248,38 @@ impl Metrics {
                 "xengine_assembly_queue_depth",
                 "Assembler queue depth"
             ),
+            assembly_queue_high_water: metric!(
+                IntGauge,
+                "xengine_assembly_queue_high_water",
+                "Assembler-to-GPU queue high-water mark"
+            ),
+            packet_mmap_drops: metric!(
+                IntGauge,
+                "xengine_packet_mmap_drops",
+                "Latest PACKET_MMAP kernel drop delta"
+            ),
+            packet_mmap_freeze_queue: metric!(
+                IntGauge,
+                "xengine_packet_mmap_freeze_queue",
+                "Latest PACKET_MMAP freeze queue delta"
+            ),
+            sequence_gaps: metric!(
+                IntCounter,
+                "xengine_sequence_gaps_total",
+                "T510 per-board/block sequence or sample0 gaps"
+            ),
+            processing_lag_spectra: metric!(
+                IntGauge,
+                "xengine_processing_lag_spectra",
+                "Received minus GPU-completed spectrum index"
+            ),
             gpu_batches: metric!(IntCounter, "xengine_gpu_batches_total", "GPU batches"),
             gpu_errors: metric!(IntCounter, "xengine_gpu_errors_total", "GPU errors"),
+            gpu_batch_latency_us: metric!(
+                IntGauge,
+                "xengine_gpu_batch_latency_us",
+                "Latest host staging plus CUDA batch latency"
+            ),
             completed_integrations: metric!(
                 IntCounter,
                 "xengine_integrations_completed_total",
@@ -274,6 +311,11 @@ impl Metrics {
                 IntGauge,
                 "xengine_hdf5_window_slot",
                 "Current slot in the 60 second window"
+            ),
+            hdf5_throughput_mib_s_x1000: metric!(
+                IntGauge,
+                "xengine_hdf5_throughput_mib_s_x1000",
+                "Latest HDF5 payload throughput in MiB/s multiplied by 1000"
             ),
             registry,
         })

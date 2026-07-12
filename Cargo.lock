@@ -2078,6 +2078,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xengine-gpu-soak"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "xengine-gpu",
+]
+
+[[package]]
 name = "xengine-monitor"
 version = "0.1.0"
 dependencies = [
@@ -2133,6 +2142,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "xengine-core",
+]
+
+[[package]]
+name = "xengine-packet-mmap-selftest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "xengine-config",
+ "xengine-protocol",
+ "xengine-xdp",
 ]
 
 [[package]]

@@ -33,8 +33,9 @@ fn main() -> Result<()> {
         let mut generator = Generator::new(config.clone())?;
         validate_generated_packet(config)?;
         println!(
-            "dry-run valid: {:.3} Gbps, {} packets/s",
+            "dry-run valid: {:.3} Gbps wire, {:.3} Gbps T510 UDP payload, {} packets/s",
             generator.target_bits_per_second() / 1e9,
+            generator.udp_payload_bits_per_second() / 1e9,
             generator.packets_per_second()
         );
         let _ = generator.next_wire_packet()?;

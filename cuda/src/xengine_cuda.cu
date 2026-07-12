@@ -1,7 +1,7 @@
 #include "xengine_cuda.h"
 #include <cuda_runtime.h>
 #include <cstdio>
-#include <cstring>
+#include <new>
 
 namespace {
 __device__ void baseline_pair(uint32_t k, uint32_t n, uint32_t &i, uint32_t &j) {
@@ -41,45 +41,113 @@ __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float
         sum_i += ai * br - ar * bi;
         ++count;
     }
-    out[(size_t)cell * 2] += (double)sum_r;
-    out[(size_t)cell * 2 + 1] += (double)sum_i;
-    counts[cell] += count;
+    out[(size_t)cell * 2] = (double)sum_r;
+    out[(size_t)cell * 2 + 1] = (double)sum_i;
+    counts[cell] = count;
 }
+
+struct Context {
+    uint32_t max_spectra;
+    uint32_t channels;
+    uint32_t inputs;
+    size_t cells;
+    int16_t *iq = nullptr;
+    uint8_t *valid = nullptr;
+    float *phasors = nullptr;
+    double *visibility = nullptr;
+    uint64_t *counts = nullptr;
+    cudaStream_t stream = nullptr;
+};
 
 int fail(cudaError_t code, char *error, size_t capacity, const char *where) {
     if (error && capacity) std::snprintf(error, capacity, "%s: %s", where, cudaGetErrorString(code));
     return (int)code;
 }
+
+void release(Context *ctx) {
+    if (!ctx) return;
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    cudaFree(ctx->iq);
+    cudaFree(ctx->valid);
+    cudaFree(ctx->phasors);
+    cudaFree(ctx->visibility);
+    cudaFree(ctx->counts);
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    delete ctx;
+}
+}
+
+extern "C" void *xengine_cuda_create(uint32_t max_spectra, uint32_t channels, uint32_t inputs,
+                                      char *error, size_t error_capacity) {
+    if (!max_spectra || !channels || !inputs) return nullptr;
+    Context *ctx = new (std::nothrow) Context();
+    if (!ctx) return nullptr;
+    ctx->max_spectra = max_spectra;
+    ctx->channels = channels;
+    ctx->inputs = inputs;
+    ctx->cells = (size_t)channels * inputs * (inputs + 1) / 2;
+    cudaError_t rc;
+#define CREATE_TRY(call) do { rc = (call); if (rc != cudaSuccess) { fail(rc,error,error_capacity,#call); release(ctx); return nullptr; } } while (0)
+    CREATE_TRY(cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking));
+    CREATE_TRY(cudaMalloc(&ctx->iq, (size_t)max_spectra * channels * inputs * 2 * sizeof(int16_t)));
+    CREATE_TRY(cudaMalloc(&ctx->valid, (size_t)max_spectra * inputs));
+    CREATE_TRY(cudaMalloc(&ctx->phasors, (size_t)channels * inputs * 2 * sizeof(float)));
+    CREATE_TRY(cudaMalloc(&ctx->visibility, ctx->cells * 2 * sizeof(double)));
+    CREATE_TRY(cudaMalloc(&ctx->counts, ctx->cells * sizeof(uint64_t)));
+#undef CREATE_TRY
+    return ctx;
+}
+
+extern "C" int xengine_cuda_correlate_persistent(void *opaque, const int16_t *iq,
+    const uint8_t *input_valid, const float *phasors, uint32_t spectra,
+    double *visibility_sum, uint64_t *valid_count, char *error, size_t error_capacity) {
+    Context *ctx = static_cast<Context *>(opaque);
+    if (!ctx || !iq || !input_valid || !visibility_sum || !valid_count || !spectra || spectra > ctx->max_spectra) return -1;
+    const size_t iq_bytes = (size_t)spectra * ctx->channels * ctx->inputs * 2 * sizeof(int16_t);
+    const size_t valid_bytes = (size_t)spectra * ctx->inputs;
+    const size_t phasor_bytes = (size_t)ctx->channels * ctx->inputs * 2 * sizeof(float);
+    cudaError_t rc;
+#define RUN_TRY(call) do { rc = (call); if (rc != cudaSuccess) return fail(rc,error,error_capacity,#call); } while (0)
+    RUN_TRY(cudaMemcpyAsync(ctx->iq, iq, iq_bytes, cudaMemcpyHostToDevice, ctx->stream));
+    RUN_TRY(cudaMemcpyAsync(ctx->valid, input_valid, valid_bytes, cudaMemcpyHostToDevice, ctx->stream));
+    const float *device_phasors = nullptr;
+    if (phasors) {
+        RUN_TRY(cudaMemcpyAsync(ctx->phasors, phasors, phasor_bytes, cudaMemcpyHostToDevice, ctx->stream));
+        device_phasors = ctx->phasors;
+    }
+    cmac_kernel<<<(ctx->cells + 255) / 256, 256, 0, ctx->stream>>>(
+        ctx->iq, ctx->valid, device_phasors, spectra, ctx->channels, ctx->inputs,
+        ctx->visibility, ctx->counts);
+    RUN_TRY(cudaGetLastError());
+    RUN_TRY(cudaMemcpyAsync(visibility_sum, ctx->visibility, ctx->cells * 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream));
+    RUN_TRY(cudaMemcpyAsync(valid_count, ctx->counts, ctx->cells * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream));
+    RUN_TRY(cudaStreamSynchronize(ctx->stream));
+#undef RUN_TRY
+    return 0;
+}
+
+extern "C" void xengine_cuda_destroy(void *context) {
+    release(static_cast<Context *>(context));
+}
+
+extern "C" int xengine_cuda_host_register(void *pointer, size_t bytes,
+    char *error, size_t error_capacity) {
+    if (!pointer || !bytes) return -1;
+    cudaError_t rc = cudaHostRegister(pointer, bytes, cudaHostRegisterPortable);
+    return rc == cudaSuccess ? 0 : fail(rc, error, error_capacity, "cudaHostRegister");
+}
+
+extern "C" void xengine_cuda_host_unregister(void *pointer) {
+    if (pointer) cudaHostUnregister(pointer);
 }
 
 extern "C" int xengine_cuda_correlate(const int16_t *iq, const uint8_t *input_valid,
     const float *phasors, uint32_t spectra, uint32_t channels, uint32_t inputs,
     double *visibility_sum, uint64_t *valid_count, char *error, size_t error_capacity) {
-    if (!iq || !input_valid || !visibility_sum || !valid_count || !spectra || !channels || !inputs) return -1;
-    const size_t iq_bytes = (size_t)spectra * channels * inputs * 2 * sizeof(int16_t);
-    const size_t valid_bytes = (size_t)spectra * inputs;
-    const size_t phasor_bytes = (size_t)channels * inputs * 2 * sizeof(float);
-    const size_t cells = (size_t)channels * inputs * (inputs + 1) / 2;
-    int16_t *d_iq = nullptr; uint8_t *d_valid = nullptr; float *d_phasors = nullptr;
-    double *d_vis = nullptr; uint64_t *d_count = nullptr;
-    cudaError_t rc;
-#define CUDA_TRY(call) do { rc = (call); if (rc != cudaSuccess) { int result = fail(rc,error,error_capacity,#call); goto cleanup; } } while (0)
-    CUDA_TRY(cudaMalloc(&d_iq, iq_bytes));
-    CUDA_TRY(cudaMalloc(&d_valid, valid_bytes));
-    CUDA_TRY(cudaMalloc(&d_vis, cells * 2 * sizeof(double)));
-    CUDA_TRY(cudaMalloc(&d_count, cells * sizeof(uint64_t)));
-    CUDA_TRY(cudaMemcpy(d_iq, iq, iq_bytes, cudaMemcpyHostToDevice));
-    CUDA_TRY(cudaMemcpy(d_valid, input_valid, valid_bytes, cudaMemcpyHostToDevice));
-    CUDA_TRY(cudaMemcpy(d_vis, visibility_sum, cells * 2 * sizeof(double), cudaMemcpyHostToDevice));
-    CUDA_TRY(cudaMemcpy(d_count, valid_count, cells * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    if (phasors) { CUDA_TRY(cudaMalloc(&d_phasors, phasor_bytes)); CUDA_TRY(cudaMemcpy(d_phasors, phasors, phasor_bytes, cudaMemcpyHostToDevice)); }
-    cmac_kernel<<<(cells + 255) / 256, 256>>>(d_iq,d_valid,d_phasors,spectra,channels,inputs,d_vis,d_count);
-    CUDA_TRY(cudaGetLastError()); CUDA_TRY(cudaDeviceSynchronize());
-    CUDA_TRY(cudaMemcpy(visibility_sum,d_vis,cells*2*sizeof(double),cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(valid_count,d_count,cells*sizeof(uint64_t),cudaMemcpyDeviceToHost));
-    rc = cudaSuccess;
-cleanup:
-    cudaFree(d_iq); cudaFree(d_valid); cudaFree(d_phasors); cudaFree(d_vis); cudaFree(d_count);
-    return rc == cudaSuccess ? 0 : (int)rc;
-#undef CUDA_TRY
+    void *context = xengine_cuda_create(spectra, channels, inputs, error, error_capacity);
+    if (!context) return -1;
+    int result = xengine_cuda_correlate_persistent(context, iq, input_valid, phasors, spectra,
+                                                    visibility_sum, valid_count, error, error_capacity);
+    xengine_cuda_destroy(context);
+    return result;
 }

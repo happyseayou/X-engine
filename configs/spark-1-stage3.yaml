@@ -1,0 +1,39 @@
+schema_version: 2
+instance_id: spark-1
+interface: enp1s0f0np0
+bind_ip: 192.168.99.120
+owned_blocks: [0, 1, 2, 3, 4, 5, 6, 7]
+active_boards: [0, 1, 2, 3]
+rx_queues: [0, 1, 2, 3]
+cpu_affinity: [0, 1, 2, 3, 4, 5, 6, 7]
+transport:
+  backend: packet-mmap
+  worker_count: 8
+  fanout_group: 637
+  ring_mb: 1024
+  block_mb: 4
+  frame_kb: 16
+  batch_size: 8192
+  integration_deadline_ms: 100
+xdp:
+  mode: zero-copy
+  frame_size: 4096
+  umem_frames: 16384
+  ring_size: 4096
+  require_multi_buffer_segments: 3
+assembly:
+  reorder_depth_frames: 256
+  timeout_ms: 5
+  gpu_batch_frames: 256
+  queue_capacity: 65536
+gpu:
+  device: 0
+  enabled: true
+  phase_table_path: null
+output:
+  directory: /home/xieyangfan/xengine-data/stage3
+  writer_queue_capacity: 8
+control:
+  grpc_listen: "0.0.0.0:50051"
+  metrics_listen: "0.0.0.0:9100"
+  telemetry_listen: "0.0.0.0:50052"

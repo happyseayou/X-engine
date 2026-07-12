@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
                 }
             }
             println!(
-                "valid Stage 2 cluster: two ranks, MPI interface {}, output {}",
+                "valid Stage 2/3 cluster: two ranks, MPI interface {}, output {}",
                 cluster.mpi_interface,
                 cluster.output_directory.display()
             );

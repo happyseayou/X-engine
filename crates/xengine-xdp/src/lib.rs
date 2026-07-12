@@ -6,6 +6,7 @@
 #[cfg(target_os = "linux")]
 pub mod loader;
 pub mod packet;
+pub mod packet_mmap;
 #[cfg(target_os = "linux")]
 pub mod socket;
 

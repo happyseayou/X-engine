@@ -14,6 +14,8 @@ members = [
   "apps/xengine-monitor",
   "apps/xengine-mpi-selftest",
   "apps/xengine-control-cli",
+  "apps/xengine-gpu-soak",
+  "apps/xengine-packet-mmap-selftest",
 ]
 
 [workspace.package]

@@ -1,0 +1,23 @@
+schema_version: 3
+world_size: 2
+output_directory: /home/xieyangfan/xengine-data/stage3
+window_spectra: 1800000
+spectrum_rate_hz: 30000
+mpi_interface: enp1s0f0np0
+ranks:
+  - rank: 0
+    hostname: spark-1
+    node_config: /home/xieyangfan/X-engine/configs/spark-1-stage3.yaml
+    blocks: [0, 1, 2, 3, 4, 5, 6, 7]
+    telemetry_endpoint: http://192.168.99.120:50052
+  - rank: 1
+    hostname: spark-2
+    node_config: /home/xieyangfan/X-engine/configs/spark-2-stage3.yaml
+    blocks: [8, 9, 10, 11, 12, 13, 14, 15]
+    telemetry_endpoint: http://192.168.99.121:50052
+monitor:
+  listen: 0.0.0.0:8080
+  history_seconds: 60
+  refresh_hz: 10
+  output_bins: 1024
+  rank_timeout_ms: 300

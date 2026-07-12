@@ -1,0 +1,12 @@
+[package]
+name = "xengine-packet-mmap-selftest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+xengine-config = { path = "../../crates/xengine-config" }
+xengine-protocol = { path = "../../crates/xengine-protocol" }
+xengine-xdp = { path = "../../crates/xengine-xdp" }

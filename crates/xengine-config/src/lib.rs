@@ -20,11 +20,49 @@ pub struct NodeConfig {
     pub rx_queues: Vec<u32>,
     #[serde(default)]
     pub cpu_affinity: Vec<usize>,
+    #[serde(default)]
+    pub transport: TransportConfig,
     pub xdp: XdpConfig,
     pub assembly: AssemblyConfig,
     pub gpu: GpuConfig,
     pub output: OutputConfig,
     pub control: ControlConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransportConfig {
+    pub backend: TransportBackend,
+    pub worker_count: usize,
+    pub fanout_group: u16,
+    pub ring_mb: usize,
+    pub block_mb: usize,
+    pub frame_kb: usize,
+    pub batch_size: usize,
+    pub integration_deadline_ms: u64,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            backend: TransportBackend::AfXdp,
+            worker_count: 4,
+            fanout_group: 0x27d,
+            ring_mb: 1024,
+            block_mb: 4,
+            frame_kb: 16,
+            batch_size: 8192,
+            integration_deadline_ms: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportBackend {
+    #[default]
+    AfXdp,
+    PacketMmap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,10 +193,36 @@ pub struct SimulatorConfig {
     pub tx_queues: Vec<u32>,
     #[serde(default)]
     pub cpu_affinity: Vec<usize>,
+    #[serde(default)]
+    pub transport: TransportConfig,
+    #[serde(default)]
+    pub t510: T510SimulatorHeaderConfig,
     pub xdp: XdpConfig,
     pub pattern: SimulatorPattern,
     pub pacing: PacingConfig,
     pub impairments: ImpairmentConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct T510SimulatorHeaderConfig {
+    pub epoch_sample0: u64,
+    pub epoch_mode: u16,
+    pub scale_id: u32,
+    pub fft_shift: u16,
+    pub spec_sample_rate_hz: u32,
+}
+
+impl Default for T510SimulatorHeaderConfig {
+    fn default() -> Self {
+        Self {
+            epoch_sample0: 0,
+            epoch_mode: 0,
+            scale_id: 0,
+            fft_shift: 0x0556,
+            spec_sample_rate_hz: xengine_protocol::SPEC_SAMPLE_RATE_HZ,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +241,10 @@ pub struct PacingConfig {
     pub rate_scale: f64,
     pub burst_packets: usize,
     pub full_rate: bool,
+    #[serde(default)]
+    pub start_unix_ns: Option<u64>,
+    #[serde(default)]
+    pub spectra_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -198,7 +266,7 @@ pub fn load_yaml<T: for<'de> Deserialize<'de>>(path: impl AsRef<Path>) -> Result
 
 impl NodeConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             bail!("unsupported node schema_version {}", self.schema_version);
         }
         if self.instance_id.trim().is_empty() {
@@ -207,6 +275,12 @@ impl NodeConfig {
         validate_blocks(&self.owned_blocks)?;
         validate_boards(&self.active_boards)?;
         validate_queues(&self.rx_queues)?;
+        self.transport.validate()?;
+        if self.transport.backend == TransportBackend::PacketMmap
+            && self.transport.worker_count != self.owned_blocks.len()
+        {
+            bail!("packet-mmap requires one worker per owned block")
+        }
         if self.xdp.require_multi_buffer_segments < 3 {
             bail!("jumbo Stage 1 packets require at least 3 AF_XDP segments");
         }
@@ -249,8 +323,8 @@ impl NodeConfig {
 
 impl ClusterConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 2 || self.world_size != 2 || self.ranks.len() != 2 {
-            bail!("Stage 2 requires schema_version=2 and exactly two MPI ranks");
+        if !matches!(self.schema_version, 2 | 3) || self.world_size != 2 || self.ranks.len() != 2 {
+            bail!("Stage 2/3 requires schema_version=2 or 3 and exactly two MPI ranks");
         }
         if self.window_spectra != 1_800_000 || self.spectrum_rate_hz != 30_000 {
             bail!("Stage 2 collective windows are fixed at 1,800,000 spectra / 60 seconds");
@@ -332,7 +406,7 @@ impl ObservationConfig {
 
 impl SimulatorConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             bail!(
                 "unsupported simulator schema_version {}",
                 self.schema_version
@@ -341,6 +415,7 @@ impl SimulatorConfig {
         validate_blocks(&self.blocks)?;
         validate_boards(&self.board_ids)?;
         validate_queues(&self.tx_queues)?;
+        self.transport.validate()?;
         if !self.xdp.frame_size.is_power_of_two()
             || !self.xdp.ring_size.is_power_of_two()
             || !self.xdp.umem_frames.is_power_of_two()
@@ -351,6 +426,15 @@ impl SimulatorConfig {
         }
         if self.pacing.spectrum_rate_hz == 0 || self.pacing.rate_scale <= 0.0 {
             bail!("invalid pacing configuration");
+        }
+        if self.pacing.full_rate
+            && (self.pacing.spectrum_rate_hz != xengine_protocol::SPECTRUM_RATE_HZ
+                || (self.pacing.rate_scale - 1.0).abs() > f64::EPSILON)
+        {
+            bail!("full-rate Stage 27j requires 30000 spectra/s and rate_scale=1");
+        }
+        if self.t510.spec_sample_rate_hz == 0 {
+            bail!("T510 spec_sample_rate_hz must be non-zero");
         }
         if self.pacing.full_rate
             && (self.impairments.loss_every.is_some()
@@ -364,6 +448,39 @@ impl SimulatorConfig {
         }
         parse_mac(&self.source_mac)?;
         parse_mac(&self.destination_mac)?;
+        Ok(())
+    }
+}
+
+impl TransportConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.worker_count == 0 || self.batch_size == 0 || self.integration_deadline_ms == 0 {
+            bail!("transport workers, batch size and integration deadline must be non-zero");
+        }
+        if self.backend == TransportBackend::PacketMmap {
+            let ring = self
+                .ring_mb
+                .checked_mul(1024 * 1024)
+                .context("ring size overflow")?;
+            let block = self
+                .block_mb
+                .checked_mul(1024 * 1024)
+                .context("block size overflow")?;
+            let frame = self
+                .frame_kb
+                .checked_mul(1024)
+                .context("frame size overflow")?;
+            if ring == 0
+                || block == 0
+                || frame < 16 * 1024
+                || !block.is_power_of_two()
+                || !frame.is_power_of_two()
+                || !ring.is_multiple_of(block)
+                || !block.is_multiple_of(frame)
+            {
+                bail!("packet-mmap ring/block/frame geometry is invalid");
+            }
+        }
         Ok(())
     }
 }

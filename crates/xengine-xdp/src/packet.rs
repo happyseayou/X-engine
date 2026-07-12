@@ -6,6 +6,8 @@ pub const ETHERNET_HEADER: usize = 14;
 pub const IPV4_HEADER: usize = 20;
 pub const UDP_HEADER: usize = 8;
 pub const WIRE_PACKET_BYTES: usize = ETHERNET_HEADER + IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES;
+/// Ethernet frame plus FCS, preamble/SFD and minimum inter-packet gap.
+pub const WIRE_ON_MEDIUM_BYTES: usize = WIRE_PACKET_BYTES + 4 + 8 + 12;
 pub const L3_PACKET_BYTES: usize = IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES;
 
 #[derive(Debug, Clone)]
@@ -21,10 +23,19 @@ pub struct WireSpec<'a> {
 }
 
 pub fn build_wire_packet(spec: &WireSpec<'_>) -> Result<Vec<u8>, PacketError> {
+    let mut out = vec![0u8; WIRE_PACKET_BYTES];
+    write_wire_packet(&mut out, spec)?;
+    Ok(out)
+}
+
+pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), PacketError> {
     if spec.payload.len() != xengine_protocol::PAYLOAD_BYTES {
         return Err(PacketError::Payload(spec.payload.len()));
     }
-    let mut out = vec![0u8; WIRE_PACKET_BYTES];
+    if out.len() != WIRE_PACKET_BYTES {
+        return Err(PacketError::WireLength(out.len()));
+    }
+    out.fill(0);
     out[0..6].copy_from_slice(&spec.destination_mac);
     out[6..12].copy_from_slice(&spec.source_mac);
     out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -44,14 +55,14 @@ pub fn build_wire_packet(spec: &WireSpec<'_>) -> Result<Vec<u8>, PacketError> {
     udp[0..2].copy_from_slice(&spec.source_port.to_be_bytes());
     udp[2..4].copy_from_slice(&spec.destination_port.to_be_bytes());
     udp[4..6].copy_from_slice(&((UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
-    // IPv4 UDP checksum deliberately zero, matching the temporary interface.
+    // IPv4 UDP checksum deliberately zero, matching the T510 RTL stream.
     let data = udp_start + UDP_HEADER;
     out[data..data + xengine_protocol::HEADER_BYTES].copy_from_slice(&spec.header.encode());
     out[data + xengine_protocol::HEADER_BYTES..].copy_from_slice(spec.payload);
-    Ok(out)
+    Ok(())
 }
 
-pub fn udp_payload(wire: &[u8]) -> Result<(u16, &[u8]), PacketError> {
+pub fn udp_payload(wire: &[u8]) -> Result<(u16, u16, &[u8]), PacketError> {
     let (ip, expected_len) = match wire.len() {
         WIRE_PACKET_BYTES => {
             if u16::from_be_bytes([wire[12], wire[13]]) != 0x0800 {
@@ -72,8 +83,9 @@ pub fn udp_payload(wire: &[u8]) -> Result<(u16, &[u8]), PacketError> {
         return Err(PacketError::NotUdpIpv4);
     }
     let udp = ip + ihl;
+    let source_port = u16::from_be_bytes([wire[udp], wire[udp + 1]]);
     let destination_port = u16::from_be_bytes([wire[udp + 2], wire[udp + 3]]);
-    Ok((destination_port, &wire[udp + UDP_HEADER..]))
+    Ok((source_port, destination_port, &wire[udp + UDP_HEADER..]))
 }
 
 fn ipv4_checksum(header: &[u8]) -> u16 {
@@ -109,14 +121,15 @@ mod tests {
             destination_mac: [2; 6],
             source_ip: "10.0.0.1".parse().unwrap(),
             destination_ip: "10.0.0.2".parse().unwrap(),
-            source_port: 44002,
+            source_port: header.source_port(),
             destination_port: header.destination_port(),
             header,
             payload: &payload,
         })
         .unwrap();
-        let (port, datagram) = udp_payload(&wire).unwrap();
-        let (decoded, samples) = Stage1Header::validate_datagram(datagram, port).unwrap();
+        let (source, destination, datagram) = udp_payload(&wire).unwrap();
+        let (decoded, samples) =
+            Stage1Header::validate_datagram(datagram, source, destination).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(samples, payload);
     }
@@ -130,14 +143,15 @@ mod tests {
             destination_mac: [2; 6],
             source_ip: "10.0.0.1".parse().unwrap(),
             destination_ip: "10.0.0.2".parse().unwrap(),
-            source_port: 44002,
+            source_port: header.source_port(),
             destination_port: header.destination_port(),
             header,
             payload: &payload,
         })
         .unwrap();
-        let (port, datagram) = udp_payload(&wire[ETHERNET_HEADER..]).unwrap();
-        let (decoded, samples) = Stage1Header::validate_datagram(datagram, port).unwrap();
+        let (source, destination, datagram) = udp_payload(&wire[ETHERNET_HEADER..]).unwrap();
+        let (decoded, samples) =
+            Stage1Header::validate_datagram(datagram, source, destination).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(samples, payload);
     }

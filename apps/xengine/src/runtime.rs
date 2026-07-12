@@ -5,6 +5,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use std::{
     collections::HashMap,
+    mem::size_of,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use xengine_config::NodeConfig;
+use xengine_config::{NodeConfig, TransportBackend};
 use xengine_control::{
     proto::{StartObservationRequest, StopObservationRequest},
     telemetry::TelemetryHub,
@@ -26,8 +27,15 @@ use xengine_core::{
     QualityCounters, VisibilityChunk,
 };
 use xengine_mpi::{MpiContext, ParallelWindowSpec, ParallelWindowWriter};
-use xengine_protocol::{Stage1Header, CHANNELS_PER_BLOCK, INPUTS_PER_BOARD, PAYLOAD_BYTES};
-use xengine_xdp::{loader::XdpProgram, packet::udp_payload, socket::AfXdpSocket};
+use xengine_protocol::{
+    Stage1Header, BASE_PORT, CHANNELS_PER_BLOCK, INPUTS_PER_BOARD, PAYLOAD_BYTES,
+};
+use xengine_xdp::{
+    loader::XdpProgram,
+    packet::udp_payload,
+    packet_mmap::{PacketMmapOptions, PacketMmapRx},
+    socket::AfXdpSocket,
+};
 
 pub struct EngineHooks {
     node: NodeConfig,
@@ -43,7 +51,88 @@ struct Running {
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<Result<()>>>,
     processor: thread::JoinHandle<Result<()>>,
-    loader: XdpProgram,
+    loader: Option<XdpProgram>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrozenSpecContract {
+    scale_id: u32,
+    scale_mode: u16,
+    fft_shift: u16,
+    spec_sample_rate_hz: u32,
+    pfb_taps: u16,
+    spec_status_flags: u32,
+}
+
+#[derive(Default)]
+struct ContinuityTracker {
+    previous: HashMap<(u16, u16), (u32, u64, u64)>,
+}
+
+impl ContinuityTracker {
+    fn observe(&mut self, header: Stage1Header, sample0_stride: u32, metrics: &Metrics) {
+        let key = (header.board_id, header.block_index);
+        if let Some(&(seq, frame, sample0)) = self.previous.get(&key) {
+            let duplicate =
+                header.seq_no == seq && header.frame_id == frame && header.sample0 == sample0;
+            if !duplicate
+                && (header.seq_no.wrapping_sub(seq) != u32::from(xengine_protocol::BLOCK_COUNT)
+                    || header.frame_id.wrapping_sub(frame)
+                        != u64::from(xengine_protocol::BLOCK_COUNT)
+                    || header.sample0.wrapping_sub(sample0) != u64::from(sample0_stride))
+            {
+                metrics.sequence_gaps.inc();
+            }
+        }
+        self.previous
+            .insert(key, (header.seq_no, header.frame_id, header.sample0));
+    }
+}
+
+impl From<Stage1Header> for FrozenSpecContract {
+    fn from(header: Stage1Header) -> Self {
+        Self {
+            scale_id: header.scale_id,
+            scale_mode: header.scale_mode,
+            fft_shift: header.fft_shift,
+            spec_sample_rate_hz: header.spec_sample_rate_hz,
+            pfb_taps: header.pfb_taps,
+            spec_status_flags: header.spec_status_flags,
+        }
+    }
+}
+
+struct WorkerFailureGuard {
+    name: String,
+    stop: Arc<AtomicBool>,
+    metrics: Metrics,
+    mpi: Arc<MpiContext>,
+}
+
+impl WorkerFailureGuard {
+    fn new(
+        name: impl Into<String>,
+        stop: Arc<AtomicBool>,
+        metrics: Metrics,
+        mpi: Arc<MpiContext>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            stop,
+            metrics,
+            mpi,
+        }
+    }
+}
+
+impl Drop for WorkerFailureGuard {
+    fn drop(&mut self) {
+        if !self.stop.load(Ordering::Relaxed) {
+            self.metrics.engine_state.set(5);
+            eprintln!("fatal Stage3 worker exit: {}", self.name);
+            self.mpi.abort(75);
+        }
+    }
 }
 
 impl EngineHooks {
@@ -174,18 +263,59 @@ impl LifecycleHooks for EngineHooks {
         if guard.is_some() {
             bail!("data plane already running")
         }
-        let object = std::env::var("XENGINE_BPF_OBJECT")
-            .unwrap_or_else(|_| "build/bpf/xengine_redirect.bpf.o".into());
-        if !Path::new(&object).exists() {
-            bail!("eBPF object {object} is missing; run scripts/build_and_test_stage1.sh")
-        }
-        let mut loader = XdpProgram::load(&object, &self.node.interface, &self.node.owned_blocks)?;
-        let mut sockets = Vec::new();
-        for &queue in &self.node.rx_queues {
-            let socket =
-                AfXdpSocket::bind(&self.node.interface, queue, &self.node.xdp, true, false)?;
-            loader.register_socket(queue, socket.fd())?;
-            sockets.push(socket);
+        let mut loader = None;
+        let mut af_xdp_sockets = Vec::new();
+        let mut packet_mmap_sockets = Vec::new();
+        match self.node.transport.backend {
+            TransportBackend::AfXdp => {
+                let object = std::env::var("XENGINE_BPF_OBJECT")
+                    .unwrap_or_else(|_| "build/bpf/xengine_redirect.bpf.o".into());
+                if !Path::new(&object).exists() {
+                    bail!("eBPF object {object} is missing; run scripts/build_and_test_stage1.sh")
+                }
+                let mut program =
+                    XdpProgram::load(&object, &self.node.interface, &self.node.owned_blocks)?;
+                for &queue in &self.node.rx_queues {
+                    let socket = AfXdpSocket::bind(
+                        &self.node.interface,
+                        queue,
+                        &self.node.xdp,
+                        true,
+                        false,
+                    )?;
+                    program.register_socket(queue, socket.fd())?;
+                    af_xdp_sockets.push(socket);
+                }
+                loader = Some(program);
+            }
+            TransportBackend::PacketMmap => {
+                let workers = self.node.transport.worker_count;
+                let block_bytes = self.node.transport.block_mb * 1024 * 1024;
+                let total_ring = self.node.transport.ring_mb * 1024 * 1024;
+                let per_worker = (total_ring / workers).max(block_bytes);
+                let ring_bytes = per_worker - per_worker % block_bytes;
+                let first_block = *self
+                    .node
+                    .owned_blocks
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("owned block set is empty"))?;
+                for _ in 0..workers {
+                    packet_mmap_sockets.push(PacketMmapRx::open(
+                        &self.node.interface,
+                        PacketMmapOptions {
+                            ring_bytes,
+                            block_bytes,
+                            frame_bytes: self.node.transport.frame_kb * 1024,
+                            batch_size: self.node.transport.batch_size,
+                            poll_timeout_ms: self.node.assembly.timeout_ms.max(1) as i32,
+                        },
+                        BASE_PORT + first_block,
+                        self.node.owned_blocks.len(),
+                        self.node.transport.fanout_group,
+                        workers,
+                    )?);
+                }
+            }
         }
         let stop = Arc::new(AtomicBool::new(false));
         let assembler = Arc::new(Mutex::new(Assembler::new(
@@ -195,13 +325,22 @@ impl LifecycleHooks for EngineHooks {
             Duration::from_millis(self.node.assembly.timeout_ms),
         )));
         let quality = Arc::new(Mutex::new(QualityCounters::default()));
+        let frozen_contract = Arc::new(Mutex::new(None::<FrozenSpecContract>));
+        let (payload_return, payload_pool) = bounded(32_768);
+        for _ in 0..32_768 {
+            payload_return
+                .try_send(Box::new([0u8; PAYLOAD_BYTES]))
+                .expect("new payload pool has capacity");
+        }
         let (sender, receiver) = bounded(self.node.assembly.queue_capacity);
         let processor_stop = stop.clone();
         let node = self.node.clone();
         let observation = request.clone();
         let processor_metrics = self.metrics.clone();
+        let processor_guard_metrics = self.metrics.clone();
         let processor_quality = quality.clone();
         let processor_mpi = self.mpi.clone();
+        let processor_guard_mpi = self.mpi.clone();
         let output_root = self.output_root.clone();
         let telemetry = self.telemetry.clone();
         let rank = self.rank;
@@ -209,6 +348,12 @@ impl LifecycleHooks for EngineHooks {
         let processor = thread::Builder::new()
             .name("xengine-gpu-writer".into())
             .spawn(move || {
+                let _failure_guard = WorkerFailureGuard::new(
+                    "gpu-writer",
+                    processor_stop.clone(),
+                    processor_guard_metrics,
+                    processor_guard_mpi,
+                );
                 process_loop(ProcessContext {
                     node,
                     observation,
@@ -221,10 +366,11 @@ impl LifecycleHooks for EngineHooks {
                     telemetry,
                     rank,
                     hostname,
+                    payload_return,
                 })
             })?;
         let mut threads = Vec::new();
-        for (index, mut socket) in sockets.into_iter().enumerate() {
+        for (index, mut socket) in af_xdp_sockets.into_iter().enumerate() {
             let stop = stop.clone();
             let assembler = assembler.clone();
             let sender = sender.clone();
@@ -232,44 +378,45 @@ impl LifecycleHooks for EngineHooks {
             let flush_after = Duration::from_millis(self.node.assembly.timeout_ms + 1);
             let metrics = self.metrics.clone();
             let quality = quality.clone();
+            let worker_mpi = self.mpi.clone();
+            let frozen_contract = frozen_contract.clone();
+            let epoch_sample0 = request.epoch_sample0;
+            let sample0_stride = request.sample0_stride_raw;
+            let payload_pool = payload_pool.clone();
             threads.push(
                 thread::Builder::new()
                     .name(format!("xengine-rx-{}", socket.queue_id))
                     .spawn(move || {
+                        let _failure_guard = WorkerFailureGuard::new(
+                            format!("af-xdp-rx-{}", socket.queue_id),
+                            stop.clone(),
+                            metrics.clone(),
+                            worker_mpi,
+                        );
                         if let Some(cpu) = cpu {
                             pin_current_thread(cpu)?;
                         }
+                        let mut continuity = ContinuityTracker::default();
                         while !stop.load(Ordering::Relaxed) {
                             match socket.receive()? {
                                 Some(wire) => {
-                                    let parsed = (|| -> Result<_> {
-                                        let (port, datagram) = udp_payload(&wire)?;
-                                        Ok(Stage1Header::validate_datagram(datagram, port)?)
-                                    })();
-                                    let (header, payload) = match parsed {
-                                        Ok(value) => value,
-                                        Err(_) => {
-                                            metrics.invalid_packets.inc();
-                                            continue;
-                                        }
-                                    };
-                                    metrics.accepted_packets.inc();
-                                    let mut owned = Box::new([0u8; PAYLOAD_BYTES]);
-                                    owned.copy_from_slice(payload);
                                     let ready = {
                                         let mut assembler = assembler.lock();
-                                        let ready = assembler.push(Packet {
-                                            header,
-                                            payload: owned,
-                                            arrival: Instant::now(),
-                                        })?;
+                                        let ready = ingest_wire(
+                                            &wire,
+                                            &mut assembler,
+                                            &metrics,
+                                            &frozen_contract,
+                                            epoch_sample0,
+                                            sample0_stride,
+                                            &mut continuity,
+                                            &payload_pool,
+                                        )?;
                                         *quality.lock() = assembler.counters.clone();
                                         ready
                                     };
                                     if let Some(spectrum) = ready {
-                                        sender.try_send(spectrum).map_err(|_| {
-                                            anyhow::anyhow!("bounded assembler-to-GPU queue full")
-                                        })?;
+                                        send_spectrum(&sender, &metrics, spectrum)?;
                                     }
                                 }
                                 None => {
@@ -280,9 +427,7 @@ impl LifecycleHooks for EngineHooks {
                                         expired
                                     };
                                     for spectrum in expired {
-                                        sender.try_send(spectrum).map_err(|_| {
-                                            anyhow::anyhow!("bounded assembler-to-GPU queue full")
-                                        })?;
+                                        send_spectrum(&sender, &metrics, spectrum)?;
                                     }
                                     thread::yield_now();
                                 }
@@ -295,12 +440,86 @@ impl LifecycleHooks for EngineHooks {
                             expired
                         };
                         for spectrum in expired {
-                            sender.try_send(spectrum).map_err(|_| {
-                                anyhow::anyhow!(
-                                    "bounded assembler-to-GPU queue full while draining"
-                                )
-                            })?;
+                            send_spectrum(&sender, &metrics, spectrum)?;
                         }
+                        Ok(())
+                    })?,
+            );
+        }
+        for (index, mut socket) in packet_mmap_sockets.into_iter().enumerate() {
+            let stop = stop.clone();
+            let sender = sender.clone();
+            let cpu = self.node.cpu_affinity.get(index).copied();
+            let metrics = self.metrics.clone();
+            let quality = quality.clone();
+            let worker_mpi = self.mpi.clone();
+            let frozen_contract = frozen_contract.clone();
+            let block = self.node.owned_blocks[index];
+            let active_boards = self.node.active_boards.clone();
+            let depth = self.node.assembly.reorder_depth_frames;
+            let timeout = Duration::from_millis(self.node.assembly.timeout_ms);
+            let flush_after = timeout + Duration::from_millis(1);
+            let epoch_sample0 = request.epoch_sample0;
+            let sample0_stride = request.sample0_stride_raw;
+            let payload_pool = payload_pool.clone();
+            threads.push(
+                thread::Builder::new()
+                    .name(format!("xengine-packet-mmap-{block}"))
+                    .spawn(move || {
+                        let _failure_guard = WorkerFailureGuard::new(
+                            format!("packet-mmap-{block}"),
+                            stop.clone(),
+                            metrics.clone(),
+                            worker_mpi,
+                        );
+                        if let Some(cpu) = cpu {
+                            pin_current_thread(cpu)?;
+                        }
+                        let mut assembler =
+                            Assembler::new(vec![block], active_boards, depth, timeout);
+                        let mut previous_quality = QualityCounters::default();
+                        let mut continuity = ContinuityTracker::default();
+                        while !stop.load(Ordering::Relaxed) {
+                            socket.receive_batch(|wire| {
+                                if let Some(spectrum) = ingest_wire(
+                                    wire,
+                                    &mut assembler,
+                                    &metrics,
+                                    &frozen_contract,
+                                    epoch_sample0,
+                                    sample0_stride,
+                                    &mut continuity,
+                                    &payload_pool,
+                                )? {
+                                    send_spectrum(&sender, &metrics, spectrum)?;
+                                }
+                                Ok(())
+                            })?;
+                            for spectrum in assembler.flush_expired(Instant::now()) {
+                                send_spectrum(&sender, &metrics, spectrum)?;
+                            }
+                            merge_quality_delta(
+                                &quality,
+                                &assembler.counters,
+                                &mut previous_quality,
+                            );
+                            let stats = socket.statistics()?;
+                            metrics.packet_mmap_drops.set(stats.drops as i64);
+                            metrics
+                                .packet_mmap_freeze_queue
+                                .set(stats.freeze_queue as i64);
+                            if stats.drops != 0 || stats.freeze_queue != 0 {
+                                bail!(
+                                    "PACKET_MMAP block {block} dropped {} packets, freeze_q={}",
+                                    stats.drops,
+                                    stats.freeze_queue
+                                );
+                            }
+                        }
+                        for spectrum in assembler.flush_expired(Instant::now() + flush_after) {
+                            send_spectrum(&sender, &metrics, spectrum)?;
+                        }
+                        merge_quality_delta(&quality, &assembler.counters, &mut previous_quality);
                         Ok(())
                     })?,
             );
@@ -336,6 +555,101 @@ impl LifecycleHooks for EngineHooks {
     }
 }
 
+fn send_spectrum(
+    sender: &crossbeam_channel::Sender<AssembledSpectrum>,
+    metrics: &Metrics,
+    spectrum: AssembledSpectrum,
+) -> Result<()> {
+    sender
+        .try_send(spectrum)
+        .map_err(|_| anyhow::anyhow!("bounded assembler-to-GPU queue full"))?;
+    let depth = sender.len() as i64;
+    metrics.assembly_queue_depth.set(depth);
+    if depth > metrics.assembly_queue_high_water.get() {
+        metrics.assembly_queue_high_water.set(depth);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_wire(
+    wire: &[u8],
+    assembler: &mut Assembler,
+    metrics: &Metrics,
+    frozen_contract: &Mutex<Option<FrozenSpecContract>>,
+    epoch_sample0: u64,
+    sample0_stride: u32,
+    continuity: &mut ContinuityTracker,
+    payload_pool: &Receiver<Box<[u8; PAYLOAD_BYTES]>>,
+) -> Result<Option<AssembledSpectrum>> {
+    let parsed = (|| -> Result<_> {
+        let (source, destination, datagram) = udp_payload(wire)?;
+        Ok(Stage1Header::validate_datagram(
+            datagram,
+            source,
+            destination,
+        )?)
+    })();
+    let (header, payload) = match parsed {
+        Ok(value) => value,
+        Err(_) => {
+            metrics.invalid_packets.inc();
+            return Ok(None);
+        }
+    };
+    if header.sample0 < epoch_sample0
+        || !(header.sample0 - epoch_sample0).is_multiple_of(u64::from(sample0_stride))
+        || header.spec_half_band != (header.block_index >= xengine_protocol::BLOCK_COUNT / 2)
+    {
+        metrics.invalid_packets.inc();
+        return Ok(None);
+    }
+    let contract = FrozenSpecContract::from(header);
+    let mut frozen = frozen_contract.lock();
+    if let Some(expected) = *frozen {
+        if contract != expected {
+            bail!("T510 stream contract changed during observation: {expected:?} -> {contract:?}");
+        }
+    } else {
+        *frozen = Some(contract);
+    }
+    drop(frozen);
+    continuity.observe(header, sample0_stride, metrics);
+    metrics.accepted_packets.inc();
+    let mut owned = payload_pool
+        .try_recv()
+        .unwrap_or_else(|_| Box::new([0u8; PAYLOAD_BYTES]));
+    owned.copy_from_slice(payload);
+    Ok(assembler.push(Packet {
+        header,
+        payload: owned,
+        arrival: Instant::now(),
+    })?)
+}
+
+fn merge_quality_delta(
+    total: &Mutex<QualityCounters>,
+    current: &QualityCounters,
+    previous: &mut QualityCounters,
+) {
+    let mut total = total.lock();
+    macro_rules! merge {
+        ($field:ident) => {{
+            total.$field = total
+                .$field
+                .saturating_add(current.$field.saturating_sub(previous.$field));
+            previous.$field = current.$field;
+        }};
+    }
+    merge!(accepted_packets);
+    merge!(invalid_packets);
+    merge!(duplicate_packets);
+    merge!(late_packets);
+    merge!(timed_out_spectra);
+    merge!(complete_spectra);
+    merge!(ring_overruns);
+}
+
 struct ProcessContext {
     node: NodeConfig,
     observation: StartObservationRequest,
@@ -348,6 +662,7 @@ struct ProcessContext {
     telemetry: TelemetryHub,
     rank: u32,
     hostname: String,
+    payload_return: crossbeam_channel::Sender<Box<[u8; PAYLOAD_BYTES]>>,
 }
 fn process_loop(context: ProcessContext) -> Result<()> {
     let ProcessContext {
@@ -362,9 +677,16 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         telemetry,
         rank,
         hostname,
+        payload_return,
     } = context;
     const TELEMETRY_FRAMES: u64 = 3_000;
     let input_count = observation.active_board_ids.len() * usize::from(INPUTS_PER_BOARD);
+    let mut gpu = xengine_gpu::GpuCorrelator::new(
+        node.assembly.gpu_batch_frames,
+        usize::from(CHANNELS_PER_BLOCK),
+        input_count,
+    )?;
+    let mut stager = BatchStager::new(node.assembly.gpu_batch_frames, input_count)?;
     let mut batches: HashMap<(u16, u64), PendingBatch> = HashMap::new();
     let mut integrations: HashMap<u64, Integration> = HashMap::new();
     let mut telemetry_windows: HashMap<u64, TelemetryAccum> = HashMap::new();
@@ -374,97 +696,147 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         bail!("integration_frames must divide the 1,800,000-spectrum collective window")
     }
     let mut writer: Option<(u64, ParallelWindowWriter)> = None;
+    let mut stream_seen = false;
+    let mut coordination_epoch: Option<Instant> = None;
+    let mut last_coordination = Instant::now() - Duration::from_secs(1);
+    let mut next_integration_to_write = 0u64;
     while !stop.load(Ordering::Relaxed) || !receiver.is_empty() {
-        let spectrum = match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(x) => x,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+        let maybe_spectrum = match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(x) => Some(x),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
-        if spectrum.sample0 < observation.epoch_sample0 {
-            continue;
+        metrics.assembly_queue_depth.set(receiver.len() as i64);
+        if let Some(spectrum) = maybe_spectrum {
+            stream_seen = true;
+            if spectrum.sample0 < observation.epoch_sample0 {
+                continue;
+            }
+            let spectrum_index = (spectrum.sample0 - observation.epoch_sample0)
+                / u64::from(observation.sample0_stride_raw);
+            let integration_id = spectrum_index / u64::from(observation.integration_frames);
+            let within = spectrum_index % u64::from(observation.integration_frames);
+            let telemetry_id = spectrum_index / TELEMETRY_FRAMES;
+            let telemetry_within = spectrum_index % TELEMETRY_FRAMES;
+            let capacity = (u64::from(observation.integration_frames) - within)
+                .min(TELEMETRY_FRAMES - telemetry_within)
+                .min(node.assembly.gpu_batch_frames as u64) as usize;
+            let block = spectrum.block_index;
+            let group = batches
+                .entry((block, integration_id))
+                .or_insert_with(|| PendingBatch {
+                    capacity,
+                    telemetry_id,
+                    spectra: Vec::with_capacity(capacity),
+                });
+            group.spectra.push(spectrum);
+            if group.spectra.len() >= group.capacity {
+                let mut ready = batches.remove(&(block, integration_id)).unwrap();
+                let gpu_start = Instant::now();
+                let result = correlate_batch(&ready.spectra, input_count, &mut gpu, &mut stager)
+                    .inspect_err(|_| {
+                        metrics.gpu_errors.inc();
+                    })?;
+                recycle_payloads(&mut ready.spectra, &payload_return);
+                metrics
+                    .gpu_batch_latency_us
+                    .set(gpu_start.elapsed().as_micros().min(i64::MAX as u128) as i64);
+                metrics.gpu_batches.inc();
+                let partial = {
+                    let telemetry_window = telemetry_windows
+                        .entry(ready.telemetry_id)
+                        .or_insert_with(|| {
+                            TelemetryAccum::new(&node, input_count, ready.telemetry_id)
+                        });
+                    telemetry_window.add(block, &result);
+                    (!telemetry_window.complete(TELEMETRY_FRAMES as usize)
+                        && last_telemetry_publish.elapsed() >= Duration::from_millis(100))
+                    .then(|| telemetry_window.clone())
+                };
+                if telemetry_windows
+                    .get(&ready.telemetry_id)
+                    .is_some_and(|x| x.complete(TELEMETRY_FRAMES as usize))
+                {
+                    let complete = telemetry_windows.remove(&ready.telemetry_id).unwrap();
+                    telemetry.publish(complete.finish(
+                        &node,
+                        &observation,
+                        &telemetry,
+                        &metrics,
+                        rank,
+                        &hostname,
+                    ));
+                    last_telemetry_publish = Instant::now();
+                } else if let Some(partial) = partial {
+                    telemetry.publish(partial.finish(
+                        &node,
+                        &observation,
+                        &telemetry,
+                        &metrics,
+                        rank,
+                        &hostname,
+                    ));
+                    last_telemetry_publish = Instant::now();
+                }
+                let integration = integrations.entry(integration_id).or_insert_with(|| {
+                    Integration::new(&node, &observation, input_count, integration_id)
+                });
+                integration.add(block, result);
+            }
         }
-        let spectrum_index = (spectrum.sample0 - observation.epoch_sample0)
-            / u64::from(observation.sample0_stride_raw);
-        let integration_id = spectrum_index / u64::from(observation.integration_frames);
-        let within = spectrum_index % u64::from(observation.integration_frames);
-        let telemetry_id = spectrum_index / TELEMETRY_FRAMES;
-        let telemetry_within = spectrum_index % TELEMETRY_FRAMES;
-        let capacity = (u64::from(observation.integration_frames) - within)
-            .min(TELEMETRY_FRAMES - telemetry_within)
-            .min(node.assembly.gpu_batch_frames as u64) as usize;
-        let block = spectrum.block_index;
-        let group = batches
-            .entry((block, integration_id))
-            .or_insert_with(|| PendingBatch {
-                capacity,
-                telemetry_id,
-                spectra: Vec::with_capacity(capacity),
-            });
-        group.spectra.push(spectrum);
-        if group.spectra.len() >= group.capacity {
-            let ready = batches.remove(&(block, integration_id)).unwrap();
-            let result = correlate_batch(&ready.spectra, input_count).inspect_err(|_| {
-                metrics.gpu_errors.inc();
-            })?;
-            metrics.gpu_batches.inc();
-            let partial = {
-                let telemetry_window = telemetry_windows
-                    .entry(ready.telemetry_id)
-                    .or_insert_with(|| TelemetryAccum::new(&node, input_count, ready.telemetry_id));
-                telemetry_window.add(block, &result);
-                (!telemetry_window.complete(TELEMETRY_FRAMES as usize)
-                    && last_telemetry_publish.elapsed() >= Duration::from_millis(100))
-                .then(|| telemetry_window.clone())
-            };
-            if telemetry_windows
-                .get(&ready.telemetry_id)
-                .is_some_and(|x| x.complete(TELEMETRY_FRAMES as usize))
-            {
-                let complete = telemetry_windows.remove(&ready.telemetry_id).unwrap();
-                telemetry.publish(complete.finish(
-                    &node,
-                    &observation,
-                    &telemetry,
-                    &metrics,
-                    rank,
-                    &hostname,
-                ));
-                last_telemetry_publish = Instant::now();
-            } else if let Some(partial) = partial {
-                telemetry.publish(partial.finish(
-                    &node,
-                    &observation,
-                    &telemetry,
-                    &metrics,
-                    rank,
-                    &hostname,
-                ));
-                last_telemetry_publish = Instant::now();
+        if last_coordination.elapsed() >= Duration::from_millis(10) {
+            if coordination_epoch.is_none() {
+                if mpi.all_ready(stream_seen)? {
+                    coordination_epoch = Some(Instant::now());
+                }
+            } else {
+                let complete =
+                    integrations
+                        .get(&next_integration_to_write)
+                        .is_some_and(|integration| {
+                            integration.complete(observation.integration_frames as usize)
+                        });
+                let deadline = Duration::from_secs_f64(
+                    (next_integration_to_write + 1) as f64
+                        * f64::from(observation.integration_frames)
+                        / f64::from(xengine_protocol::SPECTRUM_RATE_HZ),
+                ) + Duration::from_millis(node.transport.integration_deadline_ms);
+                let local_ready =
+                    complete || coordination_epoch.is_some_and(|epoch| epoch.elapsed() >= deadline);
+                if mpi.all_ready(local_ready)? {
+                    let integration = integrations
+                        .remove(&next_integration_to_write)
+                        .unwrap_or_else(|| {
+                            Integration::new(
+                                &node,
+                                &observation,
+                                input_count,
+                                next_integration_to_write,
+                            )
+                        });
+                    let mut chunk = integration.finish(&node, &observation);
+                    chunk.quality = quality.lock().clone();
+                    write_collective(
+                        &mut writer,
+                        mpi.clone(),
+                        &output_root,
+                        slots_per_file,
+                        &chunk,
+                        &metrics,
+                    )?;
+                    metrics.completed_integrations.inc();
+                    next_integration_to_write += 1;
+                }
             }
-            let integration = integrations.entry(integration_id).or_insert_with(|| {
-                Integration::new(&node, &observation, input_count, integration_id)
-            });
-            integration.add(block, result);
-            if integration.complete(observation.integration_frames as usize) {
-                let integration = integrations.remove(&integration_id).unwrap();
-                let mut chunk = integration.finish(&node, &observation);
-                chunk.quality = quality.lock().clone();
-                write_collective(
-                    &mut writer,
-                    mpi.clone(),
-                    &output_root,
-                    slots_per_file,
-                    &chunk,
-                    &metrics,
-                )?;
-                metrics.completed_integrations.inc();
-            }
+            last_coordination = Instant::now();
         }
     }
-    for ((block, integration_id), pending) in batches {
-        let result = correlate_batch(&pending.spectra, input_count).inspect_err(|_| {
-            metrics.gpu_errors.inc();
-        })?;
+    for ((block, integration_id), mut pending) in batches {
+        let result = correlate_batch(&pending.spectra, input_count, &mut gpu, &mut stager)
+            .inspect_err(|_| {
+                metrics.gpu_errors.inc();
+            })?;
+        recycle_payloads(&mut pending.spectra, &payload_return);
         metrics.gpu_batches.inc();
         telemetry_windows
             .entry(pending.telemetry_id)
@@ -475,19 +847,10 @@ fn process_loop(context: ProcessContext) -> Result<()> {
             .or_insert_with(|| Integration::new(&node, &observation, input_count, integration_id))
             .add(block, result);
     }
-    for (_, integration) in integrations {
-        let mut chunk = integration.finish(&node, &observation);
-        chunk.quality = quality.lock().clone();
-        write_collective(
-            &mut writer,
-            mpi.clone(),
-            &output_root,
-            slots_per_file,
-            &chunk,
-            &metrics,
-        )?;
-        metrics.completed_integrations.inc();
-    }
+    // Only coordinator-approved integration IDs enter collective I/O. Pending
+    // partial integrations are deliberately discarded during shutdown so the
+    // two ranks cannot call HDF5 collectives in different orders.
+    drop(integrations);
     if let Some((_, writer)) = writer.take() {
         if let Some(manifest) = writer.close()? {
             metrics.writer_bytes.inc_by(manifest.hdf5_bytes);
@@ -502,17 +865,60 @@ struct PendingBatch {
     spectra: Vec<AssembledSpectrum>,
 }
 
+fn recycle_payloads(
+    spectra: &mut [AssembledSpectrum],
+    pool: &crossbeam_channel::Sender<Box<[u8; PAYLOAD_BYTES]>>,
+) {
+    for spectrum in spectra {
+        for payload in &mut spectrum.payloads {
+            if let Some(buffer) = payload.take() {
+                let _ = pool.try_send(buffer);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct BatchResult {
     vis: Vec<f64>,
     count: Vec<u64>,
     frames: usize,
 }
-fn correlate_batch(spectra: &[AssembledSpectrum], inputs: usize) -> Result<BatchResult> {
+
+struct BatchStager {
+    iq: xengine_gpu::PinnedHostBuffer<i16>,
+    valid: xengine_gpu::PinnedHostBuffer<u8>,
+    channels: usize,
+    inputs: usize,
+}
+
+impl BatchStager {
+    fn new(max_spectra: usize, inputs: usize) -> Result<Self> {
+        let channels = usize::from(CHANNELS_PER_BLOCK);
+        Ok(Self {
+            iq: xengine_gpu::PinnedHostBuffer::zeroed(max_spectra * channels * inputs * 2)?,
+            valid: xengine_gpu::PinnedHostBuffer::zeroed(max_spectra * inputs)?,
+            channels,
+            inputs,
+        })
+    }
+}
+
+fn correlate_batch(
+    spectra: &[AssembledSpectrum],
+    inputs: usize,
+    gpu: &mut xengine_gpu::GpuCorrelator,
+    stager: &mut BatchStager,
+) -> Result<BatchResult> {
     let t = spectra.len();
-    let channels = usize::from(CHANNELS_PER_BLOCK);
-    let mut iq = vec![0i16; t * channels * inputs * 2];
-    let mut valid = vec![0u8; t * inputs];
+    let channels = stager.channels;
+    debug_assert_eq!(inputs, stager.inputs);
+    let iq_len = t * channels * inputs * 2;
+    let valid_len = t * inputs;
+    let iq = &mut stager.iq.as_mut_slice()[..iq_len];
+    let valid = &mut stager.valid.as_mut_slice()[..valid_len];
+    iq.fill(0);
+    valid.fill(0);
     for (time, spectrum) in spectra.iter().enumerate() {
         for (board_slot, payload) in spectrum.payloads.iter().enumerate() {
             let Some(payload) = payload else { continue };
@@ -532,7 +938,7 @@ fn correlate_batch(spectra: &[AssembledSpectrum], inputs: usize) -> Result<Batch
             }
         }
     }
-    let (vis, count) = xengine_gpu::correlate(&iq, &valid, None, t, channels, inputs)?;
+    let (vis, count) = gpu.correlate(iq, valid, None, t)?;
     Ok(BatchResult {
         vis,
         count,
@@ -557,12 +963,15 @@ fn write_collective(
     }
     if active.is_none() {
         let metadata = serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "observation_id": chunk.observation_id,
             "config_version": chunk.config_version,
             "input_map": serde_json::from_str::<serde_json::Value>(&chunk.input_map_json)?,
             "rank_block_map": [[0,0,7],[1,8,15]],
-            "protocol_version": 1,
+            "protocol": "T510 Stage27j SPEC v2",
+            "protocol_version": 2,
+            "fengine_reference_commit": "3db07526e04b60dfee00a07421dea8942e7268b1",
+            "xengine_git_commit": std::env::var("XENGINE_GIT_COMMIT").unwrap_or_else(|_| "unknown".into()),
             "pfb_coefficient_id": chunk.pfb_coefficient_id,
             "delay_model_version": chunk.delay_model_version,
             "phase_model_version": chunk.phase_model_version,
@@ -589,13 +998,24 @@ fn write_collective(
     let start = Instant::now();
     let writer = &mut active.as_mut().unwrap().1;
     writer.write(chunk.integration_id % slots_per_file, chunk)?;
-    let elapsed = start.elapsed().as_micros().min(i64::MAX as u128) as i64;
+    let elapsed_duration = start.elapsed();
+    let elapsed = elapsed_duration.as_micros().min(i64::MAX as u128) as i64;
     let (mode, _) = writer.io_mode();
     metrics.mpi_collective_latency_us.set(elapsed);
     metrics.mpi_collective_mode.set(mode as i64);
     metrics
         .hdf5_window_slot
         .set((chunk.integration_id % slots_per_file) as i64);
+    let payload_bytes = chunk.visibility_sum.len() * size_of::<f64>()
+        + chunk.valid_count.len() * size_of::<u64>()
+        + chunk.flags.len();
+    let throughput = payload_bytes as f64
+        / 1024.0
+        / 1024.0
+        / elapsed_duration.as_secs_f64().max(f64::MIN_POSITIVE);
+    metrics
+        .hdf5_throughput_mib_s_x1000
+        .set((throughput * 1000.0) as i64);
     Ok(())
 }
 
@@ -716,13 +1136,13 @@ impl TelemetryAccum {
                 duplicate_packets: metrics.duplicate_packets.get(),
                 ring_depth: 0,
                 queue_depth: metrics.assembly_queue_depth.get().max(0) as u64,
-                gpu_batch_latency_ms: 0.,
+                gpu_batch_latency_ms: metrics.gpu_batch_latency_us.get() as f64 / 1000.,
                 gpu_error: String::new(),
                 mpi_collective_latency_ms: metrics.mpi_collective_latency_us.get() as f64 / 1000.,
                 mpi_collective_mode: metrics.mpi_collective_mode.get() as i32,
                 mpi_no_collective_cause: 0,
                 hdf5_window_progress: 0.,
-                hdf5_throughput_mib_s: 0.,
+                hdf5_throughput_mib_s: metrics.hdf5_throughput_mib_s_x1000.get() as f64 / 1000.,
                 hdf5_error: String::new(),
             }),
             overwritten_frames: hub.overwritten(),
