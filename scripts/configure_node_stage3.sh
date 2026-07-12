@@ -12,13 +12,17 @@ test ! -e "${STATE}" || { echo "state file already exists: ${STATE}" >&2; exit 2
 command -v bpftool >/dev/null
 command -v iptables >/dev/null
 
-speed="$(ethtool "${INTERFACE}" | awk '/Speed:/{gsub(/Mb.s/,"",$2); print $2}')"
+speed="$(cat "/sys/class/net/${INTERFACE}/speed" 2>/dev/null || true)"
 [[ "${speed}" == 100000 ]] || { echo "${INTERFACE} is not at 100GbE: ${speed:-unknown}" >&2; exit 2; }
 
-xdp_id="$(ip -d link show dev "${INTERFACE}" | awk '/prog\/xdp id/{for(i=1;i<=NF;i++)if($i=="id"){print $(i+1);exit}}')"
+xdp_id="$(ip -d link show dev "${INTERFACE}" | awk '
+  !found && /prog\/xdp id/ {
+    for(i=1;i<=NF;i++)if($i=="id"){print $(i+1);found=1;break}
+  }')"
 xdp_detached=0
 if [[ -n "${xdp_id}" ]]; then
-  xdp_name="$(sudo bpftool prog show id "${xdp_id}" | awk '{for(i=1;i<=NF;i++)if($i=="name"){print $(i+1);exit}}')"
+  xdp_name="$(sudo bpftool prog show id "${xdp_id}" | awk '
+    !found {for(i=1;i<=NF;i++)if($i=="name"){print $(i+1);found=1;break}}')"
   [[ "${xdp_name}" == xengine_redirect ]] || {
     echo "unknown XDP program ${xdp_name:-?} id=${xdp_id}; refusing to detach" >&2
     exit 2
@@ -27,10 +31,11 @@ if [[ -n "${xdp_id}" ]]; then
 fi
 
 mtu="$(cat "/sys/class/net/${INTERFACE}/mtu")"
-combined="$(ethtool -l "${INTERFACE}" | awk '/Current hardware settings:/{on=1;next} on&&/^Combined:/{print $2;exit}')"
-rx_usecs="$(ethtool -c "${INTERFACE}" | awk '/^rx-usecs:/{print $2;exit}')"
-rx_frames="$(ethtool -c "${INTERFACE}" | awk '/^rx-frames:/{print $2;exit}')"
-adaptive_rx="$(ethtool -c "${INTERFACE}" | awk '/^Adaptive RX:/{print $3;exit}')"
+combined="$(ethtool -l "${INTERFACE}" | awk '
+  /Current hardware settings:/{on=1;next} on&&!found&&/^Combined:/{print $2;found=1}')"
+rx_usecs="$(ethtool -c "${INTERFACE}" | awk '!found&&/^rx-usecs:/{print $2;found=1}')"
+rx_frames="$(ethtool -c "${INTERFACE}" | awk '!found&&/^rx-frames:/{print $2;found=1}')"
+adaptive_rx="$(ethtool -c "${INTERFACE}" | awk '!found&&/^Adaptive RX:/{print $3;found=1}')"
 governor="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true)"
 rss_queues="$(ethtool -x "${INTERFACE}" | awk '
   /^[[:space:]]*[0-9]+:/ {for(i=2;i<=NF;i++)if($i+1>max)max=$i+1}

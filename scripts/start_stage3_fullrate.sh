@@ -54,8 +54,9 @@ cleanup() {
   [[ -z "${MONITOR_PID}" ]] || kill "${MONITOR_PID}" 2>/dev/null || true
   wait 2>/dev/null || true
   if ((CONFIGURE)); then
-    scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
-    ssh 192.168.99.121 "cd ${ROOT} && scripts/restore_node_stage3.sh ${REMOTE_STATE}" || true
+    [[ ! -f "${LOCAL_STATE}" ]] || scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
+    ssh 192.168.99.121 \
+      "test ! -f '${REMOTE_STATE}' || { cd '${ROOT}' && scripts/restore_node_stage3.sh '${REMOTE_STATE}'; }" || true
   fi
   exit "${rc}"
 }
@@ -71,7 +72,8 @@ ssh 192.168.99.121 "chronyc tracking | grep -q 'Leap status.*Normal'"
 
 if ((CONFIGURE)); then
   scripts/configure_node_stage3.sh enp1s0f0np0 "${LOCAL_STATE}"
-  ssh 192.168.99.121 "cd ${ROOT} && I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes scripts/configure_node_stage3.sh enp1s0f0np0 ${REMOTE_STATE}"
+  ssh 192.168.99.121 \
+    "cd '${ROOT}' && I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes scripts/configure_node_stage3.sh enp1s0f0np0 '${REMOTE_STATE}' && test -f '${REMOTE_STATE}'"
 fi
 
 nohup target/release/xengine-monitor --config "${RUNTIME_CLUSTER_CONFIG}" \

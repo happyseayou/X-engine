@@ -93,8 +93,9 @@ cleanup() {
   wait 2>/dev/null || true
   rm -f "${SESSION_FILE}"
   if ((CONFIGURE)); then
-    scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
-    ssh 192.168.99.121 "cd ${ROOT} && scripts/restore_node_stage3.sh ${REMOTE_STATE}" || true
+    [[ ! -f "${LOCAL_STATE}" ]] || scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
+    ssh 192.168.99.121 \
+      "test ! -f '${REMOTE_STATE}' || { cd '${ROOT}' && scripts/restore_node_stage3.sh '${REMOTE_STATE}'; }" || true
   fi
   echo "X-engine stopped; logs: ${LOG_DIR}"
   exit "${rc}"
@@ -112,7 +113,7 @@ test -x target/release/xengine-control-cli
 if ((CONFIGURE)); then
   scripts/configure_node_stage3.sh enp1s0f0np0 "${LOCAL_STATE}"
   ssh 192.168.99.121 \
-    "cd ${ROOT} && I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes scripts/configure_node_stage3.sh enp1s0f0np0 ${REMOTE_STATE}"
+    "cd '${ROOT}' && I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes scripts/configure_node_stage3.sh enp1s0f0np0 '${REMOTE_STATE}' && test -f '${REMOTE_STATE}'"
 fi
 
 if ((WITH_MONITOR)); then
