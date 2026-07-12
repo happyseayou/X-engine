@@ -5,12 +5,12 @@ bind_ip: 192.168.99.120
 owned_blocks: [0, 1, 2, 3, 4, 5, 6, 7]
 active_boards: [0, 1, 2, 3]
 rx_queues: [0, 1, 2, 3]
-cpu_affinity: [0, 1, 2, 3, 4, 5, 6, 7]
+cpu_affinity: [5, 6, 7, 8, 9, 15, 16, 14]
 transport:
   backend: packet-mmap
   worker_count: 8
   fanout_group: 637
-  ring_mb: 1024
+  ring_mb: 4096
   block_mb: 4
   frame_kb: 16
   batch_size: 8192
@@ -22,15 +22,16 @@ xdp:
   ring_size: 4096
   require_multi_buffer_segments: 3
 assembly:
-  reorder_depth_frames: 256
+  reorder_depth_frames: 4096
   timeout_ms: 5
-  gpu_batch_frames: 256
+  gpu_batch_frames: 3000
   queue_capacity: 65536
 gpu:
   device: 0
   enabled: true
   phase_table_path: null
 output:
+  enabled: false
   directory: /home/xieyangfan/xengine-data/stage3
   writer_queue_capacity: 8
 control:

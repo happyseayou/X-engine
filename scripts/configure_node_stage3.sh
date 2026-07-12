@@ -51,11 +51,29 @@ rss_queues="$(ethtool -x "${INTERFACE}" | awk '
   END{print max+0}')"
 irq_state="${STATE}.irqs"
 : >"${irq_state}"
-while read -r irq; do
-  [[ -n "${irq}" ]] || continue
+pci_address="$(basename "$(readlink -f "/sys/class/net/${INTERFACE}/device")")"
+mapfile -t rx_irq_pairs < <(awk -v pci="${pci_address}" '
+  $NF ~ ("^mlx5_comp[0-7]@pci:" pci "$") {
+    irq=$1; sub(":$", "", irq)
+    name=$NF; sub("^mlx5_comp", "", name); sub("@.*$", "", name)
+    print name, irq
+  }' /proc/interrupts | sort -n)
+((${#rx_irq_pairs[@]} == 8)) || {
+  echo "expected 8 mlx5 RX completion IRQs for ${pci_address}, found ${#rx_irq_pairs[@]}" >&2
+  exit 2
+}
+for pair in "${rx_irq_pairs[@]}"; do
+  read -r _ irq <<<"${pair}"
   affinity="$(cat "/proc/irq/${irq}/smp_affinity_list" 2>/dev/null || true)"
   [[ -n "${affinity}" ]] && printf '%s %s\n' "${irq}" "${affinity}" >>"${irq_state}"
-done < <(awk -v iface="${INTERFACE}" '$0~iface {gsub(":","",$1); print $1}' /proc/interrupts)
+done
+irqbalance_active="$(systemctl is-active irqbalance 2>/dev/null || true)"
+ntuple="$(ethtool -k "${INTERFACE}" | awk '/^ntuple-filters:/{print $2}')"
+ntuple_rules="$(ethtool -n "${INTERFACE}" 2>/dev/null | awk '/^Total /{print $2}')"
+[[ "${ntuple_rules:-0}" == 0 ]] || {
+  echo "${INTERFACE} already has ${ntuple_rules} ntuple rules; refusing to replace them" >&2
+  exit 2
+}
 
 {
   printf 'INTERFACE=%q\n' "${INTERFACE}"
@@ -67,6 +85,8 @@ done < <(awk -v iface="${INTERFACE}" '$0~iface {gsub(":","",$1); print $1}' /pro
   printf 'GOVERNOR=%q\n' "${governor}"
   printf 'RSS_QUEUES=%q\n' "${rss_queues}"
   printf 'IRQ_STATE=%q\n' "${irq_state}"
+  printf 'IRQBALANCE_ACTIVE=%q\n' "${irqbalance_active}"
+  printf 'NTUPLE=%q\n' "${ntuple}"
   printf 'XDP_DETACHED=%q\n' "${xdp_detached}"
   printf 'XDP_MODE=%q\n' "${xdp_mode}"
 } >"${STATE}"
@@ -84,14 +104,20 @@ fi
 sudo ip link set dev "${INTERFACE}" mtu 9000
 if ((combined < 8)); then sudo ethtool -L "${INTERFACE}" combined 8; fi
 sudo ethtool -X "${INTERFACE}" equal 8
+[[ "${ntuple}" == on ]] || sudo ethtool -K "${INTERFACE}" ntuple on
+for block in $(seq 0 15); do
+  sudo ethtool -N "${INTERFACE}" flow-type udp4 dst-port "$((4308 + block))" \
+    action "$((block % 8))" loc "$((1000 + block))"
+done
 sudo ethtool -G "${INTERFACE}" rx 8192 tx 8192
 sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
-irq_cpu=14
-while read -r irq _; do
+[[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
+irq_cpus=(0 1 2 3 4 10 11 12)
+for pair in "${rx_irq_pairs[@]}"; do
+  read -r index irq <<<"${pair}"
+  irq_cpu="${irq_cpus[index]}"
   echo "${irq_cpu}" | sudo tee "/proc/irq/${irq}/smp_affinity_list" >/dev/null || true
-  irq_cpu=$((irq_cpu + 1))
-  ((irq_cpu <= 17)) || irq_cpu=14
-done <"${irq_state}"
+done
 for governor_path in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [[ -e "${governor_path}" ]] || continue
   echo performance | sudo tee "${governor_path}" >/dev/null

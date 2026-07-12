@@ -13,7 +13,7 @@ __device__ void baseline_pair(uint32_t k, uint32_t n, uint32_t &i, uint32_t &j) 
 
 __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float *phasors,
                             uint32_t spectra, uint32_t channels, uint32_t inputs,
-                            double *out, uint64_t *counts) {
+                            bool packed_board_major, double *out, uint64_t *counts) {
     const uint32_t ncorr = inputs * (inputs + 1) / 2;
     const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= channels * ncorr) return;
@@ -25,8 +25,12 @@ __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float
     uint64_t count = 0;
     for (uint32_t t = 0; t < spectra; ++t) {
         if (!valid[t * inputs + a] || !valid[t * inputs + b]) continue;
-        const size_t ia = (((size_t)t * channels + channel) * inputs + a) * 2;
-        const size_t ib = (((size_t)t * channels + channel) * inputs + b) * 2;
+        const size_t ia = packed_board_major
+            ? ((((size_t)t * (inputs / 8) + a / 8) * channels + channel) * 8 + a % 8) * 2
+            : (((size_t)t * channels + channel) * inputs + a) * 2;
+        const size_t ib = packed_board_major
+            ? ((((size_t)t * (inputs / 8) + b / 8) * channels + channel) * 8 + b % 8) * 2
+            : (((size_t)t * channels + channel) * inputs + b) * 2;
         float ar = (float)iq[ia], ai = (float)iq[ia + 1];
         float br = (float)iq[ib], bi = (float)iq[ib + 1];
         if (phasors) {
@@ -100,7 +104,8 @@ extern "C" void *xengine_cuda_create(uint32_t max_spectra, uint32_t channels, ui
 
 extern "C" int xengine_cuda_correlate_persistent(void *opaque, const int16_t *iq,
     const uint8_t *input_valid, const float *phasors, uint32_t spectra,
-    double *visibility_sum, uint64_t *valid_count, char *error, size_t error_capacity) {
+    uint32_t packed_board_major, double *visibility_sum, uint64_t *valid_count,
+    char *error, size_t error_capacity) {
     Context *ctx = static_cast<Context *>(opaque);
     if (!ctx || !iq || !input_valid || !visibility_sum || !valid_count || !spectra || spectra > ctx->max_spectra) return -1;
     const size_t iq_bytes = (size_t)spectra * ctx->channels * ctx->inputs * 2 * sizeof(int16_t);
@@ -117,7 +122,7 @@ extern "C" int xengine_cuda_correlate_persistent(void *opaque, const int16_t *iq
     }
     cmac_kernel<<<(ctx->cells + 255) / 256, 256, 0, ctx->stream>>>(
         ctx->iq, ctx->valid, device_phasors, spectra, ctx->channels, ctx->inputs,
-        ctx->visibility, ctx->counts);
+        packed_board_major != 0, ctx->visibility, ctx->counts);
     RUN_TRY(cudaGetLastError());
     RUN_TRY(cudaMemcpyAsync(visibility_sum, ctx->visibility, ctx->cells * 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream));
     RUN_TRY(cudaMemcpyAsync(valid_count, ctx->counts, ctx->cells * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream));
@@ -146,7 +151,7 @@ extern "C" int xengine_cuda_correlate(const int16_t *iq, const uint8_t *input_va
     double *visibility_sum, uint64_t *valid_count, char *error, size_t error_capacity) {
     void *context = xengine_cuda_create(spectra, channels, inputs, error, error_capacity);
     if (!context) return -1;
-    int result = xengine_cuda_correlate_persistent(context, iq, input_valid, phasors, spectra,
+    int result = xengine_cuda_correlate_persistent(context, iq, input_valid, phasors, spectra, 0,
                                                     visibility_sum, valid_count, error, error_capacity);
     xengine_cuda_destroy(context);
     return result;

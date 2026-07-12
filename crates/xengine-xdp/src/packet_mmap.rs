@@ -11,6 +11,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr, slice,
     sync::atomic::{fence, Ordering},
+    time::{Duration, Instant},
 };
 
 const ETH_P_ALL: u16 = 0x0003;
@@ -328,6 +329,42 @@ impl PacketMmapTx {
         Ok(())
     }
 
+    pub fn drain(&mut self) -> Result<()> {
+        self.kick()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut busy = 0usize;
+            for frame in 0..self.frame_count {
+                let header = unsafe {
+                    self.mmap_ptr
+                        .add(frame * self.options.frame_bytes)
+                        .cast::<libc::tpacket2_hdr>()
+                };
+                let status = unsafe { ptr::read_volatile(&(*header).tp_status) };
+                if status == TP_STATUS_SEND_REQUEST || status == TP_STATUS_SENDING {
+                    busy += 1;
+                } else if status != 0 {
+                    bail!("PACKET_TX_RING drain saw status 0x{status:x}");
+                }
+            }
+            if busy == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("PACKET_TX_RING drain timed out with {busy} frames outstanding");
+            }
+            let mut poll = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut poll, 1, 10) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error()).context("poll PACKET_TX_RING drain");
+            }
+        }
+    }
+
     fn kick(&mut self) -> Result<()> {
         if self.pending == 0 {
             return Ok(());
@@ -355,7 +392,7 @@ impl PacketMmapTx {
 
 impl Drop for PacketMmapTx {
     fn drop(&mut self) {
-        let _ = self.flush();
+        let _ = self.drain();
         unsafe { libc::munmap(self.mmap_ptr.cast(), self.options.ring_bytes) };
     }
 }

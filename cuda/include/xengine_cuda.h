@@ -30,6 +30,7 @@ int xengine_cuda_correlate_persistent(
     const uint8_t *input_valid,
     const float *phasors,
     uint32_t spectra,
+    uint32_t packed_board_major,
     double *visibility_sum,
     uint64_t *valid_count,
     char *error,

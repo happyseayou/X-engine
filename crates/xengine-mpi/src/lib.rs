@@ -58,6 +58,7 @@ pub struct MpiContext {
     provided: i32,
     finalized: AtomicBool,
     control_gate: Mutex<()>,
+    coord_gate: Mutex<()>,
     io_gate: Mutex<()>,
 }
 unsafe impl Send for MpiContext {}
@@ -78,6 +79,7 @@ impl MpiContext {
             provided,
             finalized: AtomicBool::new(false),
             control_gate: Mutex::new(()),
+            coord_gate: Mutex::new(()),
             io_gate: Mutex::new(()),
         })
     }
@@ -105,7 +107,7 @@ impl MpiContext {
         rc(unsafe { xmpi_barrier_io() }, "I/O barrier")
     }
     pub fn all_ready(&self, local: bool) -> Result<bool> {
-        let _guard = self.io_gate.lock();
+        let _guard = self.coord_gate.lock();
         let mut all = 0;
         rc(
             unsafe { xmpi_all_true(local as i32, &mut all) },
@@ -137,6 +139,7 @@ impl MpiContext {
     pub fn finalize(&self) -> Result<()> {
         if !self.finalized.swap(true, Ordering::SeqCst) {
             let _control_guard = self.control_gate.lock();
+            let _coord_guard = self.coord_gate.lock();
             let _io_guard = self.io_gate.lock();
             rc(unsafe { xmpi_finalize() }, "MPI_Finalize")
         } else {

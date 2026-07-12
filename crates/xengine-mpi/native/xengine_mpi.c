@@ -6,6 +6,7 @@
 #include <string.h>
 
 static MPI_Comm control_comm = MPI_COMM_NULL;
+static MPI_Comm coord_comm = MPI_COMM_NULL;
 static MPI_Comm io_comm = MPI_COMM_NULL;
 
 typedef struct {
@@ -26,14 +27,17 @@ int xmpi_init(int *rank, int *size, int *provided) {
     CHECK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, rank));
     CHECK_MPI(MPI_Comm_size(MPI_COMM_WORLD, size));
     CHECK_MPI(MPI_Comm_dup(MPI_COMM_WORLD, &control_comm));
+    CHECK_MPI(MPI_Comm_dup(MPI_COMM_WORLD, &coord_comm));
     CHECK_MPI(MPI_Comm_dup(MPI_COMM_WORLD, &io_comm));
     MPI_Comm_set_errhandler(control_comm, MPI_ERRORS_RETURN);
+    MPI_Comm_set_errhandler(coord_comm, MPI_ERRORS_RETURN);
     MPI_Comm_set_errhandler(io_comm, MPI_ERRORS_RETURN);
     return 0;
 }
 
 int xmpi_finalize(void) {
     if (control_comm != MPI_COMM_NULL) MPI_Comm_free(&control_comm);
+    if (coord_comm != MPI_COMM_NULL) MPI_Comm_free(&coord_comm);
     if (io_comm != MPI_COMM_NULL) MPI_Comm_free(&io_comm);
     int finalized = 0; MPI_Finalized(&finalized);
     return finalized ? 0 : MPI_Finalize();
@@ -47,7 +51,7 @@ int xmpi_bcast_u64(uint64_t *value, int root) {
     return MPI_Bcast(value, 1, MPI_UINT64_T, root, control_comm) == MPI_SUCCESS ? 0 : -1;
 }
 int xmpi_all_true(int local, int *all) {
-    return MPI_Allreduce(&local, all, 1, MPI_INT, MPI_LAND, io_comm) == MPI_SUCCESS ? 0 : -1;
+    return MPI_Allreduce(&local, all, 1, MPI_INT, MPI_LAND, coord_comm) == MPI_SUCCESS ? 0 : -1;
 }
 int xmpi_gather_hash(const unsigned char *local, unsigned char *all, int root) {
     return MPI_Gather(local, 32, MPI_BYTE, all, 32, MPI_BYTE, root, io_comm) == MPI_SUCCESS ? 0 : -1;
@@ -60,6 +64,15 @@ static hid_t create_dataset(hid_t file, const char *name, hid_t type, int ndims,
     if (space < 0) return -1;
     hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
     if (dcpl < 0) { H5Sclose(space); return -1; }
+    hsize_t chunk[5] = {1, 1, 1, 1, 1};
+    for (int i = 0; i < ndims; ++i) chunk[i] = dims[i];
+    chunk[0] = 1;
+    if (ndims >= 4) chunk[1] = 1;
+    if (H5Pset_chunk(dcpl, ndims, chunk) < 0 ||
+        H5Pset_alloc_time(dcpl, H5D_ALLOC_TIME_INCR) < 0 ||
+        H5Pset_fill_time(dcpl, H5D_FILL_TIME_NEVER) < 0) {
+        H5Pclose(dcpl); H5Sclose(space); return -1;
+    }
     if (fill && H5Pset_fill_value(dcpl, type, fill) < 0) { H5Pclose(dcpl); H5Sclose(space); return -1; }
     hid_t ds = H5Dcreate2(file, name, type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
     H5Pclose(dcpl); H5Sclose(space); return ds;

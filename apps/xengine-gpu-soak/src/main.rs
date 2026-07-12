@@ -10,6 +10,8 @@ struct Args {
     required_spectra_per_second: f64,
     #[arg(long, default_value_t = 256)]
     batch_spectra: usize,
+    #[arg(long)]
+    packed_board_major: bool,
 }
 
 fn main() -> Result<()> {
@@ -21,13 +23,21 @@ fn main() -> Result<()> {
         *value = (index as i16).wrapping_mul(17);
     }
     let valid = vec![1u8; args.batch_spectra * inputs];
+    let packed = iq
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
     let mut gpu = xengine_gpu::GpuCorrelator::new(args.batch_spectra, channels, inputs)?;
     let deadline = Duration::from_secs(args.seconds);
     let start = Instant::now();
     let mut spectra = 0u64;
     let mut checksum = 0.0;
     while start.elapsed() < deadline {
-        let (vis, count) = gpu.correlate(&iq, &valid, None, args.batch_spectra)?;
+        let (vis, count) = if args.packed_board_major {
+            gpu.correlate_packed_board_major(&packed, &valid, args.batch_spectra)?
+        } else {
+            gpu.correlate(&iq, &valid, None, args.batch_spectra)?
+        };
         checksum += vis[0] + count[0] as f64;
         spectra += args.batch_spectra as u64;
     }

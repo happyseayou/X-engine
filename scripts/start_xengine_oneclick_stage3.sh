@@ -10,6 +10,7 @@ INTEGRATION_FRAMES=30000
 CONFIGURE=1
 WITH_MONITOR=1
 FULL_RATE=0
+WITH_HDF5=0
 MPI_PID=""; MONITOR_PID=""; STARTED=0
 
 usage() {
@@ -18,6 +19,7 @@ Usage: scripts/start_xengine_oneclick_stage3.sh [options]
   --observation-id ID       observation identifier
   --integration-frames N    must divide 1,800,000; default 30,000
   --full-rate               use the 100ms production writer deadline
+  --with-hdf5               enable collective HDF5 output (default: disabled)
   --no-configure            assume both nodes are already Stage3-tuned
   --no-monitor              do not launch the Web monitor
   -h, --help
@@ -31,6 +33,7 @@ while (($#)); do
     --observation-id) OBSERVATION_ID="$2"; shift 2 ;;
     --integration-frames) INTEGRATION_FRAMES="$2"; shift 2 ;;
     --full-rate) FULL_RATE=1; shift ;;
+    --with-hdf5) WITH_HDF5=1; shift ;;
     --no-configure) CONFIGURE=0; shift ;;
     --no-monitor) WITH_MONITOR=0; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -64,9 +67,13 @@ rm -f "${SESSION_FILE}"
 
 DEADLINE_MS=3600000
 ((FULL_RATE)) && DEADLINE_MS=100
-sed "s/integration_deadline_ms: 100/integration_deadline_ms: ${DEADLINE_MS}/" \
+OUTPUT_ENABLED=false
+((WITH_HDF5)) && OUTPUT_ENABLED=true
+sed -e "s/integration_deadline_ms: 100/integration_deadline_ms: ${DEADLINE_MS}/" \
+    -e "s/enabled: false/enabled: ${OUTPUT_ENABLED}/" \
   configs/spark-1-stage3.yaml >"${LOG_DIR}/spark-1-stage3.yaml"
-sed "s/integration_deadline_ms: 100/integration_deadline_ms: ${DEADLINE_MS}/" \
+sed -e "s/integration_deadline_ms: 100/integration_deadline_ms: ${DEADLINE_MS}/" \
+    -e "s/enabled: false/enabled: ${OUTPUT_ENABLED}/" \
   configs/spark-2-stage3.yaml >"${LOG_DIR}/spark-2-stage3.yaml"
 sed -e "s#${ROOT}/configs/spark-1-stage3.yaml#${LOG_DIR}/spark-1-stage3.yaml#" \
     -e "s#${ROOT}/configs/spark-2-stage3.yaml#${LOG_DIR}/spark-2-stage3.yaml#" \
@@ -147,9 +154,10 @@ STARTED=1
   printf 'OBSERVATION_ID=%q\n' "${OBSERVATION_ID}"
   printf 'XENGINE_LOG_DIR=%q\n' "${LOG_DIR}"
   printf 'FULL_RATE=%q\n' "${FULL_RATE}"
+  printf 'WITH_HDF5=%q\n' "${WITH_HDF5}"
 } >"${SESSION_FILE}"
 
-echo "X-engine running: observation=${OBSERVATION_ID}, full_rate=${FULL_RATE}"
+echo "X-engine running: observation=${OBSERVATION_ID}, full_rate=${FULL_RATE}, hdf5=${WITH_HDF5}"
 echo "Web: http://192.168.99.120:8080/"
 echo "Now start terminal 2 with: scripts/start_fengine_sim_oneclick_stage3.sh"
 echo "Press Ctrl-C here only after stopping the simulator."

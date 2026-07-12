@@ -102,8 +102,14 @@ pub struct GpuConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputConfig {
+    #[serde(default = "default_output_enabled")]
+    pub enabled: bool,
     pub directory: PathBuf,
     pub writer_queue_capacity: usize,
+}
+
+fn default_output_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

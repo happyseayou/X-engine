@@ -332,8 +332,14 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                     };
                     let mut generator = Generator::new(worker_config.clone())?;
                     let mut full_rate_packet = vec![0u8; xengine_xdp::packet::WIRE_PACKET_BYTES];
-                    let start = Instant::now();
                     let mut emitted = 0u64;
+                    let burst_packets = worker_config.pacing.burst_packets.max(1) as u64;
+                    let burst_period = Duration::from_secs_f64(
+                        burst_packets as f64
+                            / generator.packets_per_second() as f64
+                            / worker_config.pacing.rate_scale,
+                    );
+                    let mut next_burst = Instant::now() + burst_period;
                     while running.load(Ordering::Relaxed) {
                         if worker_config
                             .pacing
@@ -369,19 +375,22 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                                 std::hint::spin_loop();
                             }
                             emitted += 1;
-                            if emitted
-                                .is_multiple_of(worker_config.pacing.burst_packets.max(1) as u64)
-                            {
-                                let target = Duration::from_secs_f64(
-                                    emitted as f64
-                                        / generator.packets_per_second() as f64
-                                        / worker_config.pacing.rate_scale,
-                                );
-                                while start.elapsed() < target {
+                            if emitted.is_multiple_of(burst_packets) {
+                                while Instant::now() < next_burst {
                                     std::hint::spin_loop();
                                 }
+                                let now = Instant::now();
+                                next_burst =
+                                    if now.saturating_duration_since(next_burst) > burst_period {
+                                        now + burst_period
+                                    } else {
+                                        next_burst + burst_period
+                                    };
                             }
                         }
+                    }
+                    if let TxSocket::PacketMmap(socket) = &mut socket {
+                        socket.drain()?;
                     }
                     Ok(generator.stats)
                 })?,

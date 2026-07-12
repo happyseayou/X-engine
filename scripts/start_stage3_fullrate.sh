@@ -25,18 +25,19 @@ awk "BEGIN{exit !(${RATE_SCALE}>0 && ${RATE_SCALE}<=1)}"
 
 LOG_DIR="${ROOT}/run/stage3/${OBSERVATION_ID}"
 mkdir -p "${LOG_DIR}"
-RUNTIME_CLUSTER_CONFIG="${ROOT}/configs/cluster-stage3.yaml"
+RUNTIME_CLUSTER_CONFIG="${LOG_DIR}/cluster-stage3.yaml"
+deadline_ms=100
 if [[ "${RATE_SCALE}" != 1 && "${RATE_SCALE}" != 1.0 ]]; then
   deadline_ms="$((DURATION * 1000 + 10000))"
-  sed "s/integration_deadline_ms: 100/integration_deadline_ms: ${deadline_ms}/" \
-    configs/spark-1-stage3.yaml >"${LOG_DIR}/spark-1-stage3.yaml"
-  sed "s/integration_deadline_ms: 100/integration_deadline_ms: ${deadline_ms}/" \
-    configs/spark-2-stage3.yaml >"${LOG_DIR}/spark-2-stage3.yaml"
-  sed -e "s#${ROOT}/configs/spark-1-stage3.yaml#${LOG_DIR}/spark-1-stage3.yaml#" \
-      -e "s#${ROOT}/configs/spark-2-stage3.yaml#${LOG_DIR}/spark-2-stage3.yaml#" \
-      configs/cluster-stage3.yaml >"${LOG_DIR}/cluster-stage3.yaml"
-  RUNTIME_CLUSTER_CONFIG="${LOG_DIR}/cluster-stage3.yaml"
 fi
+for node in spark-1 spark-2; do
+  sed -e "s/integration_deadline_ms: 100/integration_deadline_ms: ${deadline_ms}/" \
+      -e "s/enabled: false/enabled: true/" \
+      "configs/${node}-stage3.yaml" >"${LOG_DIR}/${node}-stage3.yaml"
+done
+sed -e "s#${ROOT}/configs/spark-1-stage3.yaml#${LOG_DIR}/spark-1-stage3.yaml#" \
+    -e "s#${ROOT}/configs/spark-2-stage3.yaml#${LOG_DIR}/spark-2-stage3.yaml#" \
+    configs/cluster-stage3.yaml >"${RUNTIME_CLUSTER_CONFIG}"
 LOCAL_STATE="${LOG_DIR}/spark-1-network.state"
 REMOTE_STATE="/tmp/${OBSERVATION_ID}-spark-2-network.state"
 MPI_PID=""; MONITOR_PID=""; SIM1_PID=""; SIM2_PID=""; STARTED=0

@@ -43,6 +43,7 @@ mod ffi {
             input_valid: *const u8,
             phasors: *const f32,
             spectra: u32,
+            packed_board_major: u32,
             visibility_sum: *mut f64,
             valid_count: *mut u64,
             error: *mut c_char,
@@ -111,6 +112,10 @@ pub struct GpuCorrelator {
     #[cfg(feature = "cuda")]
     context: std::ptr::NonNull<std::ffi::c_void>,
 }
+
+// CUDA streams and allocations are owned by the context and may be handed to
+// one dedicated worker thread. They are never accessed concurrently.
+unsafe impl Send for GpuCorrelator {}
 
 impl GpuCorrelator {
     pub fn new(max_spectra: usize, channels: usize, inputs: usize) -> Result<Self, GpuError> {
@@ -183,6 +188,7 @@ impl GpuCorrelator {
                     input_valid.as_ptr(),
                     phasors.map_or(std::ptr::null(), |x| x.as_ptr()),
                     spectra as u32,
+                    0,
                     vis.as_mut_ptr(),
                     counts.as_mut_ptr(),
                     error.as_mut_ptr().cast(),
@@ -200,6 +206,54 @@ impl GpuCorrelator {
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (iq, input_valid, phasors, spectra, vis, counts);
+            Err(GpuError::Disabled)
+        }
+    }
+
+    pub fn correlate_packed_board_major(
+        &mut self,
+        iq: &[u8],
+        input_valid: &[u8],
+        spectra: usize,
+    ) -> Result<(Vec<f64>, Vec<u64>), GpuError> {
+        let expected = spectra * self.channels * self.inputs * 2 * std::mem::size_of::<i16>();
+        if iq.len() != expected || input_valid.len() != spectra * self.inputs {
+            return Err(GpuError::Shape("packed board-major input shape".into()));
+        }
+        if !self.inputs.is_multiple_of(8) || spectra > self.max_spectra {
+            return Err(GpuError::Shape("packed board-major dimensions".into()));
+        }
+        let cells = self.channels * correlation_count(self.inputs);
+        let mut vis = vec![0.0; cells * 2];
+        let mut counts = vec![0; cells];
+        #[cfg(feature = "cuda")]
+        {
+            let mut error = [0u8; 512];
+            let code = unsafe {
+                ffi::xengine_cuda_correlate_persistent(
+                    self.context.as_ptr(),
+                    iq.as_ptr().cast(),
+                    input_valid.as_ptr(),
+                    std::ptr::null(),
+                    spectra as u32,
+                    1,
+                    vis.as_mut_ptr(),
+                    counts.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            Ok((vis, counts))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (iq, input_valid, spectra, vis, counts);
             Err(GpuError::Disabled)
         }
     }
@@ -328,5 +382,21 @@ mod tests {
         let mut buffer = PinnedHostBuffer::<i16>::zeroed(4096).unwrap();
         buffer.as_mut_slice()[17] = -123;
         assert_eq!(buffer.as_mut_slice()[17], -123);
+    }
+
+    #[test]
+    fn packed_board_major_matches_input_major() {
+        let standard = [1i16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let packed = standard
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect::<Vec<_>>();
+        let valid = [1u8; 8];
+        let mut gpu = GpuCorrelator::new(1, 1, 8).unwrap();
+        let expected = gpu.correlate(&standard, &valid, None, 1).unwrap();
+        let actual = gpu
+            .correlate_packed_board_major(&packed, &valid, 1)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 }

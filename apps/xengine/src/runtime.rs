@@ -127,7 +127,7 @@ impl WorkerFailureGuard {
 
 impl Drop for WorkerFailureGuard {
     fn drop(&mut self) {
-        if !self.stop.load(Ordering::Relaxed) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
             self.metrics.engine_state.set(5);
             eprintln!("fatal Stage3 worker exit: {}", self.name);
             self.mpi.abort(75);
@@ -326,8 +326,14 @@ impl LifecycleHooks for EngineHooks {
         )));
         let quality = Arc::new(Mutex::new(QualityCounters::default()));
         let frozen_contract = Arc::new(Mutex::new(None::<FrozenSpecContract>));
-        let (payload_return, payload_pool) = bounded(32_768);
-        for _ in 0..32_768 {
+        let payload_pool_capacity = self
+            .node
+            .assembly
+            .queue_capacity
+            .checked_mul(self.node.active_boards.len())
+            .ok_or_else(|| anyhow::anyhow!("payload pool capacity overflow"))?;
+        let (payload_return, payload_pool) = bounded(payload_pool_capacity);
+        for _ in 0..payload_pool_capacity {
             payload_return
                 .try_send(Box::new([0u8; PAYLOAD_BYTES]))
                 .expect("new payload pool has capacity");
@@ -578,9 +584,14 @@ fn send_spectrum(
     metrics: &Metrics,
     spectrum: AssembledSpectrum,
 ) -> Result<()> {
-    sender
-        .try_send(spectrum)
-        .map_err(|_| anyhow::anyhow!("bounded assembler-to-GPU queue full"))?;
+    sender.try_send(spectrum).map_err(|error| match error {
+        crossbeam_channel::TrySendError::Full(_) => {
+            anyhow::anyhow!("bounded assembler-to-GPU queue full")
+        }
+        crossbeam_channel::TrySendError::Disconnected(_) => {
+            anyhow::anyhow!("assembler-to-GPU queue disconnected")
+        }
+    })?;
     let depth = sender.len() as i64;
     metrics.assembly_queue_depth.set(depth);
     if depth > metrics.assembly_queue_high_water.get() {
@@ -697,14 +708,59 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         hostname,
         payload_return,
     } = context;
+    pin_current_thread(17)?;
     const TELEMETRY_FRAMES: u64 = 3_000;
     let input_count = observation.active_board_ids.len() * usize::from(INPUTS_PER_BOARD);
-    let mut gpu = xengine_gpu::GpuCorrelator::new(
-        node.assembly.gpu_batch_frames,
-        usize::from(CHANNELS_PER_BLOCK),
-        input_count,
-    )?;
-    let mut stager = BatchStager::new(node.assembly.gpu_batch_frames, input_count)?;
+    let (completion_sender, completion_receiver) = bounded::<GpuCompletion>(32);
+    let mut gpu_senders = Vec::new();
+    let mut gpu_workers = Vec::new();
+    for worker_index in 0..2usize {
+        let (job_sender, job_receiver) = bounded::<GpuJob>(8);
+        let result_sender = completion_sender.clone();
+        let mut gpu = xengine_gpu::GpuCorrelator::new(
+            node.assembly.gpu_batch_frames,
+            usize::from(CHANNELS_PER_BLOCK),
+            input_count,
+        )?;
+        let mut stager = BatchStager::new(node.assembly.gpu_batch_frames, input_count)?;
+        let worker_metrics = metrics.clone();
+        let worker_payload_return = payload_return.clone();
+        gpu_workers.push(
+            thread::Builder::new()
+                .name(format!("xengine-gpu-{worker_index}"))
+                .spawn(move || -> Result<()> {
+                    pin_current_thread(18 + worker_index)?;
+                    while let Ok(mut job) = job_receiver.recv() {
+                        let started = Instant::now();
+                        let result = correlate_batch(
+                            &job.pending.spectra,
+                            input_count,
+                            &mut gpu,
+                            &mut stager,
+                        );
+                        recycle_payloads(&mut job.pending.spectra, &worker_payload_return);
+                        let latency_us = started.elapsed().as_micros().min(i64::MAX as u128) as i64;
+                        if result.is_err() {
+                            worker_metrics.gpu_errors.inc();
+                        } else {
+                            worker_metrics.gpu_batches.inc();
+                            worker_metrics.gpu_batch_latency_us.set(latency_us);
+                        }
+                        result_sender
+                            .send(GpuCompletion {
+                                block: job.block,
+                                integration_id: job.integration_id,
+                                telemetry_id: job.pending.telemetry_id,
+                                result: result.map_err(|error| format!("{error:#}")),
+                            })
+                            .map_err(|_| anyhow::anyhow!("GPU completion queue disconnected"))?;
+                    }
+                    Ok(())
+                })?,
+        );
+        gpu_senders.push(job_sender);
+    }
+    drop(completion_sender);
     let mut batches: HashMap<(u16, u64), PendingBatch> = HashMap::new();
     let mut integrations: HashMap<u64, Integration> = HashMap::new();
     let mut telemetry_windows: HashMap<u64, TelemetryAccum> = HashMap::new();
@@ -713,12 +769,72 @@ fn process_loop(context: ProcessContext) -> Result<()> {
     if !1_800_000u64.is_multiple_of(u64::from(observation.integration_frames)) {
         bail!("integration_frames must divide the 1,800,000-spectrum collective window")
     }
-    let mut writer: Option<(u64, ParallelWindowWriter)> = None;
+    let (writer_sender, writer_thread) = if node.output.enabled {
+        let (sender, receiver) = bounded::<VisibilityChunk>(node.output.writer_queue_capacity);
+        let writer_mpi = mpi.clone();
+        let writer_root = output_root.clone();
+        let writer_metrics = metrics.clone();
+        let writer_guard_metrics = metrics.clone();
+        let writer_stop = stop.clone();
+        let writer_guard_mpi = mpi.clone();
+        let thread = thread::Builder::new()
+            .name("xengine-hdf5-writer".into())
+            .spawn(move || -> Result<()> {
+                let _guard = WorkerFailureGuard::new(
+                    "hdf5-writer",
+                    writer_stop,
+                    writer_guard_metrics,
+                    writer_guard_mpi,
+                );
+                let mut active: Option<(u64, ParallelWindowWriter)> = None;
+                while let Ok(chunk) = receiver.recv() {
+                    write_collective(
+                        &mut active,
+                        writer_mpi.clone(),
+                        &writer_root,
+                        slots_per_file,
+                        &chunk,
+                        &writer_metrics,
+                    )?;
+                }
+                if let Some((_, writer)) = active.take() {
+                    if let Some(manifest) = writer.close()? {
+                        writer_metrics.writer_bytes.inc_by(manifest.hdf5_bytes);
+                    }
+                }
+                Ok(())
+            })?;
+        (Some(sender), Some(thread))
+    } else {
+        (None, None)
+    };
     let mut stream_seen = false;
     let mut coordination_epoch: Option<Instant> = None;
     let mut last_coordination = Instant::now() - Duration::from_secs(1);
     let mut next_integration_to_write = 0u64;
+    let mut gpu_inflight = 0usize;
+    let mut spectra_dequeued = 0u64;
+    let mut completions_seen = 0u64;
+    let mut last_pipeline_report = Instant::now();
     while !stop.load(Ordering::Relaxed) || !receiver.is_empty() {
+        while let Ok(completion) = completion_receiver.try_recv() {
+            gpu_inflight = gpu_inflight.saturating_sub(1);
+            completions_seen += 1;
+            apply_gpu_completion(
+                completion,
+                &node,
+                &observation,
+                input_count,
+                &telemetry,
+                &metrics,
+                rank,
+                &hostname,
+                &mut telemetry_windows,
+                &mut integrations,
+                &mut last_telemetry_publish,
+                node.output.enabled,
+            )?;
+        }
         let maybe_spectrum = match receiver.recv_timeout(Duration::from_millis(10)) {
             Ok(x) => Some(x),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
@@ -726,6 +842,7 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         };
         metrics.assembly_queue_depth.set(receiver.len() as i64);
         if let Some(spectrum) = maybe_spectrum {
+            spectra_dequeued += 1;
             stream_seen = true;
             if spectrum.sample0 < observation.epoch_sample0 {
                 continue;
@@ -749,62 +866,35 @@ fn process_loop(context: ProcessContext) -> Result<()> {
                 });
             group.spectra.push(spectrum);
             if group.spectra.len() >= group.capacity {
-                let mut ready = batches.remove(&(block, integration_id)).unwrap();
-                let gpu_start = Instant::now();
-                let result = correlate_batch(&ready.spectra, input_count, &mut gpu, &mut stager)
-                    .inspect_err(|_| {
-                        metrics.gpu_errors.inc();
-                    })?;
-                recycle_payloads(&mut ready.spectra, &payload_return);
-                metrics
-                    .gpu_batch_latency_us
-                    .set(gpu_start.elapsed().as_micros().min(i64::MAX as u128) as i64);
-                metrics.gpu_batches.inc();
-                let partial = {
-                    let telemetry_window = telemetry_windows
-                        .entry(ready.telemetry_id)
-                        .or_insert_with(|| {
-                            TelemetryAccum::new(&node, input_count, ready.telemetry_id)
-                        });
-                    telemetry_window.add(block, &result);
-                    (!telemetry_window.complete(TELEMETRY_FRAMES as usize)
-                        && last_telemetry_publish.elapsed() >= Duration::from_millis(100))
-                    .then(|| telemetry_window.clone())
-                };
-                if telemetry_windows
-                    .get(&ready.telemetry_id)
-                    .is_some_and(|x| x.complete(TELEMETRY_FRAMES as usize))
-                {
-                    let complete = telemetry_windows.remove(&ready.telemetry_id).unwrap();
-                    telemetry.publish(complete.finish(
-                        &node,
-                        &observation,
-                        &telemetry,
-                        &metrics,
-                        rank,
-                        &hostname,
-                    ));
-                    last_telemetry_publish = Instant::now();
-                } else if let Some(partial) = partial {
-                    telemetry.publish(partial.finish(
-                        &node,
-                        &observation,
-                        &telemetry,
-                        &metrics,
-                        rank,
-                        &hostname,
-                    ));
-                    last_telemetry_publish = Instant::now();
-                }
-                let integration = integrations.entry(integration_id).or_insert_with(|| {
-                    Integration::new(&node, &observation, input_count, integration_id)
-                });
-                integration.add(block, result);
+                let pending = batches.remove(&(block, integration_id)).unwrap();
+                let worker = usize::from(block - node.owned_blocks[0]) % gpu_senders.len();
+                gpu_senders[worker]
+                    .send(GpuJob {
+                        block,
+                        integration_id,
+                        pending,
+                    })
+                    .map_err(|_| anyhow::anyhow!("GPU job worker exited"))?;
+                gpu_inflight += 1;
             }
         }
-        if last_coordination.elapsed() >= Duration::from_millis(10) {
+        if last_pipeline_report.elapsed() >= Duration::from_secs(1) {
+            eprintln!(
+                "Stage3 rank={} pipeline queue={} dequeued={} gpu_inflight={} completions={} pending_batches={} integrations={} writer_queue={}",
+                rank,
+                receiver.len(),
+                spectra_dequeued,
+                gpu_inflight,
+                completions_seen,
+                batches.len(),
+                integrations.len(),
+                writer_sender.as_ref().map_or(0, |sender| sender.len()),
+            );
+            last_pipeline_report = Instant::now();
+        }
+        if node.output.enabled && last_coordination.elapsed() >= Duration::from_millis(10) {
             if coordination_epoch.is_none() {
-                if mpi.all_ready(stream_seen)? {
+                if stream_seen && mpi.all_ready(true)? {
                     coordination_epoch = Some(Instant::now());
                 }
             } else {
@@ -821,7 +911,7 @@ fn process_loop(context: ProcessContext) -> Result<()> {
                 ) + Duration::from_millis(node.transport.integration_deadline_ms);
                 let local_ready =
                     complete || coordination_epoch.is_some_and(|epoch| epoch.elapsed() >= deadline);
-                if mpi.all_ready(local_ready)? {
+                if local_ready && mpi.all_ready(true)? {
                     let integration = integrations
                         .remove(&next_integration_to_write)
                         .unwrap_or_else(|| {
@@ -834,14 +924,11 @@ fn process_loop(context: ProcessContext) -> Result<()> {
                         });
                     let mut chunk = integration.finish(&node, &observation);
                     chunk.quality = quality.lock().clone();
-                    write_collective(
-                        &mut writer,
-                        mpi.clone(),
-                        &output_root,
-                        slots_per_file,
-                        &chunk,
-                        &metrics,
-                    )?;
+                    writer_sender
+                        .as_ref()
+                        .expect("writer exists when output is enabled")
+                        .try_send(chunk)
+                        .map_err(|_| anyhow::anyhow!("bounded HDF5 writer queue full"))?;
                     metrics.completed_integrations.inc();
                     next_integration_to_write += 1;
                 }
@@ -849,30 +936,52 @@ fn process_loop(context: ProcessContext) -> Result<()> {
             last_coordination = Instant::now();
         }
     }
-    for ((block, integration_id), mut pending) in batches {
-        let result = correlate_batch(&pending.spectra, input_count, &mut gpu, &mut stager)
-            .inspect_err(|_| {
-                metrics.gpu_errors.inc();
-            })?;
-        recycle_payloads(&mut pending.spectra, &payload_return);
-        metrics.gpu_batches.inc();
-        telemetry_windows
-            .entry(pending.telemetry_id)
-            .or_insert_with(|| TelemetryAccum::new(&node, input_count, pending.telemetry_id))
-            .add(block, &result);
-        integrations
-            .entry(integration_id)
-            .or_insert_with(|| Integration::new(&node, &observation, input_count, integration_id))
-            .add(block, result);
+    for ((block, integration_id), pending) in batches {
+        let worker = usize::from(block - node.owned_blocks[0]) % gpu_senders.len();
+        gpu_senders[worker]
+            .send(GpuJob {
+                block,
+                integration_id,
+                pending,
+            })
+            .map_err(|_| anyhow::anyhow!("GPU job worker exited"))?;
+        gpu_inflight += 1;
+    }
+    drop(gpu_senders);
+    while gpu_inflight != 0 {
+        let completion = completion_receiver
+            .recv()
+            .map_err(|_| anyhow::anyhow!("GPU completion workers exited early"))?;
+        gpu_inflight -= 1;
+        apply_gpu_completion(
+            completion,
+            &node,
+            &observation,
+            input_count,
+            &telemetry,
+            &metrics,
+            rank,
+            &hostname,
+            &mut telemetry_windows,
+            &mut integrations,
+            &mut last_telemetry_publish,
+            node.output.enabled,
+        )?;
+    }
+    for worker in gpu_workers {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
     }
     // Only coordinator-approved integration IDs enter collective I/O. Pending
     // partial integrations are deliberately discarded during shutdown so the
     // two ranks cannot call HDF5 collectives in different orders.
     drop(integrations);
-    if let Some((_, writer)) = writer.take() {
-        if let Some(manifest) = writer.close()? {
-            metrics.writer_bytes.inc_by(manifest.hdf5_bytes);
-        }
+    drop(writer_sender);
+    if let Some(writer_thread) = writer_thread {
+        writer_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("HDF5 writer thread panicked"))??;
     }
     Ok(())
 }
@@ -881,6 +990,69 @@ struct PendingBatch {
     capacity: usize,
     telemetry_id: u64,
     spectra: Vec<AssembledSpectrum>,
+}
+
+struct GpuJob {
+    block: u16,
+    integration_id: u64,
+    pending: PendingBatch,
+}
+
+struct GpuCompletion {
+    block: u16,
+    integration_id: u64,
+    telemetry_id: u64,
+    result: std::result::Result<BatchResult, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_gpu_completion(
+    completion: GpuCompletion,
+    node: &NodeConfig,
+    observation: &StartObservationRequest,
+    input_count: usize,
+    telemetry: &TelemetryHub,
+    metrics: &Metrics,
+    rank: u32,
+    hostname: &str,
+    telemetry_windows: &mut HashMap<u64, TelemetryAccum>,
+    integrations: &mut HashMap<u64, Integration>,
+    last_telemetry_publish: &mut Instant,
+    output_enabled: bool,
+) -> Result<()> {
+    const TELEMETRY_FRAMES: usize = 3_000;
+    let result = completion
+        .result
+        .map_err(|error| anyhow::anyhow!("GPU block {}: {error}", completion.block))?;
+    let partial = {
+        let window = telemetry_windows
+            .entry(completion.telemetry_id)
+            .or_insert_with(|| TelemetryAccum::new(node, input_count, completion.telemetry_id));
+        window.add(completion.block, &result);
+        (!window.complete(TELEMETRY_FRAMES)
+            && last_telemetry_publish.elapsed() >= Duration::from_millis(100))
+        .then(|| window.clone())
+    };
+    if telemetry_windows
+        .get(&completion.telemetry_id)
+        .is_some_and(|window| window.complete(TELEMETRY_FRAMES))
+    {
+        let complete = telemetry_windows.remove(&completion.telemetry_id).unwrap();
+        telemetry.publish(complete.finish(node, observation, telemetry, metrics, rank, hostname));
+        *last_telemetry_publish = Instant::now();
+    } else if let Some(partial) = partial {
+        telemetry.publish(partial.finish(node, observation, telemetry, metrics, rank, hostname));
+        *last_telemetry_publish = Instant::now();
+    }
+    if output_enabled {
+        integrations
+            .entry(completion.integration_id)
+            .or_insert_with(|| {
+                Integration::new(node, observation, input_count, completion.integration_id)
+            })
+            .add(completion.block, result);
+    }
+    Ok(())
 }
 
 fn recycle_payloads(
@@ -904,7 +1076,7 @@ struct BatchResult {
 }
 
 struct BatchStager {
-    iq: xengine_gpu::PinnedHostBuffer<i16>,
+    iq: xengine_gpu::PinnedHostBuffer<u8>,
     valid: xengine_gpu::PinnedHostBuffer<u8>,
     channels: usize,
     inputs: usize,
@@ -914,7 +1086,9 @@ impl BatchStager {
     fn new(max_spectra: usize, inputs: usize) -> Result<Self> {
         let channels = usize::from(CHANNELS_PER_BLOCK);
         Ok(Self {
-            iq: xengine_gpu::PinnedHostBuffer::zeroed(max_spectra * channels * inputs * 2)?,
+            iq: xengine_gpu::PinnedHostBuffer::zeroed(
+                max_spectra * channels * inputs * 2 * std::mem::size_of::<i16>(),
+            )?,
             valid: xengine_gpu::PinnedHostBuffer::zeroed(max_spectra * inputs)?,
             channels,
             inputs,
@@ -931,7 +1105,7 @@ fn correlate_batch(
     let t = spectra.len();
     let channels = stager.channels;
     debug_assert_eq!(inputs, stager.inputs);
-    let iq_len = t * channels * inputs * 2;
+    let iq_len = t * channels * inputs * 2 * std::mem::size_of::<i16>();
     let valid_len = t * inputs;
     let iq = &mut stager.iq.as_mut_slice()[..iq_len];
     let valid = &mut stager.valid.as_mut_slice()[..valid_len];
@@ -943,20 +1117,11 @@ fn correlate_batch(
             for input in 0..usize::from(INPUTS_PER_BOARD) {
                 valid[time * inputs + board_slot * usize::from(INPUTS_PER_BOARD) + input] = 1;
             }
-            for channel in 0..channels {
-                for board_input in 0..usize::from(INPUTS_PER_BOARD) {
-                    let source = (channel * usize::from(INPUTS_PER_BOARD) + board_input) * 4;
-                    let input = board_slot * usize::from(INPUTS_PER_BOARD) + board_input;
-                    let destination = ((time * channels + channel) * inputs + input) * 2;
-                    iq[destination] =
-                        i16::from_le_bytes(payload[source..source + 2].try_into().unwrap());
-                    iq[destination + 1] =
-                        i16::from_le_bytes(payload[source + 2..source + 4].try_into().unwrap());
-                }
-            }
+            let destination = (time * spectra[time].payloads.len() + board_slot) * PAYLOAD_BYTES;
+            iq[destination..destination + PAYLOAD_BYTES].copy_from_slice(payload.as_slice());
         }
     }
-    let (vis, count) = gpu.correlate(iq, valid, None, t)?;
+    let (vis, count) = gpu.correlate_packed_board_major(iq, valid, t)?;
     Ok(BatchResult {
         vis,
         count,
