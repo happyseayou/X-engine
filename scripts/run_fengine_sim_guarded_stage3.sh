@@ -3,15 +3,19 @@ set -Eeuo pipefail
 
 CONFIG="${1:?usage: run_fengine_sim_guarded_stage3.sh CONFIG [CONTROL_ENDPOINT]}"
 ENDPOINT="${2:-http://192.168.99.120:50051}"
+DONE_FILE="${3:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIM_BIN="${FENGINE_SIM_BIN:-/usr/local/lib/xengine-stage3/fengine-sim}"
 CONTROL_BIN="${XENGINE_CONTROL_BIN:-${ROOT}/target/release/xengine-control-cli}"
 SIM_PID=""
 
 cleanup() {
+  rc=$?
   trap - EXIT INT TERM
   [[ -z "${SIM_PID}" ]] || kill "${SIM_PID}" 2>/dev/null || true
   [[ -z "${SIM_PID}" ]] || wait "${SIM_PID}" 2>/dev/null || true
+  [[ -z "${DONE_FILE}" ]] || printf '%s\n' "${rc}" >"${DONE_FILE}"
+  exit "${rc}"
 }
 trap cleanup EXIT INT TERM
 

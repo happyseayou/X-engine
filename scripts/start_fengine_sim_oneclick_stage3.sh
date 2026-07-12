@@ -9,6 +9,7 @@ RATE_SCALE=0.01
 DURATION=0
 SIM_FULL_RATE=0
 SIM1_PID=""; SIM2_PID=""
+REMOTE_DONE=""
 
 usage() {
   cat <<'EOF'
@@ -75,6 +76,8 @@ SPECTRA_LIMIT=null
 if ((DURATION > 0)); then
   SPECTRA_LIMIT="$(awk "BEGIN{printf \"%d\", ${DURATION} * 30000 * ${RATE_SCALE}}")"
 fi
+REMOTE_DONE="${LOG_DIR}/spark-2.done"
+rm -f "${REMOTE_DONE}"
 
 cleanup() {
   rc=$?
@@ -104,7 +107,8 @@ SIM2_PID="$(ssh 192.168.99.121 "
       -e 's/start_unix_ns: null/start_unix_ns: ${START_NS}/' \\
       -e 's/spectra_limit: null/spectra_limit: ${SPECTRA_LIMIT}/' \\
       configs/sim-spark-2-to-spark-1-stage3.yaml >${LOG_DIR}/spark-2.yaml
-  nohup scripts/run_fengine_sim_guarded_stage3.sh ${LOG_DIR}/spark-2.yaml \\
+  nohup scripts/run_fengine_sim_guarded_stage3.sh ${LOG_DIR}/spark-2.yaml \
+    http://192.168.99.120:50051 ${REMOTE_DONE} \\
     >${LOG_DIR}/spark-2.log 2>&1 & echo \$!")"
 {
   printf 'SIM1_PID=%q\n' "${SIM1_PID}"
@@ -118,9 +122,18 @@ echo "Press Ctrl-C to stop both simulators."
 wait "${SIM1_PID}"
 SIM1_PID=""
 if ((DURATION > 0)); then
-  for _ in $(seq 1 120); do
-    timeout 5 ssh -n -o ConnectTimeout=3 192.168.99.121 \
-      "kill -0 ${SIM2_PID} 2>/dev/null" || break
+  for _ in $(seq 1 "$((DURATION + 30))"); do
+    [[ ! -f "${REMOTE_DONE}" ]] || break
     sleep 1
   done
+  [[ -f "${REMOTE_DONE}" ]] || {
+    echo "remote simulator did not publish completion within grace period" >&2
+    exit 1
+  }
+  remote_rc="$(<"${REMOTE_DONE}")"
+  [[ "${remote_rc}" == 0 ]] || {
+    echo "remote simulator failed with status ${remote_rc}" >&2
+    exit "${remote_rc}"
+  }
+  SIM2_PID=""
 fi
