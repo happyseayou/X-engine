@@ -1,0 +1,26 @@
+schema_version: 1
+interface: enp1s0f0np0
+source_ip: 192.168.99.121
+source_mac: "4c:bb:47:2b:02:21"
+destination_ip: 192.168.99.120
+destination_mac: "4c:bb:47:2b:42:6e"
+blocks: [0, 1, 2, 3, 4, 5, 6, 7]
+board_ids: [0, 1, 2, 3]
+tx_queues: [4, 5, 6, 7]
+cpu_affinity: [10, 11, 12, 13]
+xdp:
+  mode: zero-copy
+  frame_size: 4096
+  umem_frames: 16384
+  ring_size: 4096
+  require_multi_buffer_segments: 3
+pattern:
+  kind: tone
+  amplitude: 2048
+  period_spectra: 256
+pacing:
+  spectrum_rate_hz: 30000
+  rate_scale: 1.0
+  burst_packets: 64
+  full_rate: true
+impairments: {}

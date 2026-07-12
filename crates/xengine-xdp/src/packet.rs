@@ -1,0 +1,144 @@
+use std::net::Ipv4Addr;
+use thiserror::Error;
+use xengine_protocol::{Stage1Header, UDP_PAYLOAD_BYTES};
+
+pub const ETHERNET_HEADER: usize = 14;
+pub const IPV4_HEADER: usize = 20;
+pub const UDP_HEADER: usize = 8;
+pub const WIRE_PACKET_BYTES: usize = ETHERNET_HEADER + IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES;
+pub const L3_PACKET_BYTES: usize = IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES;
+
+#[derive(Debug, Clone)]
+pub struct WireSpec<'a> {
+    pub source_mac: [u8; 6],
+    pub destination_mac: [u8; 6],
+    pub source_ip: Ipv4Addr,
+    pub destination_ip: Ipv4Addr,
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub header: Stage1Header,
+    pub payload: &'a [u8],
+}
+
+pub fn build_wire_packet(spec: &WireSpec<'_>) -> Result<Vec<u8>, PacketError> {
+    if spec.payload.len() != xengine_protocol::PAYLOAD_BYTES {
+        return Err(PacketError::Payload(spec.payload.len()));
+    }
+    let mut out = vec![0u8; WIRE_PACKET_BYTES];
+    out[0..6].copy_from_slice(&spec.destination_mac);
+    out[6..12].copy_from_slice(&spec.source_mac);
+    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut out[ETHERNET_HEADER..ETHERNET_HEADER + IPV4_HEADER];
+    ip[0] = 0x45;
+    ip[2..4]
+        .copy_from_slice(&((IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&spec.source_ip.octets());
+    ip[16..20].copy_from_slice(&spec.destination_ip.octets());
+    let checksum = ipv4_checksum(ip);
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let udp_start = ETHERNET_HEADER + IPV4_HEADER;
+    let udp = &mut out[udp_start..udp_start + UDP_HEADER];
+    udp[0..2].copy_from_slice(&spec.source_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&spec.destination_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&((UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
+    // IPv4 UDP checksum deliberately zero, matching the temporary interface.
+    let data = udp_start + UDP_HEADER;
+    out[data..data + xengine_protocol::HEADER_BYTES].copy_from_slice(&spec.header.encode());
+    out[data + xengine_protocol::HEADER_BYTES..].copy_from_slice(spec.payload);
+    Ok(out)
+}
+
+pub fn udp_payload(wire: &[u8]) -> Result<(u16, &[u8]), PacketError> {
+    let (ip, expected_len) = match wire.len() {
+        WIRE_PACKET_BYTES => {
+            if u16::from_be_bytes([wire[12], wire[13]]) != 0x0800 {
+                return Err(PacketError::NotUdpIpv4);
+            }
+            (ETHERNET_HEADER, WIRE_PACKET_BYTES)
+        }
+        L3_PACKET_BYTES => (0, L3_PACKET_BYTES),
+        _ => {
+            return Err(PacketError::WireLength(wire.len()));
+        }
+    };
+    if wire.len() != expected_len || wire[ip + 9] != 17 {
+        return Err(PacketError::WireLength(wire.len()));
+    }
+    let ihl = usize::from(wire[ip] & 0x0f) * 4;
+    if ihl != IPV4_HEADER {
+        return Err(PacketError::NotUdpIpv4);
+    }
+    let udp = ip + ihl;
+    let destination_port = u16::from_be_bytes([wire[udp + 2], wire[udp + 3]]);
+    Ok((destination_port, &wire[udp + UDP_HEADER..]))
+}
+
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in header.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PacketError {
+    #[error("sample payload is {0} bytes")]
+    Payload(usize),
+    #[error("wire packet is {0} bytes")]
+    WireLength(usize),
+    #[error("packet is not a fixed-header IPv4 UDP datagram")]
+    NotUdpIpv4,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn builds_parseable_jumbo_frame() {
+        let payload = [7u8; xengine_protocol::PAYLOAD_BYTES];
+        let header = Stage1Header::new(1, 2, 3);
+        let wire = build_wire_packet(&WireSpec {
+            source_mac: [1; 6],
+            destination_mac: [2; 6],
+            source_ip: "10.0.0.1".parse().unwrap(),
+            destination_ip: "10.0.0.2".parse().unwrap(),
+            source_port: 44002,
+            destination_port: header.destination_port(),
+            header,
+            payload: &payload,
+        })
+        .unwrap();
+        let (port, datagram) = udp_payload(&wire).unwrap();
+        let (decoded, samples) = Stage1Header::validate_datagram(datagram, port).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(samples, payload);
+    }
+
+    #[test]
+    fn parses_l3_start_frame_from_mlx5_xdp_path() {
+        let payload = [7u8; xengine_protocol::PAYLOAD_BYTES];
+        let header = Stage1Header::new(1, 2, 3);
+        let wire = build_wire_packet(&WireSpec {
+            source_mac: [1; 6],
+            destination_mac: [2; 6],
+            source_ip: "10.0.0.1".parse().unwrap(),
+            destination_ip: "10.0.0.2".parse().unwrap(),
+            source_port: 44002,
+            destination_port: header.destination_port(),
+            header,
+            payload: &payload,
+        })
+        .unwrap();
+        let (port, datagram) = udp_payload(&wire[ETHERNET_HEADER..]).unwrap();
+        let (decoded, samples) = Stage1Header::validate_datagram(datagram, port).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(samples, payload);
+    }
+}

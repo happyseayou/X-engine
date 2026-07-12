@@ -1,0 +1,17 @@
+[package]
+name = "xengine-xdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+xengine-config = { path = "../xengine-config" }
+xengine-protocol = { path = "../xengine-protocol" }
+
+[build-dependencies]
+cc = "1.2"
+

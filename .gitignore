@@ -1,0 +1,12 @@
+/target/
+/build/
+/run/
+/perf.data
+*.h5
+*.h5.tmp
+*.manifest.json
+*.runtime.json
+*.o
+*.a
+.idea/
+.vscode/

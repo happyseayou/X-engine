@@ -1,0 +1,42 @@
+syntax = "proto3";
+package xengine.telemetry.v1;
+
+message SubscribeRequest { string client_id = 1; }
+message Baseline { uint32 input_i = 1; uint32 input_j = 2; }
+message SelectionRequest { repeated uint32 input_ids = 1; repeated Baseline baselines = 2; }
+message SelectionReply { bool accepted = 1; string error = 2; }
+message TelemetryConfigRequest {}
+message TelemetryConfigReply {
+  uint32 rank = 1; string hostname = 2; repeated uint32 blocks = 3;
+  uint32 channel_count = 4; uint32 input_count = 5;
+  uint32 refresh_hz = 6; uint32 window_spectra = 7;
+}
+message MetricSnapshot {
+  string state = 1; double packet_rate = 2; uint64 dropped_packets = 3;
+  uint64 late_packets = 4; uint64 duplicate_packets = 5;
+  uint64 ring_depth = 6; uint64 queue_depth = 7;
+  double gpu_batch_latency_ms = 8; string gpu_error = 9;
+  double mpi_collective_latency_ms = 10; int32 mpi_collective_mode = 11;
+  uint32 mpi_no_collective_cause = 12; double hdf5_window_progress = 13;
+  double hdf5_throughput_mib_s = 14; string hdf5_error = 15;
+}
+message TelemetryFrame {
+  uint32 rank = 1; string hostname = 2; uint64 window_id = 3;
+  uint64 sample0_start = 4; uint64 sample0_end = 5;
+  uint32 block_start = 6; uint32 block_count = 7;
+  uint32 channel_count = 8; uint32 input_count = 9;
+  repeated float auto_power = 10;
+  repeated Baseline baselines = 11;
+  repeated float baseline_real = 12;
+  repeated float baseline_imag = 13;
+  repeated uint32 valid_count = 14;
+  repeated uint32 flags = 15;
+  MetricSnapshot metrics = 16;
+  uint64 overwritten_frames = 17;
+}
+
+service TelemetryService {
+  rpc SubscribeTelemetry(SubscribeRequest) returns (stream TelemetryFrame);
+  rpc UpdateSelection(SelectionRequest) returns (SelectionReply);
+  rpc GetTelemetryConfig(TelemetryConfigRequest) returns (TelemetryConfigReply);
+}

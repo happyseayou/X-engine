@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Stage 27j 分布式 X-engine 架构设计 v0.2</title>
+<style>
+  :root{
+    --bg:#f4f7fb; --paper:#ffffff; --ink:#152033; --muted:#5d6b7e;
+    --line:#dbe3ee; --blue:#1d5fa7; --blue2:#e8f2fd; --cyan:#087f8c; --cyan2:#e5f7f8;
+    --green:#237a50; --green2:#e8f7ef; --orange:#b45f06; --orange2:#fff1de;
+    --red:#b83232; --red2:#fdeaea; --violet:#6652a4; --violet2:#f0edfb;
+    --shadow:0 10px 30px rgba(26,52,83,.08);
+    --radius:16px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC","Source Han Sans SC",Arial,sans-serif;line-height:1.68}
+  a{color:var(--blue);text-decoration:none}
+  header{background:linear-gradient(135deg,#14365c,#1d5fa7 58%,#087f8c);color:white;padding:54px 24px 44px;position:relative;overflow:hidden}
+  header:after{content:"";position:absolute;width:520px;height:520px;border-radius:50%;background:rgba(255,255,255,.07);right:-180px;top:-300px}
+  header .wrap{max-width:1280px;margin:auto;position:relative;z-index:1}
+  .eyebrow{font-size:13px;letter-spacing:.12em;text-transform:uppercase;opacity:.82}
+  h1{font-size:38px;line-height:1.22;margin:8px 0 12px}
+  .subtitle{max-width:980px;font-size:17px;opacity:.94}
+  .hero-kpis{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));gap:12px;margin-top:28px}
+  .hero-kpi{border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.09);backdrop-filter:blur(4px);padding:13px 15px;border-radius:12px}
+  .hero-kpi b{display:block;font-size:20px;margin-bottom:2px}.hero-kpi span{font-size:12px;opacity:.82}
+  nav{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.95);border-bottom:1px solid var(--line);backdrop-filter:blur(8px)}
+  nav .navwrap{max-width:1280px;margin:auto;display:flex;gap:4px;overflow-x:auto;padding:8px 16px}
+  nav a{white-space:nowrap;padding:8px 11px;border-radius:8px;font-size:13px;color:#34455c}
+  nav a:hover{background:var(--blue2);color:var(--blue)}
+  main{max-width:1280px;margin:0 auto;padding:30px 22px 80px}
+  section{background:var(--paper);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:var(--radius);padding:26px;margin:0 0 24px}
+  h2{font-size:25px;margin:0 0 15px;color:#183a60;line-height:1.35}
+  h3{font-size:18px;margin:22px 0 9px;color:#244d74}
+  h4{font-size:15px;margin:16px 0 6px;color:#2a405b}
+  p{margin:7px 0 12px}
+  .lead{font-size:17px;color:#263c56}
+  .callout{border-left:5px solid var(--blue);background:var(--blue2);padding:14px 17px;border-radius:10px;margin:14px 0}
+  .callout.good{border-color:var(--green);background:var(--green2)}
+  .callout.warn{border-color:var(--orange);background:var(--orange2)}
+  .callout.bad{border-color:var(--red);background:var(--red2)}
+  .callout.violet{border-color:var(--violet);background:var(--violet2)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}
+  .card{border:1px solid var(--line);border-radius:13px;padding:15px;background:#fbfdff}
+  .card h3,.card h4{margin-top:0}
+  .badge{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:700;background:var(--blue2);color:var(--blue);margin:2px 4px 2px 0}
+  .badge.green{background:var(--green2);color:var(--green)}.badge.orange{background:var(--orange2);color:var(--orange)}.badge.red{background:var(--red2);color:var(--red)}
+  code,pre{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+  code{background:#eef3f8;padding:1px 5px;border-radius:5px;font-size:.94em}
+  pre{background:#142234;color:#e9f2ff;padding:15px;border-radius:12px;overflow:auto;font-size:12.5px;line-height:1.55}
+  table{border-collapse:collapse;width:100%;margin:12px 0 16px;font-size:13px}
+  th,td{border:1px solid var(--line);padding:9px 10px;vertical-align:top;text-align:left}
+  th{background:#edf3f9;color:#203b58;font-weight:700}
+  tr:nth-child(even) td{background:#fbfcfe}
+  .svgwrap{border:1px solid var(--line);border-radius:14px;background:#fff;padding:10px;overflow-x:auto;margin:14px 0 8px}
+  .caption{text-align:center;font-size:12px;color:var(--muted);margin:4px 0 16px}
+  .formula{display:inline-block;background:#eef5fb;border:1px solid #d8e6f4;border-radius:8px;padding:7px 10px;font-family:Consolas,monospace;color:#1a466f}
+  .flow-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:13px 0}
+  .flow-step{padding:9px 12px;border:1px solid var(--line);background:#f8fbff;border-radius:10px;font-size:13px;font-weight:650}.flow-arrow{color:var(--blue);font-weight:900}
+  .param-panel{display:grid;grid-template-columns:360px 1fr;gap:18px}
+  .controls{border:1px solid var(--line);border-radius:13px;background:#f9fbfd;padding:15px}
+  .controls label{display:grid;grid-template-columns:1fr 110px;align-items:center;gap:10px;margin:9px 0;font-size:13px}
+  .controls input,.controls select{width:100%;padding:8px;border:1px solid #becbd9;border-radius:8px;background:white;color:var(--ink)}
+  .results{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .result{border:1px solid var(--line);border-radius:12px;padding:11px;background:white}.result .v{font-size:20px;font-weight:800;color:var(--blue)}.result .k{font-size:11px;color:var(--muted)}
+  .channelbar{display:grid;grid-template-columns:repeat(16,1fr);gap:3px;margin:12px 0}.channelbar div{height:44px;border-radius:6px;display:flex;align-items:center;justify-content:center;color:white;font-size:11px;font-weight:700;text-align:center}
+  .state-row{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:12px 0}.state{padding:9px 12px;border-radius:9px;background:#eef3f8;border:1px solid #cbd8e5;font-size:12px;font-weight:700}.state.fail{background:var(--red2);border-color:#efb6b6;color:var(--red)}.state.ok{background:var(--green2);border-color:#b4dfc9;color:var(--green)}
+  .small{font-size:12px;color:var(--muted)}
+  .checklist li{margin:6px 0}
+  footer{max-width:1280px;margin:0 auto 40px;padding:0 22px;color:var(--muted);font-size:12px}
+  @media(max-width:900px){.hero-kpis{grid-template-columns:repeat(2,1fr)}.grid2,.grid3,.param-panel{grid-template-columns:1fr}.results{grid-template-columns:repeat(2,1fr)}h1{font-size:30px}}
+  @media print{nav{display:none}body{background:white}section{box-shadow:none;break-inside:avoid}.param-panel{display:block}.controls{display:none}header{background:#1d5fa7;-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="eyebrow">Stage 27j / Distributed FX Correlator</div>
+    <h1>分布式 X-engine 参数化架构设计</h1>
+    <div class="subtitle">面向多块 T510 F-engine 板、多计算节点、按 256-channel block 分片的 Rust + CUDA C++ 流水线。重点明确：同一频率块必须在一个 X-engine 实例内聚合全部板卡、全部输入，然后才能进行该频率块的全相关。</div>
+    <div class="hero-kpis">
+      <div class="hero-kpi"><b>B 块板</b><span>每板 8 路 IQ16</span></div>
+      <div class="hero-kpi"><b>N = 8B</b><span>全局复数输入数</span></div>
+      <div class="hero-kpi"><b>16 flows/板</b><span>每 flow 固定 256 channel</span></div>
+      <div class="hero-kpi"><b>30 kHz</b><span>每 channel spectrum-time rate</span></div>
+      <div class="hero-kpi"><b>32.20 Gbps/板</b><span>约 Ethernet wire rate</span></div>
+    </div>
+  </div>
+</header>
+<nav><div class="navwrap">
+  <a href="#summary">核心架构</a><a href="#routing">路由与分片</a><a href="#instance">实例内部</a><a href="#assembly">聚合与丢包</a><a href="#gpu">GPU 相关</a><a href="#params">参数调节</a><a href="#weights">积分与 Weight</a><a href="#output">可见度输出</a><a href="#boundaries">确定/未确定边界</a><a href="#implementation">实现路线</a>
+</div></nav>
+<main>
+
+<section id="summary">
+  <h2>1. 核心架构：X-engine 实例是“频率分片”，不是“板卡分片”</h2>
+  <p class="lead">对于某个固定的 <code>block_index</code>，所有 F-engine 板都把该 block 的 UDP 包发送给同一个 X-engine 实例。该实例在相同 <code>sample0</code> 上收齐 B 块板的数据后，得到该 256-channel 频率块上完整的 N=8B 路复电压，并在本地完成全部基线相关。</p>
+  <div class="callout good"><b>必须保持的原则：</b>不能把板卡 0/1 交给实例 A、板卡 2/3 交给实例 B 后各自相关。那会缺少跨实例的天线基线。正确做法是按频率块划分，每个实例在所负责频率上拥有全部输入。</div>
+
+  <div class="svgwrap">
+  <svg viewBox="0 0 1240 570" width="100%" role="img" aria-label="4块F-engine板通过交换机向2个X-engine频率分片实例发送UDP">
+    <defs>
+      <marker id="archBlue" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#1d5fa7"/></marker>
+      <marker id="archGreen" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L0,6 L9,3 z" fill="#237a50"/></marker>
+      <filter id="shadow"><feDropShadow dx="0" dy="3" stdDeviation="3" flood-opacity=".14"/></filter>
+    </defs>
+    <rect x="15" y="16" width="1210" height="535" rx="18" fill="#fbfdff" stroke="#dbe3ee"/>
+    <text x="42" y="51" font-size="19" font-weight="700" fill="#183a60">示例：B=4，2 个 X-engine 实例，每个实例拥有 8 个 channel block</text>
+
+    <!-- F boards -->
+    <g filter="url(#shadow)">
+      <rect x="45" y="88" width="205" height="78" rx="12" fill="#e8f2fd" stroke="#1d5fa7"/>
+      <rect x="45" y="184" width="205" height="78" rx="12" fill="#e8f2fd" stroke="#1d5fa7"/>
+      <rect x="45" y="280" width="205" height="78" rx="12" fill="#e8f2fd" stroke="#1d5fa7"/>
+      <rect x="45" y="376" width="205" height="78" rx="12" fill="#e8f2fd" stroke="#1d5fa7"/>
+    </g>
+    <g font-size="14" fill="#183a60" text-anchor="middle">
+      <text x="147" y="117" font-weight="700">F-engine board 0</text><text x="147" y="141">8 inputs · ports 4308..4323</text>
+      <text x="147" y="213" font-weight="700">F-engine board 1</text><text x="147" y="237">8 inputs · ports 4308..4323</text>
+      <text x="147" y="309" font-weight="700">F-engine board 2</text><text x="147" y="333">8 inputs · ports 4308..4323</text>
+      <text x="147" y="405" font-weight="700">F-engine board 3</text><text x="147" y="429">8 inputs · ports 4308..4323</text>
+    </g>
+
+    <!-- Switch -->
+    <rect x="385" y="203" width="190" height="132" rx="16" fill="#fff1de" stroke="#b45f06" filter="url(#shadow)"/>
+    <text x="480" y="244" text-anchor="middle" font-size="18" font-weight="700" fill="#8f4b05">100G Ethernet Switch</text>
+    <text x="480" y="272" text-anchor="middle" font-size="13" fill="#6d4b27">按目标 IP + UDP port 转发</text>
+    <text x="480" y="296" text-anchor="middle" font-size="13" fill="#6d4b27">不改变 block 的科学含义</text>
+
+    <!-- Board to switch arrows -->
+    <g stroke="#6b7e94" stroke-width="3" fill="none" marker-end="url(#archBlue)">
+      <path d="M250 127 C310 127,330 224,385 237"/>
+      <path d="M250 223 C315 223,335 250,385 258"/>
+      <path d="M250 319 C315 319,335 290,385 280"/>
+      <path d="M250 415 C310 415,330 318,385 300"/>
+    </g>
+    <g font-size="11" fill="#5d6b7e"><text x="278" y="105">~32.20 Gbps/board</text><text x="278" y="444">16 UDP flows/board</text></g>
+
+    <!-- X instances -->
+    <rect x="735" y="85" width="425" height="180" rx="16" fill="#e8f7ef" stroke="#237a50" filter="url(#shadow)"/>
+    <rect x="735" y="318" width="425" height="180" rx="16" fill="#e5f7f8" stroke="#087f8c" filter="url(#shadow)"/>
+    <text x="947" y="118" text-anchor="middle" font-size="19" font-weight="700" fill="#1d6442">X-engine instance A</text>
+    <text x="947" y="145" text-anchor="middle" font-size="14" fill="#285b45">监听 ports 4308..4315 · block 0..7 · channel 0..2047</text>
+    <text x="947" y="171" text-anchor="middle" font-size="14" fill="#285b45">每个 block/sample0 等待 board 0..3 全部到达</text>
+    <text x="947" y="197" text-anchor="middle" font-size="14" fill="#285b45">形成 2048 channel × 32 inputs，再执行完整相关</text>
+    <text x="947" y="225" text-anchor="middle" font-size="13" font-weight="700" fill="#1d6442">B=4 时：~64.4 Gbps wire · ~960 kpps</text>
+
+    <text x="947" y="351" text-anchor="middle" font-size="19" font-weight="700" fill="#066c76">X-engine instance B</text>
+    <text x="947" y="378" text-anchor="middle" font-size="14" fill="#185b63">监听 ports 4316..4323 · block 8..15 · channel 2048..4095</text>
+    <text x="947" y="404" text-anchor="middle" font-size="14" fill="#185b63">每个 block/sample0 等待 board 0..3 全部到达</text>
+    <text x="947" y="430" text-anchor="middle" font-size="14" fill="#185b63">形成 2048 channel × 32 inputs，再执行完整相关</text>
+    <text x="947" y="458" text-anchor="middle" font-size="13" font-weight="700" fill="#066c76">B=4 时：~64.4 Gbps wire · ~960 kpps</text>
+
+    <!-- Switch to instances arrows -->
+    <path d="M575 248 C650 220,670 173,735 173" stroke="#237a50" stroke-width="5" fill="none" marker-end="url(#archGreen)"/>
+    <path d="M575 290 C650 320,670 407,735 407" stroke="#087f8c" stroke-width="5" fill="none" marker-end="url(#archBlue)"/>
+    <text x="628" y="189" font-size="12" font-weight="700" fill="#237a50">blocks 0..7</text>
+    <text x="628" y="393" font-size="12" font-weight="700" fill="#087f8c">blocks 8..15</text>
+
+    <text x="43" y="516" font-size="13" fill="#5d6b7e">同一个 UDP port 会收到来自所有 board_id 的同一 block；board_id 只决定全局输入映射，不决定 X-engine 分片归属。</text>
+  </svg>
+  </div>
+  <div class="caption">图 1：交换机把每块板的相同频率 block 汇聚到同一 X-engine shard。箭头为 SVG path，不依赖字体箭头字符。</div>
+
+  <div class="channelbar" aria-label="16个channel block分配到两个实例">
+    <div style="background:#237a50">B0<br>0-255</div><div style="background:#237a50">B1</div><div style="background:#237a50">B2</div><div style="background:#237a50">B3</div><div style="background:#237a50">B4</div><div style="background:#237a50">B5</div><div style="background:#237a50">B6</div><div style="background:#237a50">B7<br>1792-2047</div>
+    <div style="background:#087f8c">B8<br>2048-2303</div><div style="background:#087f8c">B9</div><div style="background:#087f8c">B10</div><div style="background:#087f8c">B11</div><div style="background:#087f8c">B12</div><div style="background:#087f8c">B13</div><div style="background:#087f8c">B14</div><div style="background:#087f8c">B15<br>3840-4095</div>
+  </div>
+</section>
+
+<section id="routing">
+  <h2>2. 参数化分片与控制面</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3>通用参数</h3>
+      <table>
+        <tr><th>参数</th><th>定义</th></tr>
+        <tr><td><code>B</code></td><td>F-engine 板数</td></tr>
+        <tr><td><code>N=8B</code></td><td>全局复数输入数</td></tr>
+        <tr><td><code>M</code></td><td>X-engine 实例数；实例可以是独立机器上的进程，也可以是同一机器上的多个进程</td></tr>
+        <tr><td><code>block ∈ [0,15]</code></td><td>每个 block 固定 256 channel</td></tr>
+        <tr><td><code>owner(block)</code></td><td>控制面定义 block 到 X-engine 实例的唯一归属</td></tr>
+      </table>
+      <p>建议默认使用连续频率分配，例如 <code>owner(b)=floor(b·M/16)</code>。连续分配有利于较宽的频率平均和后续全带宽拼接。</p>
+    </div>
+    <div class="card">
+      <h3>控制面必须冻结的映射</h3>
+      <ul class="checklist">
+        <li><code>board_id → global input 8-tuple</code>，以及 antenna/polarization 标识。</li>
+        <li><code>block_index → destination IP + UDP port + X-engine instance_id</code>。</li>
+        <li><code>observation epoch sample0</code>、预期 <code>sample0_stride_raw</code>、活动板卡掩码。</li>
+        <li>PFB coefficient ID、delay model version、积分和频率平均配置版本。</li>
+      </ul>
+      <div class="callout warn"><b>Stage 27j 包内没有 global antenna ID，也没有 PFB coefficient ID。</b>这些映射必须在观测开始前下发并锁定，不能在一个 observation 中途静默修改。</div>
+    </div>
+  </div>
+
+  <h3>B=4、M=2 的具体路由表</h3>
+  <table>
+    <tr><th>block</th><th>channel</th><th>UDP port</th><th>目标实例</th><th>该实例收到的来源</th></tr>
+    <tr><td>0..7</td><td>0..2047</td><td>4308..4315</td><td>X-instance A</td><td>board 0、1、2、3 的相同 port</td></tr>
+    <tr><td>8..15</td><td>2048..4095</td><td>4316..4323</td><td>X-instance B</td><td>board 0、1、2、3 的相同 port</td></tr>
+  </table>
+  <p class="small">交换机转发依据目标 IP/MAC 和 UDP port。端口只是流分配手段；科学频率身份仍由 header 中的 <code>block_index/chan0/chan_count</code> 决定。</p>
+</section>
+
+<section id="instance">
+  <h2>3. 单个 X-engine 实例内部的持续流水线</h2>
+  <div class="svgwrap">
+  <svg viewBox="0 0 1240 420" width="100%" role="img" aria-label="单个X-engine实例内部流水线">
+    <defs>
+      <marker id="pipeArrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#315c86"/></marker>
+      <marker id="pipeAsync" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#b45f06"/></marker>
+    </defs>
+    <rect x="15" y="15" width="1210" height="385" rx="18" fill="#fbfdff" stroke="#dbe3ee"/>
+    <text x="35" y="48" font-size="19" font-weight="700" fill="#183a60">X-engine shard：接收、聚合、GPU 相关、积分、输出必须并行运行</text>
+
+    <!-- boxes row 1 -->
+    <g font-size="12" text-anchor="middle">
+      <rect x="35" y="92" width="145" height="82" rx="12" fill="#e8f2fd" stroke="#1d5fa7"/><text x="108" y="116" font-weight="700">NIC RX queues</text><text x="108" y="139">AF_XDP / DPDK</text><text x="108" y="158">按 UDP port/RSS 分队列</text>
+      <rect x="215" y="92" width="145" height="82" rx="12" fill="#edf3f9" stroke="#6b7e94"/><text x="288" y="116" font-weight="700">Rust parser</text><text x="288" y="139">长度、header、block</text><text x="288" y="158">board_id / seq / sample0</text>
+      <rect x="395" y="92" width="160" height="82" rx="12" fill="#fff1de" stroke="#b45f06"/><text x="475" y="116" font-weight="700">Reorder & Assembler</text><text x="475" y="139">key=(block,sample0)</text><text x="475" y="158">B-bit board mask</text>
+      <rect x="590" y="92" width="150" height="82" rx="12" fill="#f0edfb" stroke="#6652a4"/><text x="665" y="116" font-weight="700">Pinned tile pool</text><text x="665" y="139">triple buffer</text><text x="665" y="158">T×256×B×8×IQ16</text>
+      <rect x="775" y="92" width="150" height="82" rx="12" fill="#e5f7f8" stroke="#087f8c"/><text x="850" y="116" font-weight="700">CUDA preprocess</text><text x="850" y="139">transpose / int→float</text><text x="850" y="158">delay/fringe phasor</text>
+      <rect x="960" y="92" width="150" height="82" rx="12" fill="#e8f7ef" stroke="#237a50"/><text x="1035" y="116" font-weight="700">CUDA X-engine</text><text x="1035" y="139">CMAC + valid count</text><text x="1035" y="158">micro-integration</text>
+    </g>
+    <g stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#pipeArrow)">
+      <line x1="180" y1="133" x2="215" y2="133"/><line x1="360" y1="133" x2="395" y2="133"/><line x1="555" y1="133" x2="590" y2="133"/><line x1="740" y1="133" x2="775" y2="133"/><line x1="925" y1="133" x2="960" y2="133"/>
+    </g>
+
+    <!-- boxes row2 -->
+    <g font-size="12" text-anchor="middle">
+      <rect x="825" y="244" width="180" height="82" rx="12" fill="#e8f7ef" stroke="#237a50"/><text x="915" y="268" font-weight="700">Long integration</text><text x="915" y="291">time / frequency average</text><text x="915" y="310">visibility + weight + flag</text>
+      <rect x="600" y="244" width="180" height="82" rx="12" fill="#edf3f9" stroke="#6b7e94"/><text x="690" y="268" font-weight="700">Async writer</text><text x="690" y="291">chunk store / NVMe</text><text x="690" y="310">immutable visibility chunk</text>
+      <rect x="375" y="244" width="180" height="82" rx="12" fill="#fff1de" stroke="#b45f06"/><text x="465" y="268" font-weight="700">Manifest queue</text><text x="465" y="291">Kafka / Redpanda / NATS</text><text x="465" y="310">只发布索引或小消息</text>
+      <rect x="150" y="244" width="180" height="82" rx="12" fill="#e5f7f8" stroke="#087f8c"/><text x="240" y="268" font-weight="700">Downstream services</text><text x="240" y="291">full-band join / UVW</text><text x="240" y="310">calibration / MS writer</text>
+    </g>
+    <g stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#pipeArrow)">
+      <path d="M1035 174 L1035 211 L915 211 L915 244"/><line x1="825" y1="285" x2="780" y2="285"/><line x1="600" y1="285" x2="555" y2="285"/><line x1="375" y1="285" x2="330" y2="285"/>
+    </g>
+    <path d="M690 244 C690 210,560 210,560 175" stroke="#b45f06" stroke-width="2" fill="none" stroke-dasharray="7 5" marker-end="url(#pipeAsync)"/>
+    <text x="568" y="203" font-size="11" fill="#8b5b24">writer 慢时不能阻塞 NIC；依靠有界队列和告警</text>
+    <text x="36" y="370" font-size="13" fill="#5d6b7e">Rust 管理网络、重排、调度、配置和落盘；CUDA C++ 负责重排/相位校正/复数外积/积分。热路径使用有界 lock-free 队列，不依赖通用 async runtime。</text>
+  </svg>
+  </div>
+  <div class="caption">图 2：实例内部为并行流水线。接收、GPU 和写盘使用独立 buffer pool 与线程，不允许“收一批、停下来算、再停下来写”。</div>
+
+  <h3>推荐的内存数据形态</h3>
+  <div class="flow-strip"><span class="flow-step">UDP payload<br>[256][8][IQ16]</span><span class="flow-arrow">→</span><span class="flow-step">聚合临时布局<br>[T][B][256][8][IQ16]</span><span class="flow-arrow">→</span><span class="flow-step">CUDA 转置<br>[T][256][N][complex]</span><span class="flow-arrow">→</span><span class="flow-step">CMAC<br>[256][Ncorr]</span></div>
+  <p>CPU 不必对每个 channel 做大量散布复制。每个板包先按 board slot 连续放入 pinned tile，GPU 再把 <code>B×8</code> 转成全局输入维度 <code>N</code>，同时完成 IQ16 到计算类型的转换。</p>
+</section>
+
+<section id="assembly">
+  <h2>4. UDP 聚合、早到晚到与丢包处理</h2>
+  <p class="lead">对每一个实例所负责的 block，最小可相关单元是：相同 <code>block_index</code>、相同 <code>sample0</code>，来自全部活动 <code>board_id</code> 的 B 个 packet。</p>
+
+  <div class="grid2">
+    <div class="card">
+      <h3>聚合主键</h3>
+      <pre>AssemblyKey = (observation_epoch, block_index, sample0)
+slot.board_mask : B-bit bitmap
+slot.payload[board_slot] : 8192 bytes
+slot.first_arrival_ns
+slot.deadline_ns
+slot.flags</pre>
+      <p><code>sample0</code> 是跨板对齐的主键。<code>seq_no/frame_id</code> 用于连续性、重复包和丢包诊断，因为它们是“每个 SPEC packet 加一”，并不天然是跨 block 的共同 frame 编号。</p>
+    </div>
+    <div class="card">
+      <h3>固定 port 的序列检查</h3>
+      <ul class="checklist">
+        <li>port 对应固定 <code>block_index = port - 4308</code>，必须和 header 一致。</li>
+        <li>同一个 board、同一个固定 port，正常 <code>seq_no/frame_id delta = 16</code>。</li>
+        <li>重复的 <code>(board_id, block, sample0)</code> 只保留第一份并计数。</li>
+        <li>长度不是 8320B、product/header 不匹配、board 未注册的包直接丢弃并记录。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>早到、晚到和 Watermark</h3>
+  <div class="svgwrap">
+  <svg viewBox="0 0 1180 285" width="100%" role="img" aria-label="不同板卡UDP包乱序到达的重排窗口">
+    <defs><marker id="timeArrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#315c86"/></marker></defs>
+    <rect x="10" y="10" width="1160" height="260" rx="16" fill="#fbfdff" stroke="#dbe3ee"/>
+    <text x="32" y="40" font-size="17" font-weight="700" fill="#183a60">示例：同一个 block，sample0=S 的四块板以不同时间到达</text>
+    <line x1="80" y1="215" x2="1105" y2="215" stroke="#315c86" stroke-width="2.5" marker-end="url(#timeArrow)"/>
+    <text x="1080" y="240" font-size="12" fill="#5d6b7e">arrival time</text>
+    <g font-size="12" text-anchor="middle">
+      <rect x="170" y="75" width="110" height="38" rx="8" fill="#e8f2fd" stroke="#1d5fa7"/><text x="225" y="99">board 2 到达</text>
+      <rect x="320" y="125" width="110" height="38" rx="8" fill="#e8f2fd" stroke="#1d5fa7"/><text x="375" y="149">board 0 到达</text>
+      <rect x="510" y="75" width="110" height="38" rx="8" fill="#e8f2fd" stroke="#1d5fa7"/><text x="565" y="99">board 3 到达</text>
+      <rect x="720" y="125" width="110" height="38" rx="8" fill="#e8f7ef" stroke="#237a50"/><text x="775" y="149">board 1 到达</text>
+    </g>
+    <g stroke="#8aa0b7" stroke-dasharray="5 4"><line x1="225" y1="113" x2="225" y2="215"/><line x1="375" y1="163" x2="375" y2="215"/><line x1="565" y1="113" x2="565" y2="215"/><line x1="775" y1="163" x2="775" y2="215"/></g>
+    <rect x="850" y="70" width="230" height="95" rx="11" fill="#e8f7ef" stroke="#237a50"/>
+    <text x="965" y="99" text-anchor="middle" font-size="14" font-weight="700" fill="#1d6442">board_mask = 1111</text>
+    <text x="965" y="125" text-anchor="middle" font-size="12" fill="#285b45">slot COMPLETE，立即放入 GPU tile</text>
+    <text x="965" y="148" text-anchor="middle" font-size="12" fill="#285b45">不需要按到达顺序排列</text>
+    <line x1="775" y1="144" x2="850" y2="117" stroke="#237a50" stroke-width="3" marker-end="url(#timeArrow)"/>
+    <text x="85" y="195" font-size="12" fill="#5d6b7e">first arrival</text><text x="650" y="195" font-size="12" fill="#b45f06">assembly timeout / watermark commit boundary</text>
+  </svg>
+  </div>
+  <div class="caption">图 3：早到包先进入 ring slot，晚到包只要仍在 reorder window 内就补齐。达到全板 mask 后立即提交；不按网络到达顺序计算。</div>
+
+  <h3>推荐的 Ring + Watermark 规则</h3>
+  <ol>
+    <li>每个 block 独立维护以 <code>sample0</code> 为索引的固定深度 ring。深度使用帧数配置，例如 256 frames 对应约 8.53 ms。</li>
+    <li>每个 board 维护最高连续或最高已见 <code>sample0</code>。实例 watermark 取活动板中的保守最小值。</li>
+    <li>slot 在以下任一条件成立时结束：<span class="badge green">B 个包齐全</span><span class="badge orange">超过 assembly timeout</span><span class="badge red">ring 将被覆盖</span>。</li>
+    <li>已经提交的 integration 不接收迟到补写。迟到包计入 <code>late_packet_count</code>，避免落盘数据被事后修改。</li>
+  </ol>
+
+  <h3>丢包策略：推荐 baseline-selective，而不是整帧全丢</h3>
+  <table>
+    <tr><th>策略</th><th>行为</th><th>评价</th></tr>
+    <tr><td>Strict frame drop</td><td>任意板缺包，该 256-channel spectrum-time 全部丢弃</td><td>简单，但浪费其他板之间仍然有效的基线</td></tr>
+    <tr><td><b>Baseline-selective（推荐）</b></td><td>缺失板对应的 8 路输入置 invalid；仅不累加涉及这些输入的 baseline，其他 baseline 继续累加</td><td>科学利用率更高；必须同时维护每个 baseline 的 valid count</td></tr>
+    <tr><td>Silent zero fill</td><td>补零但不记录 flag/weight</td><td><b>禁止</b>，会把网络丢包伪装成零电压并偏置结果</td></tr>
+  </table>
+  <div class="callout bad"><b>UDP 无重传不是问题，静默丢失才是问题。</b>每一个未参与累加的样本必须反映到 <code>valid_count/weight/flag</code> 中。</div>
+</section>
+
+<section id="gpu">
+  <h2>5. CUDA X-engine：从完整频率块到相关矩阵</h2>
+  <h3>数学对象</h3>
+  <p>收齐后，一个 block 在某个 spectrum-time 上形成：</p>
+  <p><span class="formula">X[t,f,i]，f=0..255，i=0..N-1，N=8B</span></p>
+  <p>对每个频率和输入对执行：</p>
+  <p><span class="formula">V[f,i,j] += X[t,f,i] · conj(X[t,f,j])，0≤i≤j&lt;N</span></p>
+  <p>唯一相关项数量：</p>
+  <p><span class="formula">Ncorr = N(N+1)/2</span></p>
+
+  <div class="grid3">
+    <div class="card"><h3>CUDA kernel 1</h3><b>decode_and_transpose</b><p>将 <code>[T][B][256][8][IQ16]</code> 转成 <code>[T][256][N]</code>，完成 little-endian IQ16 解码、float 转换和输入映射。</p></div>
+    <div class="card"><h3>CUDA kernel 2</h3><b>phase/delay correction</b><p>可选地应用每输入、每 channel、每时间块的复 phasor，用于板间固定延迟、fractional delay 和 fringe stopping。</p></div>
+    <div class="card"><h3>CUDA kernel 3</h3><b>xengine_cmac</b><p>按 channel tile 和 baseline tile 做复数外积。同步更新 <code>vis_sum</code> 和 <code>valid_count</code>。</p></div>
+  </div>
+
+  <h3>B=4、两个实例的计算规模</h3>
+  <table>
+    <tr><th>项目</th><th>全系统</th><th>每实例（8 blocks）</th></tr>
+    <tr><td>输入数</td><td>N=32</td><td>N=32</td></tr>
+    <tr><td>unique correlations</td><td>528</td><td>528</td></tr>
+    <tr><td>channel 数</td><td>4096</td><td>2048</td></tr>
+    <tr><td>复 CMAC/s</td><td>约 64.88 GCMAC/s</td><td>约 32.44 GCMAC/s</td></tr>
+    <tr><td>按 8 FLOP/CMAC 粗算</td><td>约 519 GFLOP/s</td><td>约 260 GFLOP/s</td></tr>
+  </table>
+  <div class="callout violet"><b>累加精度建议：</b>GPU 对较小的 micro-integration 使用 FP32 CMAC；再将 micro sums 以 FP64 或受控的分层归约累加到用户积分时间。另一可选方案是 int64 精确累加 IQ16 乘积。最终方案需要用动态范围和误差预算验证，不应只凭峰值算力选择。</div>
+
+  <h3>建议的批大小</h3>
+  <p>例如 <code>T=256 spectra</code>，时间跨度为 <code>256/30000 ≈ 8.53 ms</code>。B=4 时，一个 block 的输入 tile 约为：</p>
+  <p><span class="formula">256 × 256 × 32 × 4 bytes ≈ 8 MiB</span></p>
+  <p>使用至少三个 tile buffer：一个由 assembler 填充、一个 H2D/GPU 处理、一个等待复用，从而把网络接收、PCIe/统一内存访问和 CUDA 计算重叠起来。</p>
+</section>
+
+<section id="params">
+  <h2>6. 参数调节与容量计算器</h2>
+  <p>运行参数应由观测控制面下发并版本化。以“帧数”和“频道数”作为硬件/软件内部真值，秒和 MHz 只是用户接口。</p>
+  <div class="param-panel">
+    <div class="controls">
+      <label>F-engine 板数 B <input id="bInput" type="number" min="1" max="64" value="4"></label>
+      <label>X-engine 实例数 M <input id="mInput" type="number" min="1" max="16" value="2"></label>
+      <label>积分时间（秒） <input id="tInput" type="number" min="0.001" step="0.001" value="1"></label>
+      <label>频率平均因子 <select id="fInput"><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option>64</option><option>128</option><option>256</option></select></label>
+      <label>重排窗口（frames） <input id="rInput" type="number" min="8" step="8" value="256"></label>
+      <label>结果对齐估算 <select id="alignInput"><option value="13">紧凑：complex64+f32 weight+u8 flag</option><option value="16" selected>按 16B/visibility 对齐</option></select></label>
+      <p class="small">若 M 不能整除 16，显示最重实例的上界。频率平均因子默认要求整除 256；跨 block 平均需要相邻 block 在同一实例或由后级 reducer 合并。</p>
+    </div>
+    <div class="results">
+      <div class="result"><div class="v" id="nOut">32</div><div class="k">总输入 N</div></div>
+      <div class="result"><div class="v" id="corrOut">528</div><div class="k">unique correlations</div></div>
+      <div class="result"><div class="v" id="wireOut">128.8 Gbps</div><div class="k">总 wire rate</div></div>
+      <div class="result"><div class="v" id="blockOut">8</div><div class="k">最重实例 block 数</div></div>
+      <div class="result"><div class="v" id="instWireOut">64.4 Gbps</div><div class="k">最重实例 ingress</div></div>
+      <div class="result"><div class="v" id="ppsOut">960 kpps</div><div class="k">最重实例 packet rate</div></div>
+      <div class="result"><div class="v" id="framesOut">30000</div><div class="k">每 integration spectra</div></div>
+      <div class="result"><div class="v" id="chanOut">4096</div><div class="k">平均后全带宽 channels</div></div>
+      <div class="result"><div class="v" id="visOut">8.65 MB</div><div class="k">每实例 raw complex64 / integration</div></div>
+      <div class="result"><div class="v" id="chunkOut">17.3 MB</div><div class="k">每实例结果块估算</div></div>
+      <div class="result"><div class="v" id="reorderOut">8.53 ms</div><div class="k">reorder window 时间</div></div>
+      <div class="result"><div class="v" id="actualTOut">1.000 s</div><div class="k">量化后的实际积分时间</div></div>
+      <div class="result"><div class="v" id="cmacOut">32.44 G</div><div class="k">最重实例 complex CMAC/s</div></div>
+      <div class="result"><div class="v" id="chunkRateOut">17.3 MB/s</div><div class="k">最重实例结果输出率估算</div></div>
+    </div>
+  </div>
+
+  <h3>推荐参数约束</h3>
+  <table>
+    <tr><th>参数</th><th>推荐定义</th><th>说明</th></tr>
+    <tr><td>integration_frames</td><td>整数；用户秒数换算为 round(T×30000)</td><td>所有实例使用共同 epoch 和相同积分边界</td></tr>
+    <tr><td>freq_avg_factor</td><td>1、2、4…256</td><td>第一版在单个 256-channel block 内平均；更宽平均需跨 block reducer</td></tr>
+    <tr><td>reorder_depth_frames</td><td>64..512 起步</td><td>2.13..17.07 ms；以实测交换机和主机抖动确定</td></tr>
+    <tr><td>assembly_timeout</td><td>帧窗口或微秒</td><td>必须小于 ring 覆盖时间，并大于正常尾延迟</td></tr>
+    <tr><td>missing_policy</td><td>baseline-selective</td><td>缺板时保留其他有效基线</td></tr>
+    <tr><td>accumulation_mode</td><td>FP32 hierarchical / int64 exact / FP64</td><td>由误差预算与 GPU 实测确定</td></tr>
+  </table>
+</section>
+
+<section id="weights">
+  <h2>7. 积分、频率平均、Flag 与 Weight</h2>
+  <h3>积分窗口</h3>
+  <p>应从共同观测 epoch 计算 spectrum index，而不是根据包到达时间：</p>
+  <pre>spectrum_index = (sample0 - epoch_sample0) / sample0_stride_raw
+integration_id = floor(spectrum_index / integration_frames)</pre>
+  <p>当前 <code>sample0</code> 使用原始 245.76 MHz index。由 122.88 MS/s complex rate 推导，4096 complex samples 通常对应 8192 个 raw ticks；但这个 stride 必须由 Stage 27j 实测/接口文档正式冻结，不能只在 X-engine 中暗自假设。</p>
+
+  <h3>推荐输出两个量，而不是一个含糊的 weight</h3>
+  <div class="grid2">
+    <div class="card"><h3>valid_count</h3><p>对每个 channel/baseline，精确记录实际参与 CMAC 的 spectrum-time 数量。缺包、输入 flag 或 channel flag 时不递增。</p><p><code>data_fraction = valid_count / nominal_count</code></p></div>
+    <div class="card"><h3>science weight</h3><p>真正的逆方差权重还依赖 Tsys/SEFD、量化效率、PFB equivalent noise bandwidth、校准增益等。X-engine 可以输出 preliminary weight，但最终逆方差 weight 更适合由校准层生成。</p></div>
+  </div>
+
+  <h3>缺包时如何更新 baseline</h3>
+  <p>若 board 2 的包缺失，则 global inputs 16..23 在该 spectrum-time 上无效：</p>
+  <ul class="checklist">
+    <li>涉及 inputs 16..23 的所有 baseline：不累加，<code>valid_count</code> 不增。</li>
+    <li>其他输入之间的 baseline：继续正常累加。</li>
+    <li>该 block 的 packet-loss bitmap 和丢包计数写入输出 metadata。</li>
+  </ul>
+
+  <h3>频率平均</h3>
+  <p>对相邻频道做带权平均：</p>
+  <pre>V_avg = sum_f(weight_f * V_f) / sum_f(weight_f)
+weight_avg = sum_f(weight_f)
+flag_avg = (weight_avg == 0) or policy_threshold</pre>
+  <div class="callout warn">PFB 相邻频道并非绝对统计独立。<code>valid_count</code> 可以直接相加，但若把 weight 解释为严格逆方差，需要在标定层考虑 PFB 通道响应、等效噪声带宽和相邻频道协方差。</div>
+</section>
+
+<section id="output">
+  <h2>8. 可见度输出、Kafka 与 UVW 后处理</h2>
+  <p class="lead">建议把“高吞吐数组数据”和“任务通知/索引”分开。Kafka 可以很好地承载 manifest、状态和小型 chunk，但不应在尚未评估消息尺寸、保留策略和下游峰值前，被强制作为唯一可见度数据仓库。</p>
+
+  <div class="svgwrap">
+  <svg viewBox="0 0 1210 350" width="100%" role="img" aria-label="可见度输出到对象存储和消息队列再进入UVW服务">
+    <defs>
+      <marker id="outArrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#315c86"/></marker>
+      <marker id="outOrange" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#b45f06"/></marker>
+    </defs>
+    <rect x="10" y="10" width="1190" height="325" rx="16" fill="#fbfdff" stroke="#dbe3ee"/>
+    <text x="35" y="45" font-size="18" font-weight="700" fill="#183a60">推荐：数据块落可靠存储，消息总线只传 Manifest/Pointer</text>
+    <g font-size="12" text-anchor="middle">
+      <rect x="45" y="105" width="180" height="88" rx="13" fill="#e8f7ef" stroke="#237a50"/><text x="135" y="133" font-weight="700">X-engine shard</text><text x="135" y="157">VisibilityChunk</text><text x="135" y="178">vis / valid_count / flags</text>
+      <rect x="335" y="70" width="210" height="88" rx="13" fill="#edf3f9" stroke="#6b7e94"/><text x="440" y="98" font-weight="700">Chunk Store</text><text x="440" y="122">NVMe / shared FS / object store</text><text x="440" y="143">immutable, checksum, retryable</text>
+      <rect x="335" y="205" width="210" height="88" rx="13" fill="#fff1de" stroke="#b45f06"/><text x="440" y="233" font-weight="700">Kafka / Redpanda / NATS</text><text x="440" y="257">manifest + metrics + events</text><text x="440" y="278">partition by obs/integration/shard</text>
+      <rect x="660" y="105" width="190" height="88" rx="13" fill="#e5f7f8" stroke="#087f8c"/><text x="755" y="133" font-weight="700">Visibility coordinator</text><text x="755" y="157">同 integration 收齐各 shard</text><text x="755" y="178">全频拼接 / 缺 shard 标记</text>
+      <rect x="945" y="70" width="190" height="88" rx="13" fill="#f0edfb" stroke="#6652a4"/><text x="1040" y="98" font-weight="700">UVW service</text><text x="1040" y="122">time center + antenna geometry</text><text x="1040" y="143">输出 baseline UVW</text>
+      <rect x="945" y="205" width="190" height="88" rx="13" fill="#e8f2fd" stroke="#1d5fa7"/><text x="1040" y="233" font-weight="700">Science writer</text><text x="1040" y="257">MS / Zarr / HDF5</text><text x="1040" y="278">calibration / imaging input</text>
+    </g>
+    <path d="M225 130 L335 114" stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#outArrow)"/>
+    <path d="M225 168 L335 244" stroke="#b45f06" stroke-width="3" fill="none" marker-end="url(#outOrange)"/>
+    <path d="M545 114 C600 114,610 137,660 145" stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#outArrow)"/>
+    <path d="M545 249 C600 249,610 171,660 163" stroke="#b45f06" stroke-width="3" fill="none" marker-end="url(#outOrange)"/>
+    <path d="M850 137 L945 114" stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#outArrow)"/>
+    <path d="M850 168 L945 244" stroke="#315c86" stroke-width="3" fill="none" marker-end="url(#outArrow)"/>
+    <path d="M1040 158 L1040 205" stroke="#6652a4" stroke-width="3" fill="none" marker-end="url(#outArrow)"/>
+  </svg>
+  </div>
+  <div class="caption">图 4：可见度数组和消息通知分离。Kafka 不是必须被排除，但推荐先把它用作 manifest/event bus。</div>
+
+  <h3>VisibilityChunk 建议字段</h3>
+  <table>
+    <tr><th>类别</th><th>字段</th></tr>
+    <tr><td>标识</td><td>observation_id、config_version、instance_id、integration_id、block range</td></tr>
+    <tr><td>时间</td><td>sample0_start/end、time_center、integration_frames、clock/sync status</td></tr>
+    <tr><td>频率</td><td>chan0、nchan、channel_width、freq_avg_factor、PFB coefficient ID</td></tr>
+    <tr><td>输入/基线</td><td>board mapping version、global input map、baseline index table、polarization products</td></tr>
+    <tr><td>数据</td><td>complex visibility、valid_count、preliminary weight、flag bitmap</td></tr>
+    <tr><td>质量</td><td>packet_loss_by_board/block、late count、duplicate count、GPU overflow、writer checksum</td></tr>
+    <tr><td>校准版本</td><td>delay model version、phase correction version、quantization/scale version</td></tr>
+  </table>
+
+  <h3>Kafka 是否直接承载 visibility？</h3>
+  <table>
+    <tr><th>模式</th><th>适用场景</th><th>建议</th></tr>
+    <tr><td>Kafka 只传 manifest</td><td>大数组、长保留、需要重试和对象存储</td><td><b>推荐默认</b>；消息小、易监控，数据块可独立校验</td></tr>
+    <tr><td>Kafka 直接传 chunk payload</td><td>积分较长、输出率低、Kafka 集群已按大消息调优</td><td>可选；chunk 应分片并设置明确 max size、partition 和 retention</td></tr>
+    <tr><td>本机 NVMe queue 后异步上传</td><td>短时下游故障或网络抖动</td><td>建议作为缓冲，但必须有容量水位和观测降级策略</td></tr>
+  </table>
+</section>
+
+<section id="boundaries">
+  <h2>9. 已确定边界与尚未确定边界</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3><span class="badge green">已冻结 / 可直接实现</span></h3>
+      <ul class="checklist">
+        <li>每板 8 路 IQ16，B 板总输入 N=8B。</li>
+        <li>4096 channel、16 blocks、每 block 256 channel。</li>
+        <li>ports 4308..4323 与 block 0..15 一一对应。</li>
+        <li>每包 128B header + 8192B payload，little-endian。</li>
+        <li>payload layout <code>[1][256][8][I16,Q16]</code>。</li>
+        <li>每 channel 30 k spectra/s；每板 480 kpps。</li>
+        <li>UDP 无重传，checksum/header_crc 均为 0。</li>
+        <li>一个 X-engine shard 按频率 block 聚合所有 board。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3><span class="badge orange">必须在工程推进中冻结</span></h3>
+      <ul class="checklist">
+        <li>跨板 <code>sample0</code> 是否逐谱完全相同；固定延迟与 RFDC/PFB latency。</li>
+        <li><code>sample0_stride_raw</code> 的正式定义，以及 group delay 的时间参考。</li>
+        <li>观测 epoch/observation_id 在 frozen header 外如何绑定。</li>
+        <li>PFB coefficient ID 的控制面协议和版本锁定。</li>
+        <li>输入到 antenna/polarization 的全局映射与 baseline 顺序。</li>
+        <li>积累精度模式、允许误差、动态范围和 overflow 规则。</li>
+        <li>assembly timeout、reorder depth、板掉线后的 degraded-mode 规则。</li>
+        <li>visibility 是 sum 还是 mean；weight 是 valid count 还是逆方差。</li>
+        <li>输出格式、Kafka/对象存储选择、UVW 服务接口。</li>
+        <li>节点故障后的 block 重映射是否要求 F-engine 在线改目的 IP。</li>
+      </ul>
+    </div>
+  </div>
+  <div class="callout warn"><b>高风险接口缺口：</b>Stage 27j header 没有 observation_id、config_version 和 PFB coefficient ID。X-engine 必须依赖严格的 start/stop 控制、路由配置和观测版本锁定，否则不同配置的数据可能被错误聚合。</div>
+</section>
+
+<section id="implementation">
+  <h2>10. Rust + CUDA C++ 实现拆分与验收路线</h2>
+  <h3>Rust 进程模块</h3>
+  <pre>xengine-rs/
+  config/        observation config, board map, block ownership
+  rx/            AF_XDP/DPDK queues, RSS, packet buffers
+  protocol/      Stage 27j header parser and validation
+  assembly/      per-block reorder rings, board masks, watermarks
+  scheduler/     pinned tile pool, GPU batch scheduling
+  gpu_ffi/       CXX/FFI wrappers for CUDA C++
+  integration/   integration boundaries and chunk lifecycle
+  writer/        local chunk store, manifest publisher
+  metrics/       Prometheus counters and health state
+  control/       start/stop/reconfigure RPC</pre>
+
+  <h3>CUDA C++ 模块</h3>
+  <pre>xengine-cuda/
+  decode_transpose.cu       [T][B][256][8] -> [T][256][N]
+  phase_correct.cu          delay/fringe/board phase correction
+  xengine_cmac.cu           Hermitian complex outer product
+  micro_reduce.cu           micro-integration and precision control
+  frequency_average.cu      weighted frequency averaging
+  chunk_pack.cu             visibility/weight/flag output layout</pre>
+
+  <h3>分阶段验收</h3>
+  <table>
+    <tr><th>阶段</th><th>输入</th><th>通过条件</th></tr>
+    <tr><td>A：协议与路由</td><td>B 个软件 UDP generator，固定 block/port</td><td>所有包按 board/block/sample0 正确落槽，无误聚合</td></tr>
+    <tr><td>B：乱序与丢包</td><td>注入 jitter、duplicate、loss、late packet</td><td>baseline-selective valid_count 和 flag 与黄金模型一致</td></tr>
+    <tr><td>C：单 block GPU</td><td>已知复数随机序列</td><td>CUDA visibility 与 NumPy/C++ reference 在精度预算内一致</td></tr>
+    <tr><td>D：B=4、M=2 全速</td><td>128.8 Gbps aggregate 或等效回放</td><td>每实例约 64.4 Gbps、960 kpps，持续运行无 ring overrun</td></tr>
+    <tr><td>E：相位/延迟</td><td>已知 tone、已知 board delay</td><td>校正后相位闭合；未校正时显示预期频率相位斜率</td></tr>
+    <tr><td>F：端到端输出</td><td>多 integration、多 shard</td><td>coordinator 收齐频率 chunk，UVW join 与 writer 可重放</td></tr>
+  </table>
+
+  <div class="callout good"><b>第一条实现主线：</b>先实现一个 B=4、负责 blocks 0..7 的 X-engine 实例，确认 8 个 UDP ports 同时从 4 个 board 聚合，完成 32 输入相关和 1 秒 integration；再复制实例配置处理 blocks 8..15。这样可以直接验证本设计最核心的“按频率分片、全板聚合”逻辑。</div>
+</section>
+
+</main>
+<footer>Stage 27j 分布式 X-engine 架构设计 v0.2 · 本文基于用户提供的冻结 UDP 接口；尚未冻结的边界在第 9 节单独列出。</footer>
+
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const ids=['bInput','mInput','tInput','fInput','rInput','alignInput'];
+  function fmtBytes(x){
+    if(x>=1e9) return (x/1e9).toFixed(2)+' GB';
+    if(x>=1e6) return (x/1e6).toFixed(2)+' MB';
+    if(x>=1e3) return (x/1e3).toFixed(2)+' kB';
+    return x.toFixed(0)+' B';
+  }
+  function calc(){
+    const B=Math.max(1,+$('bInput').value||1);
+    const M=Math.max(1,+$('mInput').value||1);
+    const tint=Math.max(.001,+$('tInput').value||1);
+    const favg=Math.max(1,+$('fInput').value||1);
+    const reorder=Math.max(1,+$('rInput').value||256);
+    const align=+$('alignInput').value||16;
+    const N=8*B;
+    const corr=N*(N+1)/2;
+    const maxBlocks=Math.ceil(16/M);
+    const totalWire=32.20*B;
+    const instWire=totalWire*maxBlocks/16;
+    const pps=B*30000*maxBlocks;
+    const frames=Math.max(1,Math.round(tint*30000));
+    const actualT=frames/30000;
+    const outChannels=Math.ceil(4096/favg);
+    const instChannels=maxBlocks*256/favg;
+    const rawVis=instChannels*corr*8;
+    const chunk=instChannels*corr*align;
+    $('nOut').textContent=N.toLocaleString();
+    $('corrOut').textContent=corr.toLocaleString();
+    $('wireOut').textContent=totalWire.toFixed(1)+' Gbps';
+    $('blockOut').textContent=maxBlocks;
+    $('instWireOut').textContent=instWire.toFixed(1)+' Gbps';
+    $('ppsOut').textContent=(pps/1000).toFixed(0)+' kpps';
+    $('framesOut').textContent=frames.toLocaleString();
+    $('chanOut').textContent=outChannels.toLocaleString();
+    $('visOut').textContent=fmtBytes(rawVis);
+    $('chunkOut').textContent=fmtBytes(chunk);
+    $('reorderOut').textContent=(reorder/30000*1000).toFixed(2)+' ms';
+    $('actualTOut').textContent=actualT.toFixed(6).replace(/0+$/,'').replace(/\.$/,'')+' s';
+    const cmac=maxBlocks*256*30000*corr;
+    $('cmacOut').textContent=(cmac/1e9).toFixed(2)+' G';
+    $('chunkRateOut').textContent=fmtBytes(chunk/actualT)+'/s';
+  }
+  ids.forEach(id=>$(id).addEventListener('input',calc));
+  calc();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package xengine.control.v1;
+
+service XengineControl {
+  rpc StartObservation(StartObservationRequest) returns (OperationReply);
+  rpc StopObservation(StopObservationRequest) returns (OperationReply);
+  rpc GetStatus(GetStatusRequest) returns (StatusReply);
+}
+
+message InputMapping {
+  uint32 global_input = 1;
+  uint32 board_id = 2;
+  uint32 board_input = 3;
+  string antenna = 4;
+  string polarization = 5;
+}
+
+message StartObservationRequest {
+  string observation_id = 1;
+  string config_version = 2;
+  uint64 epoch_sample0 = 3;
+  uint32 sample0_stride_raw = 4;
+  uint32 integration_frames = 5;
+  uint32 frequency_average = 6;
+  repeated uint32 active_board_ids = 7;
+  repeated InputMapping input_map = 8;
+  string pfb_coefficient_id = 9;
+  string delay_model_version = 10;
+  string phase_model_version = 11;
+  string phase_table_path = 12;
+}
+
+message StopObservationRequest {
+  string observation_id = 1;
+  bool drain = 2;
+}
+
+message GetStatusRequest {}
+
+enum EngineState {
+  ENGINE_STATE_UNSPECIFIED = 0;
+  ENGINE_STATE_IDLE = 1;
+  ENGINE_STATE_STARTING = 2;
+  ENGINE_STATE_RUNNING = 3;
+  ENGINE_STATE_DRAINING = 4;
+  ENGINE_STATE_FAULTED = 5;
+}
+
+message OperationReply {
+  bool accepted = 1;
+  EngineState state = 2;
+  string error = 3;
+}
+
+message StatusReply {
+  EngineState state = 1;
+  string observation_id = 2;
+  string config_version = 3;
+  uint64 accepted_packets = 4;
+  uint64 completed_integrations = 5;
+  string last_error = 6;
+}

@@ -1,0 +1,17 @@
+[package]
+name = "fengine-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+libc.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+xengine-config = { path = "../../crates/xengine-config" }
+xengine-protocol = { path = "../../crates/xengine-protocol" }
+xengine-xdp = { path = "../../crates/xengine-xdp" }

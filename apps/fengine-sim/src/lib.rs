@@ -1,0 +1,339 @@
+use anyhow::{bail, Result};
+use rand::{rngs::SmallRng, Rng, SeedableRng};
+use std::{
+    collections::VecDeque,
+    f64::consts::TAU,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use xengine_config::{parse_mac, SimulatorConfig, SimulatorPattern};
+use xengine_protocol::{Stage1Header, PAYLOAD_BYTES};
+use xengine_xdp::packet::{build_wire_packet, WireSpec};
+
+#[derive(Debug, Default, Clone)]
+pub struct GeneratorStats {
+    pub generated: u64,
+    pub dropped: u64,
+    pub duplicated: u64,
+    pub corrupted: u64,
+    pub truncated: u64,
+}
+
+pub struct Generator {
+    config: SimulatorConfig,
+    source_mac: [u8; 6],
+    destination_mac: [u8; 6],
+    spectrum: u64,
+    cursor: usize,
+    packet_ordinal: u64,
+    payload_cycle: Vec<Vec<u8>>,
+    rng: SmallRng,
+    reorder: VecDeque<Vec<u8>>,
+    pub stats: GeneratorStats,
+}
+
+impl Generator {
+    pub fn new(config: SimulatorConfig) -> Result<Self> {
+        config.validate()?;
+        let source_mac = parse_mac(&config.source_mac)?;
+        let destination_mac = parse_mac(&config.destination_mac)?;
+        let seed = match config.pattern {
+            SimulatorPattern::Random { seed } => seed,
+            _ => 0x2701_2026,
+        };
+        let mut this = Self {
+            config,
+            source_mac,
+            destination_mac,
+            spectrum: 0,
+            cursor: 0,
+            packet_ordinal: 0,
+            payload_cycle: Vec::new(),
+            rng: SmallRng::seed_from_u64(seed),
+            reorder: VecDeque::new(),
+            stats: GeneratorStats::default(),
+        };
+        this.precompute_payloads();
+        Ok(this)
+    }
+
+    pub fn next_wire_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        let block_count = self.config.blocks.len();
+        let board_count = self.config.board_ids.len();
+        let board_slot = self.cursor / block_count;
+        let block_slot = self.cursor % block_count;
+        let board = self.config.board_ids[board_slot];
+        let block = self.config.blocks[block_slot];
+        let ordinal = self.packet_ordinal;
+        self.packet_ordinal += 1;
+        self.cursor += 1;
+        if self.cursor == block_count * board_count {
+            self.cursor = 0;
+            self.spectrum += 1;
+        }
+        if hits(self.config.impairments.loss_every, ordinal) {
+            self.stats.dropped += 1;
+            return Ok(self.reorder.pop_front());
+        }
+        let mut header = Stage1Header::new(
+            board,
+            block,
+            self.spectrum.saturating_sub((self.cursor == 0) as u64),
+        );
+        header.tx_time_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let payload_slot = (header.sample0 / xengine_protocol::SAMPLE0_STRIDE_RAW as u64) as usize
+            % self.payload_cycle.len();
+        let source_port = 44_000 + board * 16 + block;
+        let mut packet = build_wire_packet(&WireSpec {
+            source_mac: self.source_mac,
+            destination_mac: self.destination_mac,
+            source_ip: self.config.source_ip,
+            destination_ip: self.config.destination_ip,
+            source_port,
+            destination_port: header.destination_port(),
+            header,
+            payload: &self.payload_cycle[payload_slot],
+        })?;
+        if hits(self.config.impairments.corrupt_header_every, ordinal) {
+            let header_byte = xengine_xdp::packet::ETHERNET_HEADER
+                + xengine_xdp::packet::IPV4_HEADER
+                + xengine_xdp::packet::UDP_HEADER;
+            packet[header_byte] ^= 0xff;
+            self.stats.corrupted += 1;
+        }
+        if hits(self.config.impairments.truncate_every, ordinal) {
+            packet.truncate(packet.len() - 64);
+            self.stats.truncated += 1;
+        }
+        self.stats.generated += 1;
+        if hits(self.config.impairments.duplicate_every, ordinal) {
+            self.reorder.push_back(packet.clone());
+            self.stats.duplicated += 1;
+        }
+        if self.config.impairments.reorder_window > 0 {
+            self.reorder.push_back(packet);
+            if self.reorder.len() <= self.config.impairments.reorder_window {
+                return Ok(None);
+            }
+            return Ok(self.reorder.pop_back());
+        }
+        Ok(Some(packet))
+    }
+
+    pub fn packets_per_second(&self) -> u64 {
+        u64::from(self.config.pacing.spectrum_rate_hz)
+            * self.config.blocks.len() as u64
+            * self.config.board_ids.len() as u64
+    }
+    pub fn target_bits_per_second(&self) -> f64 {
+        self.packets_per_second() as f64
+            * xengine_xdp::packet::WIRE_PACKET_BYTES as f64
+            * 8.0
+            * self.config.pacing.rate_scale
+    }
+
+    fn precompute_payloads(&mut self) {
+        let cycle = match self.config.pattern {
+            SimulatorPattern::Tone { period_spectra, .. } => period_spectra.clamp(1, 4096) as usize,
+            SimulatorPattern::Counter => 256,
+            _ => 1,
+        };
+        for t in 0..cycle {
+            let mut payload = vec![0u8; PAYLOAD_BYTES];
+            for channel in 0..256 {
+                for input in 0..8 {
+                    let (i, q) = match self.config.pattern {
+                        SimulatorPattern::Constant { i, q } => (i, q),
+                        SimulatorPattern::Counter => {
+                            (((t * 2048 + channel * 8 + input) & 0x7fff) as i16, 0)
+                        }
+                        SimulatorPattern::Tone {
+                            amplitude,
+                            period_spectra,
+                        } => {
+                            let phase = TAU * t as f64 / period_spectra.max(1) as f64;
+                            (
+                                (amplitude as f64 * phase.cos()) as i16,
+                                (amplitude as f64 * phase.sin()) as i16,
+                            )
+                        }
+                        SimulatorPattern::Random { .. } => (self.rng.random(), self.rng.random()),
+                    };
+                    let offset = (channel * 8 + input) * 4;
+                    payload[offset..offset + 2].copy_from_slice(&i.to_le_bytes());
+                    payload[offset + 2..offset + 4].copy_from_slice(&q.to_le_bytes());
+                }
+            }
+            self.payload_cycle.push(payload);
+        }
+    }
+}
+
+fn hits(period: Option<u64>, ordinal: u64) -> bool {
+    period.is_some_and(|p| p > 0 && (ordinal + 1).is_multiple_of(p))
+}
+
+pub fn validate_generated_packet(config: SimulatorConfig) -> Result<()> {
+    let mut generator = Generator::new(config)?;
+    for _ in 0..1024 {
+        if let Some(wire) = generator.next_wire_packet()? {
+            let (port, data) = xengine_xdp::packet::udp_payload(&wire)?;
+            xengine_protocol::Stage1Header::validate_datagram(data, port)?;
+            return Ok(());
+        }
+    }
+    bail!("impairments suppressed all first 1024 packets")
+}
+
+#[cfg(target_os = "linux")]
+pub fn run(config: SimulatorConfig) -> Result<()> {
+    config.validate()?;
+    let running = Arc::new(AtomicBool::new(true));
+    let signal = running.clone();
+    ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))?;
+    let mut workers = Vec::new();
+    for (worker_index, &queue) in config.tx_queues.iter().enumerate() {
+        let mut worker_config = config.clone();
+        worker_config.blocks = config
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &block)| (i % config.tx_queues.len() == worker_index).then_some(block))
+            .collect();
+        if worker_config.blocks.is_empty() {
+            continue;
+        }
+        worker_config.tx_queues = vec![queue];
+        let running = running.clone();
+        workers.push(
+            thread::Builder::new()
+                .name(format!("fengine-tx-{queue}"))
+                .spawn(move || -> Result<GeneratorStats> {
+                    if let Some(&cpu) = worker_config.cpu_affinity.get(worker_index) {
+                        pin_current_thread(cpu)?;
+                    }
+                    let mut socket = xengine_xdp::socket::AfXdpSocket::bind(
+                        &worker_config.interface,
+                        queue,
+                        &worker_config.xdp,
+                        false,
+                        true,
+                    )?;
+                    let mut generator = Generator::new(worker_config.clone())?;
+                    let start = Instant::now();
+                    let mut emitted = 0u64;
+                    while running.load(Ordering::Relaxed) {
+                        if let Some(packet) = generator.next_wire_packet()? {
+                            let mut stalls = 0u64;
+                            while !socket.send(&packet)? {
+                                stalls += 1;
+                                if stalls == 1_000_000 {
+                                    bail!(
+                                        "AF_XDP TX queue {queue} stalled after {stalls} retries: {:?}",
+                                        socket.tx_debug_state()
+                                    );
+                                }
+                                if !running.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            emitted += 1;
+                            if !worker_config.pacing.full_rate
+                                || worker_config.pacing.rate_scale < 1.0
+                            {
+                                let target = Duration::from_secs_f64(
+                                    emitted as f64
+                                        / generator.packets_per_second() as f64
+                                        / worker_config.pacing.rate_scale,
+                                );
+                                while start.elapsed() < target {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        }
+                    }
+                    Ok(generator.stats)
+                })?,
+        );
+    }
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("simulator TX worker panicked"))??;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) -> Result<()> {
+    let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        let rc = libc::pthread_setaffinity_np(
+            libc::pthread_self(),
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        );
+        if rc != 0 {
+            bail!("pthread_setaffinity_np CPU {cpu}: errno {rc}")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use xengine_config::*;
+    fn config() -> SimulatorConfig {
+        SimulatorConfig {
+            schema_version: 1,
+            interface: "eth0".into(),
+            source_ip: Ipv4Addr::new(10, 0, 0, 1),
+            source_mac: "00:01:02:03:04:05".into(),
+            destination_ip: Ipv4Addr::new(10, 0, 0, 2),
+            destination_mac: "06:07:08:09:0a:0b".into(),
+            blocks: vec![8, 9],
+            board_ids: vec![0, 1],
+            tx_queues: vec![0],
+            cpu_affinity: vec![],
+            xdp: XdpConfig {
+                mode: XdpMode::ZeroCopy,
+                frame_size: 4096,
+                umem_frames: 4096,
+                ring_size: 2048,
+                require_multi_buffer_segments: 3,
+            },
+            pattern: SimulatorPattern::Counter,
+            pacing: PacingConfig {
+                spectrum_rate_hz: 30000,
+                rate_scale: 1.,
+                burst_packets: 64,
+                full_rate: false,
+            },
+            impairments: Default::default(),
+        }
+    }
+    #[test]
+    fn sequence_keeps_global_sixteen_block_numbering() {
+        let mut g = Generator::new(config()).unwrap();
+        let mut frames = vec![];
+        for _ in 0..8 {
+            let w = g.next_wire_packet().unwrap().unwrap();
+            let (p, d) = xengine_xdp::packet::udp_payload(&w).unwrap();
+            frames.push(Stage1Header::validate_datagram(d, p).unwrap().0.frame_id);
+        }
+        assert_eq!(frames, &[8, 9, 8, 9, 24, 25, 24, 25]);
+    }
+}
