@@ -34,6 +34,21 @@ This executes 1%, 10%, 25%, 50%, 75% ramps followed by an exact 600-second
 full-rate run. Node tuning, firewall rules and CPU governors are restored after
 every run. Unknown pre-existing XDP programs are never detached.
 
+For a manual two-terminal run, start X-engine first and the simulators second:
+
+```bash
+# Terminal 1
+export I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes
+scripts/start_xengine_oneclick_stage3.sh
+
+# Terminal 2 (safe low-rate default)
+scripts/start_fengine_sim_oneclick_stage3.sh
+```
+
+For full rate, pass `--full-rate` to both scripts. Stop terminal 2 first, then
+terminal 1; terminal 1 owns NIC restoration and will also stop a still-running
+simulator as a safety fallback.
+
 See `reports/stage3_fullrate_closed_loop.md` for implemented gates and the
 current distinction between offline validation and hardware acceptance.
 

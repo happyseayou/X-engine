@@ -60,3 +60,20 @@ scripts/run_stage3_acceptance.sh
 ```
 
 验收脚本要求两 rank accepted packet 数精确匹配 spectrum budget，并拒绝任何 parse、sequence、PACKET_MMAP、GPU 或 writer error。600 秒 gate 还要求至少 10 个 manifest 且不含 partial window。
+
+## 6. 手动双终端 one-click
+
+终端 1 只运行 monitor、双 rank X-engine 和 observation，并拥有节点调优/恢复生命周期：
+
+```bash
+export I_UNDERSTAND_FULL_RATE_MANAGEMENT_LINK_RISK=yes
+scripts/start_xengine_oneclick_stage3.sh
+```
+
+终端 2 只运行 spark-1/spark-2 两个交叉 simulator，默认 `rate_scale=0.01`：
+
+```bash
+scripts/start_fengine_sim_oneclick_stage3.sh
+```
+
+满速手动运行时两个入口都必须使用 `--full-rate`，且终端 2 还要求风险确认环境变量。停止顺序为先终端 2、后终端 1；若顺序反了，X-engine 清理器会先停止仍在发送的 simulator，再恢复 NIC。
