@@ -13,5 +13,7 @@ sudo install -d -m 0755 "${DEST}"
 sudo install -m 0755 "${ROOT}/target/release/xengine" "${DEST}/xengine"
 sudo install -m 0755 "${ROOT}/target/release/fengine-sim" "${DEST}/fengine-sim"
 git -C "${ROOT}" rev-parse HEAD | sudo tee "${DEST}/commit" >/dev/null
-sudo setcap cap_net_raw+ep "${DEST}/xengine" "${DEST}/fengine-sim"
+for binary in xengine fengine-sim; do
+  sudo setcap cap_net_raw+ep "${DEST}/${binary}"
+done
 getcap "${DEST}/xengine" "${DEST}/fengine-sim"
