@@ -50,14 +50,15 @@ unsafe extern "C" {
     fn xmpi_writer_close(handle: *mut c_void) -> c_int;
 }
 
-pub const MPI_THREAD_SERIALIZED: i32 = 2;
+pub const MPI_THREAD_MULTIPLE: i32 = 3;
 #[derive(Debug)]
 pub struct MpiContext {
     rank: i32,
     size: i32,
     provided: i32,
     finalized: AtomicBool,
-    call_gate: Mutex<()>,
+    control_gate: Mutex<()>,
+    io_gate: Mutex<()>,
 }
 unsafe impl Send for MpiContext {}
 unsafe impl Sync for MpiContext {}
@@ -67,16 +68,17 @@ impl MpiContext {
         if unsafe { xmpi_init(&mut rank, &mut size, &mut provided) } != 0 {
             bail!("MPI_Init_thread failed")
         }
-        if provided < MPI_THREAD_SERIALIZED {
+        if provided < MPI_THREAD_MULTIPLE {
             unsafe { xmpi_abort(71) };
-            bail!("MPI thread support {provided} is below SERIALIZED")
+            bail!("MPI thread support {provided} is below MULTIPLE")
         }
         Ok(Self {
             rank,
             size,
             provided,
             finalized: AtomicBool::new(false),
-            call_gate: Mutex::new(()),
+            control_gate: Mutex::new(()),
+            io_gate: Mutex::new(()),
         })
     }
     pub fn rank(&self) -> i32 {
@@ -95,15 +97,15 @@ impl MpiContext {
         Ok(())
     }
     pub fn barrier_control(&self) -> Result<()> {
-        let _guard = self.call_gate.lock();
+        let _guard = self.control_gate.lock();
         rc(unsafe { xmpi_barrier_control() }, "control barrier")
     }
     pub fn barrier_io(&self) -> Result<()> {
-        let _guard = self.call_gate.lock();
+        let _guard = self.io_gate.lock();
         rc(unsafe { xmpi_barrier_io() }, "I/O barrier")
     }
     pub fn all_ready(&self, local: bool) -> Result<bool> {
-        let _guard = self.call_gate.lock();
+        let _guard = self.io_gate.lock();
         let mut all = 0;
         rc(
             unsafe { xmpi_all_true(local as i32, &mut all) },
@@ -112,7 +114,7 @@ impl MpiContext {
         Ok(all != 0)
     }
     pub fn broadcast_bytes(&self, root: i32, value: Option<&[u8]>) -> Result<Vec<u8>> {
-        let _guard = self.call_gate.lock();
+        let _guard = self.control_gate.lock();
         let mut len = value.map_or(0, |x| x.len() as u64);
         rc(
             unsafe { xmpi_bcast_u64(&mut len, root) },
@@ -134,14 +136,15 @@ impl MpiContext {
     }
     pub fn finalize(&self) -> Result<()> {
         if !self.finalized.swap(true, Ordering::SeqCst) {
-            let _guard = self.call_gate.lock();
+            let _control_guard = self.control_gate.lock();
+            let _io_guard = self.io_gate.lock();
             rc(unsafe { xmpi_finalize() }, "MPI_Finalize")
         } else {
             Ok(())
         }
     }
     fn call_guard(&self) -> MutexGuard<'_, ()> {
-        self.call_gate.lock()
+        self.io_gate.lock()
     }
 }
 impl Drop for MpiContext {

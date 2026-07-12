@@ -80,7 +80,8 @@ cleanup() {
   rc=$?
   trap - EXIT INT TERM
   [[ -z "${SIM1_PID}" ]] || kill "${SIM1_PID}" 2>/dev/null || true
-  [[ -z "${SIM2_PID}" ]] || ssh 192.168.99.121 "kill ${SIM2_PID} 2>/dev/null || true" || true
+  [[ -z "${SIM2_PID}" ]] || timeout 8 ssh -n -o ConnectTimeout=3 192.168.99.121 \
+    "kill ${SIM2_PID} 2>/dev/null || true" || true
   wait 2>/dev/null || true
   rm -f "${SIM_SESSION}"
   echo "F-engine simulators stopped; logs: ${LOG_DIR}"
@@ -93,7 +94,7 @@ sed -e "s/rate_scale: 1.0/rate_scale: ${RATE_SCALE}/" \
     -e "s/start_unix_ns: null/start_unix_ns: ${START_NS}/" \
     -e "s/spectra_limit: null/spectra_limit: ${SPECTRA_LIMIT}/" \
     configs/sim-spark-1-to-spark-2-stage3.yaml >"${LOG_DIR}/spark-1.yaml"
-nohup /usr/local/lib/xengine-stage3/fengine-sim --config "${LOG_DIR}/spark-1.yaml" \
+nohup scripts/run_fengine_sim_guarded_stage3.sh "${LOG_DIR}/spark-1.yaml" \
   >"${LOG_DIR}/spark-1.log" 2>&1 & SIM1_PID=$!
 
 SIM2_PID="$(ssh 192.168.99.121 "
@@ -103,7 +104,7 @@ SIM2_PID="$(ssh 192.168.99.121 "
       -e 's/start_unix_ns: null/start_unix_ns: ${START_NS}/' \\
       -e 's/spectra_limit: null/spectra_limit: ${SPECTRA_LIMIT}/' \\
       configs/sim-spark-2-to-spark-1-stage3.yaml >${LOG_DIR}/spark-2.yaml
-  nohup /usr/local/lib/xengine-stage3/fengine-sim --config ${LOG_DIR}/spark-2.yaml \\
+  nohup scripts/run_fengine_sim_guarded_stage3.sh ${LOG_DIR}/spark-2.yaml \\
     >${LOG_DIR}/spark-2.log 2>&1 & echo \$!")"
 {
   printf 'SIM1_PID=%q\n' "${SIM1_PID}"
@@ -118,7 +119,8 @@ wait "${SIM1_PID}"
 SIM1_PID=""
 if ((DURATION > 0)); then
   for _ in $(seq 1 120); do
-    ssh 192.168.99.121 "kill -0 ${SIM2_PID} 2>/dev/null" || break
+    timeout 5 ssh -n -o ConnectTimeout=3 192.168.99.121 \
+      "kill -0 ${SIM2_PID} 2>/dev/null" || break
     sleep 1
   done
 fi

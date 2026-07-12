@@ -49,13 +49,14 @@ cleanup() {
       --observation-id "${OBSERVATION_ID}" --drain >>"${LOG_DIR}/control.log" 2>&1 || true
   fi
   [[ -z "${SIM1_PID}" ]] || kill "${SIM1_PID}" 2>/dev/null || true
-  [[ -z "${SIM2_PID}" ]] || ssh 192.168.99.121 "kill ${SIM2_PID} 2>/dev/null || true" || true
+  [[ -z "${SIM2_PID}" ]] || timeout 8 ssh -n -o ConnectTimeout=3 192.168.99.121 \
+    "kill ${SIM2_PID} 2>/dev/null || true" || true
   [[ -z "${MPI_PID}" ]] || kill "${MPI_PID}" 2>/dev/null || true
   [[ -z "${MONITOR_PID}" ]] || kill "${MONITOR_PID}" 2>/dev/null || true
   wait 2>/dev/null || true
   if ((CONFIGURE)); then
     [[ ! -f "${LOCAL_STATE}" ]] || scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
-    ssh 192.168.99.121 \
+    timeout 8 ssh -n -o ConnectTimeout=3 192.168.99.121 \
       "test ! -f '${REMOTE_STATE}' || { cd '${ROOT}' && scripts/restore_node_stage3.sh '${REMOTE_STATE}'; }" || true
   fi
   exit "${rc}"

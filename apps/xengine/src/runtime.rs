@@ -387,62 +387,69 @@ impl LifecycleHooks for EngineHooks {
                 thread::Builder::new()
                     .name(format!("xengine-rx-{}", socket.queue_id))
                     .spawn(move || {
-                        let _failure_guard = WorkerFailureGuard::new(
+                        let failure_guard = WorkerFailureGuard::new(
                             format!("af-xdp-rx-{}", socket.queue_id),
                             stop.clone(),
                             metrics.clone(),
                             worker_mpi,
                         );
-                        if let Some(cpu) = cpu {
-                            pin_current_thread(cpu)?;
-                        }
-                        let mut continuity = ContinuityTracker::default();
-                        while !stop.load(Ordering::Relaxed) {
-                            match socket.receive()? {
-                                Some(wire) => {
-                                    let ready = {
-                                        let mut assembler = assembler.lock();
-                                        let ready = ingest_wire(
-                                            &wire,
-                                            &mut assembler,
-                                            &metrics,
-                                            &frozen_contract,
-                                            epoch_sample0,
-                                            sample0_stride,
-                                            &mut continuity,
-                                            &payload_pool,
-                                        )?;
-                                        *quality.lock() = assembler.counters.clone();
-                                        ready
-                                    };
-                                    if let Some(spectrum) = ready {
-                                        send_spectrum(&sender, &metrics, spectrum)?;
+                        let result = (|| -> Result<()> {
+                            if let Some(cpu) = cpu {
+                                pin_current_thread(cpu)?;
+                            }
+                            let mut continuity = ContinuityTracker::default();
+                            while !stop.load(Ordering::Relaxed) {
+                                match socket.receive()? {
+                                    Some(wire) => {
+                                        let ready = {
+                                            let mut assembler = assembler.lock();
+                                            let ready = ingest_wire(
+                                                &wire,
+                                                &mut assembler,
+                                                &metrics,
+                                                &frozen_contract,
+                                                epoch_sample0,
+                                                sample0_stride,
+                                                &mut continuity,
+                                                &payload_pool,
+                                            )?;
+                                            *quality.lock() = assembler.counters.clone();
+                                            ready
+                                        };
+                                        if let Some(spectrum) = ready {
+                                            send_spectrum(&sender, &metrics, spectrum)?;
+                                        }
                                     }
-                                }
-                                None => {
-                                    let expired = {
-                                        let mut assembler = assembler.lock();
-                                        let expired = assembler.flush_expired(Instant::now());
-                                        *quality.lock() = assembler.counters.clone();
-                                        expired
-                                    };
-                                    for spectrum in expired {
-                                        send_spectrum(&sender, &metrics, spectrum)?;
+                                    None => {
+                                        let expired = {
+                                            let mut assembler = assembler.lock();
+                                            let expired = assembler.flush_expired(Instant::now());
+                                            *quality.lock() = assembler.counters.clone();
+                                            expired
+                                        };
+                                        for spectrum in expired {
+                                            send_spectrum(&sender, &metrics, spectrum)?;
+                                        }
+                                        thread::yield_now();
                                     }
-                                    thread::yield_now();
                                 }
                             }
+                            let expired = {
+                                let mut assembler = assembler.lock();
+                                let expired = assembler.flush_expired(Instant::now() + flush_after);
+                                *quality.lock() = assembler.counters.clone();
+                                expired
+                            };
+                            for spectrum in expired {
+                                send_spectrum(&sender, &metrics, spectrum)?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(error) = &result {
+                            eprintln!("Stage3 AF_XDP worker failed: {error:#}");
                         }
-                        let expired = {
-                            let mut assembler = assembler.lock();
-                            let expired = assembler.flush_expired(Instant::now() + flush_after);
-                            *quality.lock() = assembler.counters.clone();
-                            expired
-                        };
-                        for spectrum in expired {
-                            send_spectrum(&sender, &metrics, spectrum)?;
-                        }
-                        Ok(())
+                        drop(failure_guard);
+                        result
                     })?,
             );
         }
@@ -466,36 +473,58 @@ impl LifecycleHooks for EngineHooks {
                 thread::Builder::new()
                     .name(format!("xengine-packet-mmap-{block}"))
                     .spawn(move || {
-                        let _failure_guard = WorkerFailureGuard::new(
+                        let failure_guard = WorkerFailureGuard::new(
                             format!("packet-mmap-{block}"),
                             stop.clone(),
                             metrics.clone(),
                             worker_mpi,
                         );
-                        if let Some(cpu) = cpu {
-                            pin_current_thread(cpu)?;
-                        }
-                        let mut assembler =
-                            Assembler::new(vec![block], active_boards, depth, timeout);
-                        let mut previous_quality = QualityCounters::default();
-                        let mut continuity = ContinuityTracker::default();
-                        while !stop.load(Ordering::Relaxed) {
-                            socket.receive_batch(|wire| {
-                                if let Some(spectrum) = ingest_wire(
-                                    wire,
-                                    &mut assembler,
-                                    &metrics,
-                                    &frozen_contract,
-                                    epoch_sample0,
-                                    sample0_stride,
-                                    &mut continuity,
-                                    &payload_pool,
-                                )? {
+                        let result = (|| -> Result<()> {
+                            if let Some(cpu) = cpu {
+                                pin_current_thread(cpu)?;
+                            }
+                            let mut assembler =
+                                Assembler::new(vec![block], active_boards, depth, timeout);
+                            let mut previous_quality = QualityCounters::default();
+                            let mut continuity = ContinuityTracker::default();
+                            while !stop.load(Ordering::Relaxed) {
+                                socket.receive_batch(|wire| {
+                                    if let Some(spectrum) = ingest_wire(
+                                        wire,
+                                        &mut assembler,
+                                        &metrics,
+                                        &frozen_contract,
+                                        epoch_sample0,
+                                        sample0_stride,
+                                        &mut continuity,
+                                        &payload_pool,
+                                    )? {
+                                        send_spectrum(&sender, &metrics, spectrum)?;
+                                    }
+                                    Ok(())
+                                })?;
+                                for spectrum in assembler.flush_expired(Instant::now()) {
                                     send_spectrum(&sender, &metrics, spectrum)?;
                                 }
-                                Ok(())
-                            })?;
-                            for spectrum in assembler.flush_expired(Instant::now()) {
+                                merge_quality_delta(
+                                    &quality,
+                                    &assembler.counters,
+                                    &mut previous_quality,
+                                );
+                                let stats = socket.statistics()?;
+                                metrics.packet_mmap_drops.set(stats.drops as i64);
+                                metrics
+                                    .packet_mmap_freeze_queue
+                                    .set(stats.freeze_queue as i64);
+                                if stats.drops != 0 || stats.freeze_queue != 0 {
+                                    bail!(
+                                        "PACKET_MMAP block {block} dropped {} packets, freeze_q={}",
+                                        stats.drops,
+                                        stats.freeze_queue
+                                    );
+                                }
+                            }
+                            for spectrum in assembler.flush_expired(Instant::now() + flush_after) {
                                 send_spectrum(&sender, &metrics, spectrum)?;
                             }
                             merge_quality_delta(
@@ -503,24 +532,13 @@ impl LifecycleHooks for EngineHooks {
                                 &assembler.counters,
                                 &mut previous_quality,
                             );
-                            let stats = socket.statistics()?;
-                            metrics.packet_mmap_drops.set(stats.drops as i64);
-                            metrics
-                                .packet_mmap_freeze_queue
-                                .set(stats.freeze_queue as i64);
-                            if stats.drops != 0 || stats.freeze_queue != 0 {
-                                bail!(
-                                    "PACKET_MMAP block {block} dropped {} packets, freeze_q={}",
-                                    stats.drops,
-                                    stats.freeze_queue
-                                );
-                            }
+                            Ok(())
+                        })();
+                        if let Err(error) = &result {
+                            eprintln!("Stage3 packet-mmap-{block} failed: {error:#}");
                         }
-                        for spectrum in assembler.flush_expired(Instant::now() + flush_after) {
-                            send_spectrum(&sender, &metrics, spectrum)?;
-                        }
-                        merge_quality_delta(&quality, &assembler.counters, &mut previous_quality);
-                        Ok(())
+                        drop(failure_guard);
+                        result
                     })?,
             );
         }

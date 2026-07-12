@@ -81,7 +81,8 @@ cleanup() {
     # shellcheck disable=SC1090
     source "${SIM_SESSION_FILE}"
     [[ -z "${SIM1_PID:-}" ]] || kill "${SIM1_PID}" 2>/dev/null || true
-    [[ -z "${SIM2_PID:-}" ]] || ssh 192.168.99.121 "kill ${SIM2_PID} 2>/dev/null || true" || true
+    [[ -z "${SIM2_PID:-}" ]] || timeout 8 ssh -n -o ConnectTimeout=3 192.168.99.121 \
+      "kill ${SIM2_PID} 2>/dev/null || true" || true
     rm -f "${SIM_SESSION_FILE}"
   fi
   if ((STARTED)); then
@@ -94,7 +95,7 @@ cleanup() {
   rm -f "${SESSION_FILE}"
   if ((CONFIGURE)); then
     [[ ! -f "${LOCAL_STATE}" ]] || scripts/restore_node_stage3.sh "${LOCAL_STATE}" || true
-    ssh 192.168.99.121 \
+    timeout 8 ssh -n -o ConnectTimeout=3 192.168.99.121 \
       "test ! -f '${REMOTE_STATE}' || { cd '${ROOT}' && scripts/restore_node_stage3.sh '${REMOTE_STATE}'; }" || true
   fi
   echo "X-engine stopped; logs: ${LOG_DIR}"

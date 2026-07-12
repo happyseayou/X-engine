@@ -47,7 +47,7 @@ int xmpi_bcast_u64(uint64_t *value, int root) {
     return MPI_Bcast(value, 1, MPI_UINT64_T, root, control_comm) == MPI_SUCCESS ? 0 : -1;
 }
 int xmpi_all_true(int local, int *all) {
-    return MPI_Allreduce(&local, all, 1, MPI_INT, MPI_LAND, control_comm) == MPI_SUCCESS ? 0 : -1;
+    return MPI_Allreduce(&local, all, 1, MPI_INT, MPI_LAND, io_comm) == MPI_SUCCESS ? 0 : -1;
 }
 int xmpi_gather_hash(const unsigned char *local, unsigned char *all, int root) {
     return MPI_Gather(local, 32, MPI_BYTE, all, 32, MPI_BYTE, root, io_comm) == MPI_SUCCESS ? 0 : -1;

@@ -15,11 +15,13 @@ command -v iptables >/dev/null
 speed="$(cat "/sys/class/net/${INTERFACE}/speed" 2>/dev/null || true)"
 [[ "${speed}" == 100000 ]] || { echo "${INTERFACE} is not at 100GbE: ${speed:-unknown}" >&2; exit 2; }
 
-xdp_id="$(ip -d link show dev "${INTERFACE}" | awk '
+link_details="$(ip -d link show dev "${INTERFACE}")"
+xdp_id="$(awk '
   !found && /prog\/xdp id/ {
     for(i=1;i<=NF;i++)if($i=="id"){print $(i+1);found=1;break}
-  }')"
+  }' <<<"${link_details}")"
 xdp_detached=0
+xdp_mode=""
 if [[ -n "${xdp_id}" ]]; then
   xdp_name="$(sudo bpftool prog show id "${xdp_id}" | awk '
     !found {for(i=1;i<=NF;i++)if($i=="name"){print $(i+1);found=1;break}}')"
@@ -27,6 +29,13 @@ if [[ -n "${xdp_id}" ]]; then
     echo "unknown XDP program ${xdp_name:-?} id=${xdp_id}; refusing to detach" >&2
     exit 2
   }
+  if grep -qw xdpgeneric <<<"${link_details}"; then
+    xdp_mode=xdpgeneric
+  elif grep -qw xdpoffload <<<"${link_details}"; then
+    xdp_mode=xdpoffload
+  else
+    xdp_mode=xdpdrv
+  fi
   xdp_detached=1
 fi
 
@@ -59,12 +68,17 @@ done < <(awk -v iface="${INTERFACE}" '$0~iface {gsub(":","",$1); print $1}' /pro
   printf 'RSS_QUEUES=%q\n' "${rss_queues}"
   printf 'IRQ_STATE=%q\n' "${irq_state}"
   printf 'XDP_DETACHED=%q\n' "${xdp_detached}"
+  printf 'XDP_MODE=%q\n' "${xdp_mode}"
 } >"${STATE}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 trap '"${ROOT}/scripts/restore_node_stage3.sh" "${STATE}" >/dev/null 2>&1 || true' ERR
 
 if ((xdp_detached)); then
-  sudo ip link set dev "${INTERFACE}" xdp off
+  sudo ip link set dev "${INTERFACE}" "${xdp_mode}" off
+  if ip -d link show dev "${INTERFACE}" | grep -q 'prog/xdp id'; then
+    echo "failed to detach ${xdp_mode} program id=${xdp_id}" >&2
+    false
+  fi
 fi
 
 sudo ip link set dev "${INTERFACE}" mtu 9000
