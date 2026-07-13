@@ -334,10 +334,14 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                     }
                     let mut emitted = 0u64;
                     let burst_packets = worker_config.pacing.burst_packets.max(1) as u64;
-                    let burst_period = Duration::from_secs_f64(
-                        burst_packets as f64
-                            / generator.packets_per_second() as f64
-                            / worker_config.pacing.rate_scale,
+                    let pacing_started = Instant::now();
+                    let ramp_duration =
+                        Duration::from_secs(u64::from(worker_config.pacing.ramp_seconds));
+                    let target_scale = worker_config.pacing.rate_scale;
+                    let mut burst_period = compute_burst_period(
+                        burst_packets,
+                        generator.packets_per_second(),
+                        ramped_rate_scale(target_scale, ramp_duration, Duration::ZERO),
                     );
                     let mut next_burst = Instant::now() + burst_period;
                     while running.load(Ordering::Relaxed) {
@@ -416,6 +420,15 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                                     std::hint::spin_loop();
                                 }
                                 let now = Instant::now();
+                                burst_period = compute_burst_period(
+                                    burst_packets,
+                                    generator.packets_per_second(),
+                                    ramped_rate_scale(
+                                        target_scale,
+                                        ramp_duration,
+                                        pacing_started.elapsed(),
+                                    ),
+                                );
                                 next_burst =
                                     if now.saturating_duration_since(next_burst) > burst_period {
                                         now + burst_period
@@ -438,6 +451,18 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("simulator TX worker panicked"))??;
     }
     Ok(())
+}
+
+fn compute_burst_period(burst_packets: u64, packets_per_second: u64, rate_scale: f64) -> Duration {
+    Duration::from_secs_f64(burst_packets as f64 / packets_per_second as f64 / rate_scale)
+}
+
+fn ramped_rate_scale(target: f64, ramp: Duration, elapsed: Duration) -> f64 {
+    if ramp.is_zero() || elapsed >= ramp {
+        return target;
+    }
+    let progress = elapsed.as_secs_f64() / ramp.as_secs_f64();
+    target * (0.1 + 0.9 * progress)
 }
 
 fn wait_until_unix_ns(start_ns: u64) {
@@ -508,6 +533,7 @@ mod tests {
                 spectrum_rate_hz: 30000,
                 rate_scale: 1.,
                 burst_packets: 64,
+                ramp_seconds: 0,
                 full_rate: false,
                 start_unix_ns: None,
                 spectra_limit: None,
@@ -543,5 +569,14 @@ mod tests {
         let (header, _) = Stage1Header::validate_datagram(datagram, source, destination).unwrap();
         assert_eq!(header.block_index, 8);
         assert_eq!(header.board_id, 0);
+    }
+
+    #[test]
+    fn pacing_ramp_reaches_the_requested_rate() {
+        let ramp = Duration::from_secs(10);
+        assert!((ramped_rate_scale(1.0, ramp, Duration::ZERO) - 0.1).abs() < 1e-12);
+        assert!((ramped_rate_scale(1.0, ramp, Duration::from_secs(5)) - 0.55).abs() < 1e-12);
+        assert_eq!(ramped_rate_scale(1.0, ramp, ramp), 1.0);
+        assert_eq!(ramped_rate_scale(0.5, Duration::ZERO, ramp), 0.5);
     }
 }

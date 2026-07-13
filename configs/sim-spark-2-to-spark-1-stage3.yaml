@@ -37,6 +37,7 @@ pacing:
   spectrum_rate_hz: 30000
   rate_scale: 1.0
   burst_packets: 64
+  ramp_seconds: 10
   full_rate: true
   start_unix_ns: null
   spectra_limit: null

@@ -250,6 +250,8 @@ pub struct PacingConfig {
     pub spectrum_rate_hz: u32,
     pub rate_scale: f64,
     pub burst_packets: usize,
+    #[serde(default)]
+    pub ramp_seconds: u32,
     pub full_rate: bool,
     #[serde(default)]
     pub start_unix_ns: Option<u64>,
