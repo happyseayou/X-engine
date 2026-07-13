@@ -69,7 +69,10 @@ ssh 192.168.99.121 "chronyc tracking | grep -q 'Leap status.*Normal'"
 RUN_ID="sim-$(date +%Y%m%d-%H%M%S)"
 LOG_DIR="${ROOT}/run/stage3-sim/${RUN_ID}"
 mkdir -p "${LOG_DIR}"
-START_NS="$(( $(date +%s%N) + 5000000000 ))"
+# Four 128 MiB PACKET_TX_RING mappings plus payload precomputation take more
+# than five seconds on a busy Spark.  Leave enough arming time that all eight
+# cross-node workers are waiting before the common epoch and synchronized ramp.
+START_NS="$(( $(date +%s%N) + 20000000000 ))"
 # Use the allocation-free packet template path at every requested rate.  The
 # rate scale still controls pacing; this flag selects the production hot path
 # and is safe because the one-click Stage3 profiles contain no impairments.
