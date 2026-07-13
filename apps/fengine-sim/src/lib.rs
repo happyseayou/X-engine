@@ -47,10 +47,15 @@ impl Generator {
             SimulatorPattern::Random { seed } => seed,
             _ => 0x2701_2026,
         };
-        let unix_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let unix_sec = config.pacing.start_unix_ns.map_or_else(
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            },
+            |start_ns| start_ns / 1_000_000_000,
+        );
         let mut this = Self {
             config,
             source_mac,
@@ -265,18 +270,6 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let signal = running.clone();
     ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))?;
-    if let Some(start_ns) = config.pacing.start_unix_ns {
-        loop {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            if now >= start_ns {
-                break;
-            }
-            thread::sleep(Duration::from_micros(100));
-        }
-    }
     let mut workers = Vec::new();
     for (worker_index, &queue) in config.tx_queues.iter().enumerate() {
         let mut worker_config = config.clone();
@@ -332,6 +325,13 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                     };
                     let mut generator = Generator::new(worker_config.clone())?;
                     let mut full_rate_packet = vec![0u8; xengine_xdp::packet::WIRE_PACKET_BYTES];
+                    // Arm every worker only after its socket, mmap ring and
+                    // payload templates are ready.  Waiting in the parent
+                    // before spawning made the two nodes race through ring
+                    // allocation after the nominal common epoch.
+                    if let Some(start_ns) = worker_config.pacing.start_unix_ns {
+                        wait_until_unix_ns(start_ns);
+                    }
                     let mut emitted = 0u64;
                     let burst_packets = worker_config.pacing.burst_packets.max(1) as u64;
                     let burst_period = Duration::from_secs_f64(
@@ -438,6 +438,25 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("simulator TX worker panicked"))??;
     }
     Ok(())
+}
+
+fn wait_until_unix_ns(start_ns: u64) {
+    const SPIN_TAIL: Duration = Duration::from_micros(100);
+    loop {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        if now_ns >= start_ns {
+            return;
+        }
+        let remaining = Duration::from_nanos(start_ns - now_ns);
+        if remaining > SPIN_TAIL {
+            thread::sleep(remaining - SPIN_TAIL);
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
