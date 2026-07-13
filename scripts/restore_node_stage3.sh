@@ -7,6 +7,10 @@ test -f "${STATE}" || { echo "missing state file: ${STATE}" >&2; exit 2; }
 source "${STATE}"
 sudo iptables -t raw -D PREROUTING -p udp --dport 4308:4323 \
   -m comment --comment xengine-stage3 -j DROP 2>/dev/null || true
+if [[ "${CLSACT_ADDED:-0}" == 1 ]]; then
+  sudo tc filter del dev "${INTERFACE}" egress pref 49152 2>/dev/null || true
+  sudo tc qdisc del dev "${INTERFACE}" clsact 2>/dev/null || true
+fi
 for location in $(seq 1000 1015); do
   sudo ethtool -N "${INTERFACE}" delete "${location}" 2>/dev/null || true
 done

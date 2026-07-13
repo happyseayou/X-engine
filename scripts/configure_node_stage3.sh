@@ -11,6 +11,7 @@ STATE="${2:-/tmp/xengine-stage3-network.state}"
 test ! -e "${STATE}" || { echo "state file already exists: ${STATE}" >&2; exit 2; }
 command -v bpftool >/dev/null
 command -v iptables >/dev/null
+command -v tc >/dev/null
 
 speed="$(cat "/sys/class/net/${INTERFACE}/speed" 2>/dev/null || true)"
 [[ "${speed}" == 100000 ]] || { echo "${INTERFACE} is not at 100GbE: ${speed:-unknown}" >&2; exit 2; }
@@ -74,6 +75,10 @@ ntuple_rules="$(ethtool -n "${INTERFACE}" 2>/dev/null | awk '/^Total /{print $2}
   echo "${INTERFACE} already has ${ntuple_rules} ntuple rules; refusing to replace them" >&2
   exit 2
 }
+if tc qdisc show dev "${INTERFACE}" | grep -qw clsact; then
+  echo "${INTERFACE} already has a clsact qdisc; refusing to replace its filters" >&2
+  exit 2
+fi
 
 {
   printf 'INTERFACE=%q\n' "${INTERFACE}"
@@ -87,6 +92,7 @@ ntuple_rules="$(ethtool -n "${INTERFACE}" 2>/dev/null | awk '/^Total /{print $2}
   printf 'IRQ_STATE=%q\n' "${irq_state}"
   printf 'IRQBALANCE_ACTIVE=%q\n' "${irqbalance_active}"
   printf 'NTUPLE=%q\n' "${ntuple}"
+  printf 'CLSACT_ADDED=%q\n' 1
   printf 'XDP_DETACHED=%q\n' "${xdp_detached}"
   printf 'XDP_MODE=%q\n' "${xdp_mode}"
 } >"${STATE}"
@@ -112,7 +118,11 @@ done
 sudo ethtool -G "${INTERFACE}" rx 8192 tx 8192
 sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
 [[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
-irq_cpus=(0 1 2 3 4 10 11 12)
+# Keep all receive softirq work away from the simulator's TX CPUs 10..13.
+# The machines have ten physical cores with SMT siblings N and N+5; using
+# 10..12 here made spark-2's outbound control traffic and simulator tail stall
+# whenever it was simultaneously receiving the full spark-1 stream.
+irq_cpus=(0 1 2 3 4 5 6 7)
 for pair in "${rx_irq_pairs[@]}"; do
   read -r index irq <<<"${pair}"
   irq_cpu="${irq_cpus[index]}"
@@ -122,6 +132,13 @@ for governor_path in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [[ -e "${governor_path}" ]] || continue
   echo performance | sudo tee "${governor_path}" >/dev/null
 done
+# PACKET_QDISC_BYPASS is required by the full-rate simulator, but it can fill
+# the same hardware TX queue selected for SSH, NFS, and hpc-monitor.  Raw
+# PACKET_TX_RING frames bypass clsact; ordinary host traffic crosses this rule
+# and is kept on queue 0, while the Stage27j flows remain on queues 2..5.
+sudo tc qdisc add dev "${INTERFACE}" clsact
+sudo tc filter add dev "${INTERFACE}" egress pref 49152 protocol all \
+  matchall action skbedit queue_mapping 0
 if ! sudo iptables -t raw -C PREROUTING -p udp --dport 4308:4323 \
     -m comment --comment xengine-stage3 -j DROP 2>/dev/null; then
   sudo iptables -t raw -A PREROUTING -p udp --dport 4308:4323 \

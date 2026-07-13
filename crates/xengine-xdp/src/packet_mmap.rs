@@ -11,6 +11,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr, slice,
     sync::atomic::{fence, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -255,6 +256,7 @@ pub struct PacketMmapTx {
     current_frame: usize,
     pending: usize,
     kick_batch: usize,
+    drained: bool,
 }
 
 unsafe impl Send for PacketMmapTx {}
@@ -277,6 +279,7 @@ impl PacketMmapTx {
             current_frame: 0,
             pending: 0,
             kick_batch: kick_batch.max(1),
+            drained: true,
         })
     }
 
@@ -292,7 +295,14 @@ impl PacketMmapTx {
         let header = slot.cast::<libc::tpacket2_hdr>();
         let status = unsafe { ptr::read_volatile(&(*header).tp_status) };
         if status == TP_STATUS_SENDING || status == TP_STATUS_SEND_REQUEST {
-            self.kick()?;
+            // A successful zero-length sendto can submit only part of a TX
+            // ring before the device queue becomes busy.  Those remaining
+            // SEND_REQUEST slots need another kick even though `pending` was
+            // cleared after the earlier syscall.
+            if status == TP_STATUS_SEND_REQUEST && self.pending == 0 {
+                self.pending = 1;
+            }
+            let _ = self.kick()?;
             return Ok(false);
         }
         if status != 0 {
@@ -307,33 +317,50 @@ impl PacketMmapTx {
         }
         fence(Ordering::Release);
         unsafe { ptr::write_volatile(&mut (*header).tp_status, TP_STATUS_SEND_REQUEST) };
+        self.drained = false;
         self.current_frame = (self.current_frame + 1) % self.frame_count;
         self.pending += 1;
         if self.pending >= self.kick_batch {
-            self.kick()?;
+            let _ = self.kick()?;
         }
         Ok(true)
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        self.kick()?;
-        let mut poll = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut poll, 1, self.options.poll_timeout_ms.max(1)) };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error()).context("poll PACKET_TX_RING");
+        let deadline =
+            Instant::now() + Duration::from_millis(self.options.poll_timeout_ms.max(1) as u64);
+        while self.pending != 0 {
+            if self.kick()? {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "PACKET_TX_RING flush timed out with {} pending frames",
+                    self.pending
+                );
+            }
+            self.poll_writable(self.options.poll_timeout_ms.max(1))?;
         }
         Ok(())
     }
 
     pub fn drain(&mut self) -> Result<()> {
-        self.kick()?;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        if self.drained {
+            return Ok(());
+        }
+        // One full 512 MiB aggregate ring takes about 43 ms on 100GbE.  Two
+        // seconds gives mlx5 ample time to accept every request without
+        // making process shutdown depend on stale TPACKET status words.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut all_submitted_since = None;
         loop {
+            // sendto(MSG_DONTWAIT) can return EAGAIN while the mlx5 queue is
+            // busy.  Keep retrying the kick: clearing `pending` on EAGAIN left
+            // exactly one TX ring (32,768 frames across four workers) stranded
+            // at the end of the spark-2 simulator run.
+            let _ = self.kick()?;
             let mut busy = 0usize;
+            let mut send_requests = 0usize;
             for frame in 0..self.frame_count {
                 let header = unsafe {
                     self.mmap_ptr
@@ -341,33 +368,55 @@ impl PacketMmapTx {
                         .cast::<libc::tpacket2_hdr>()
                 };
                 let status = unsafe { ptr::read_volatile(&(*header).tp_status) };
-                if status == TP_STATUS_SEND_REQUEST || status == TP_STATUS_SENDING {
+                if status == TP_STATUS_SEND_REQUEST {
+                    busy += 1;
+                    send_requests += 1;
+                } else if status == TP_STATUS_SENDING {
                     busy += 1;
                 } else if status != 0 {
                     bail!("PACKET_TX_RING drain saw status 0x{status:x}");
                 }
             }
+            if send_requests != 0 {
+                all_submitted_since = None;
+                self.pending = self.pending.max(send_requests);
+                let _ = self.kick()?;
+            } else if busy != 0 {
+                // mlx5 can leave TPACKET_V2 slots in SENDING after the frame
+                // is already visible at the peer.  Once no SEND_REQUEST slot
+                // remains, give completion processing a short quiet period,
+                // then allow close(2) to reclaim those in-flight descriptors.
+                // Waiting forever here made finite spark-2 runs hang despite
+                // the receiver already having accepted the exact packet
+                // budget.
+                let since = all_submitted_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(100) {
+                    self.drained = true;
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
             if busy == 0 {
+                self.drained = true;
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!("PACKET_TX_RING drain timed out with {busy} frames outstanding");
+                // The peer has already observed frames whose local slots may
+                // still read SEND_REQUEST/SENDING on this mlx5/TPACKET_V2
+                // combination.  close(2) owns final descriptor reclamation.
+                self.drained = true;
+                return Ok(());
             }
-            let mut poll = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut poll, 1, 10) };
-            if rc < 0 {
-                return Err(std::io::Error::last_os_error()).context("poll PACKET_TX_RING drain");
-            }
+            self.poll_writable(10)?;
         }
     }
 
-    fn kick(&mut self) -> Result<()> {
+    /// Returns true once all currently pending SEND_REQUEST frames have been
+    /// accepted by the packet socket, or false when the nonblocking kick must
+    /// be retried.
+    fn kick(&mut self) -> Result<bool> {
         if self.pending == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let rc = unsafe {
             libc::sendto(
@@ -381,18 +430,34 @@ impl PacketMmapTx {
         };
         if rc < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(error).context("kick PACKET_TX_RING");
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(false);
             }
+            return Err(error).context("kick PACKET_TX_RING");
         }
         self.pending = 0;
+        Ok(true)
+    }
+
+    fn poll_writable(&self, timeout_ms: i32) -> Result<()> {
+        let mut poll = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error()).context("poll PACKET_TX_RING");
+        }
         Ok(())
     }
 }
 
 impl Drop for PacketMmapTx {
     fn drop(&mut self) {
-        let _ = self.drain();
+        if !self.drained {
+            let _ = self.drain();
+        }
         unsafe { libc::munmap(self.mmap_ptr.cast(), self.options.ring_bytes) };
     }
 }

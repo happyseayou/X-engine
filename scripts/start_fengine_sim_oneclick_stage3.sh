@@ -122,15 +122,17 @@ echo "Press Ctrl-C to stop both simulators."
 wait "${SIM1_PID}"
 SIM1_PID=""
 if ((DURATION > 0)); then
-  for _ in $(seq 1 "$((DURATION + 30))"); do
-    [[ ! -f "${REMOTE_DONE}" ]] || break
-    sleep 1
-  done
-  [[ -f "${REMOTE_DONE}" ]] || {
+  # Query the completion file on spark-2 itself.  The run directory is NFS,
+  # and spark-1 can retain a negative lookup for the newly created file long
+  # enough to exhaust the grace period even though the remote process exited.
+  remote_rc="$(timeout "$((DURATION + 30))" ssh -n -o ConnectTimeout=5 \
+    192.168.99.121 "
+      while [[ ! -f '${REMOTE_DONE}' ]]; do sleep 1; done
+      cat '${REMOTE_DONE}'
+    ")" || {
     echo "remote simulator did not publish completion within grace period" >&2
     exit 1
   }
-  remote_rc="$(<"${REMOTE_DONE}")"
   [[ "${remote_rc}" == 0 ]] || {
     echo "remote simulator failed with status ${remote_rc}" >&2
     exit "${remote_rc}"
