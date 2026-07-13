@@ -118,10 +118,11 @@ done
 sudo ethtool -G "${INTERFACE}" rx 8192 tx 8192
 sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
 [[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
-# Keep receive softirq on physical cores 0..3.  Stage3 pairs these IRQ CPUs
-# with RX workers on the sibling threads, reserves physical cores 4 and 9 for
-# GPU staging, and leaves physical cores 5..8 exclusively to TX CPUs 10..13.
-irq_cpus=(0 1 2 3 5 6 7 8)
+# Keep receive softirq paired with the RX worker set on physical cores 0..4
+# and 9.  Queues 0/5 and 1/6 share two SMT cores; the other four queues get a
+# physical core each.  Physical cores 5..8 remain exclusive to TX CPUs
+# 10..13 so a node receiving at full rate cannot starve its own simulator.
+irq_cpus=(0 1 2 3 4 5 6 19)
 for pair in "${rx_irq_pairs[@]}"; do
   read -r index irq <<<"${pair}"
   irq_cpu="${irq_cpus[index]}"
