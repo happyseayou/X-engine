@@ -7,7 +7,7 @@ destination_mac: "4c:bb:47:2b:42:6e"
 blocks: [0, 1, 2, 3, 4, 5, 6, 7]
 board_ids: [0, 1, 2, 3]
 tx_queues: [8, 9, 10, 11]
-cpu_affinity: [10, 11, 12, 13]
+cpu_affinity: [15, 16, 17, 18]
 transport:
   backend: packet-mmap
   worker_count: 4

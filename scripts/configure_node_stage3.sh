@@ -138,11 +138,13 @@ mapfile -t stage_irq_pairs < <(awk -v pci="${pci_address}" '
   false
 }
 # Ordinary host traffic is forced to queue 0 below.  Raw Stage27j traffic is
-# emitted on CPUs 10..13, whose exclusive XPS mappings select TX queues 8..11.
+# emitted on the 3.9GHz performance CPUs 15..18, whose exclusive XPS mappings
+# select TX queues 8..11.  CPUs 10..13 are lower-capacity efficiency CPUs on
+# this heterogeneous Spark SoC and cannot each sustain the required 240kpps.
 for xps_path in /sys/class/net/"${INTERFACE}"/queues/tx-*/xps_cpus; do
   echo 0 | sudo tee "${xps_path}" >/dev/null
 done
-for queue_cpu in '8 10' '9 11' '10 12' '11 13'; do
+for queue_cpu in '8 15' '9 16' '10 17' '11 18'; do
   read -r queue cpu <<<"${queue_cpu}"
   printf -v mask '%x' "$((1 << cpu))"
   echo "${mask}" | sudo tee "/sys/class/net/${INTERFACE}/queues/tx-${queue}/xps_cpus" >/dev/null
@@ -155,11 +157,10 @@ done
 sudo ethtool -G "${INTERFACE}" rx 8192 tx 8192
 sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
 [[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
-# Keep receive softirq paired with the RX worker set on physical cores 0..4
-# and 9.  Queues 0/5 and 1/6 share two SMT cores; the other four queues get a
-# physical core each.  TX CPUs 10..13 use separate NIC completion queues;
-# GPU coordination may share their SMT siblings without sharing RX NAPI work.
-irq_cpus=(0 1 2 3 4 5 6 19 10 11 12 13)
+# RX completion work remains on the previously validated CPU set.  TX
+# completion queues 8..11 run on the same performance CPUs as their TX
+# workers, keeping descriptor reclamation out of the RX NAPI queues.
+irq_cpus=(0 1 2 3 4 5 6 19 15 16 17 18)
 for pair in "${stage_irq_pairs[@]}"; do
   read -r index irq <<<"${pair}"
   irq_cpu="${irq_cpus[index]}"
