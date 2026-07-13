@@ -118,11 +118,10 @@ done
 sudo ethtool -G "${INTERFACE}" rx 8192 tx 8192
 sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
 [[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
-# Keep all receive softirq work away from the simulator's TX CPUs 10..13.
-# The machines have ten physical cores with SMT siblings N and N+5; using
-# 10..12 here made spark-2's outbound control traffic and simulator tail stall
-# whenever it was simultaneously receiving the full spark-1 stream.
-irq_cpus=(0 1 2 3 4 5 6 7)
+# Keep receive softirq on physical cores 0..3.  Stage3 pairs these IRQ CPUs
+# with RX workers on the sibling threads, reserves physical cores 4 and 9 for
+# GPU staging, and leaves physical cores 5..8 exclusively to TX CPUs 10..13.
+irq_cpus=(0 1 2 3 5 6 7 8)
 for pair in "${rx_irq_pairs[@]}"; do
   read -r index irq <<<"${pair}"
   irq_cpu="${irq_cpus[index]}"

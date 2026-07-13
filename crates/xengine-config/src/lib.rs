@@ -97,6 +97,10 @@ pub struct GpuConfig {
     pub device: i32,
     pub enabled: bool,
     pub phase_table_path: Option<PathBuf>,
+    #[serde(default)]
+    pub coordinator_cpu: Option<usize>,
+    #[serde(default)]
+    pub worker_cpu_affinity: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +308,12 @@ impl NodeConfig {
         if self.assembly.timeout_ms == 0 || self.assembly.queue_capacity == 0 {
             bail!("assembly timeout and queue capacity must be non-zero");
         }
+        if !self.cpu_affinity.is_empty() && self.cpu_affinity.len() < self.transport.worker_count {
+            bail!("cpu_affinity must cover every RX worker");
+        }
+        if !self.gpu.worker_cpu_affinity.is_empty() && self.gpu.worker_cpu_affinity.len() != 2 {
+            bail!("GPU worker_cpu_affinity must contain exactly two CPUs");
+        }
         if self.output.writer_queue_capacity == 0 {
             bail!("writer queue capacity must be non-zero");
         }
@@ -451,6 +461,9 @@ impl SimulatorConfig {
                 || self.impairments.truncate_every.is_some())
         {
             bail!("full_rate mode forbids impairment injection");
+        }
+        if !self.cpu_affinity.is_empty() && self.cpu_affinity.len() < self.tx_queues.len() {
+            bail!("cpu_affinity must cover every simulator TX worker");
         }
         parse_mac(&self.source_mac)?;
         parse_mac(&self.destination_mac)?;

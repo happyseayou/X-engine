@@ -5,7 +5,7 @@ bind_ip: 192.168.99.121
 owned_blocks: [8, 9, 10, 11, 12, 13, 14, 15]
 active_boards: [0, 1, 2, 3]
 rx_queues: [0, 1, 2, 3]
-cpu_affinity: [5, 6, 7, 8, 9, 15, 16, 14]
+cpu_affinity: [5, 6, 7, 8, 0, 1, 2, 3]
 transport:
   backend: packet-mmap
   worker_count: 8
@@ -30,6 +30,8 @@ gpu:
   device: 0
   enabled: true
   phase_table_path: null
+  coordinator_cpu: 9
+  worker_cpu_affinity: [4, 14]
 output:
   enabled: false
   directory: /home/xieyangfan/xengine-data/stage3

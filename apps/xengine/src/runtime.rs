@@ -708,7 +708,7 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         hostname,
         payload_return,
     } = context;
-    pin_current_thread(17)?;
+    pin_current_thread(node.gpu.coordinator_cpu.unwrap_or(17))?;
     const TELEMETRY_FRAMES: u64 = 3_000;
     let input_count = observation.active_board_ids.len() * usize::from(INPUTS_PER_BOARD);
     let (completion_sender, completion_receiver) = bounded::<GpuCompletion>(32);
@@ -725,11 +725,17 @@ fn process_loop(context: ProcessContext) -> Result<()> {
         let mut stager = BatchStager::new(node.assembly.gpu_batch_frames, input_count)?;
         let worker_metrics = metrics.clone();
         let worker_payload_return = payload_return.clone();
+        let worker_cpu = node
+            .gpu
+            .worker_cpu_affinity
+            .get(worker_index)
+            .copied()
+            .unwrap_or(18 + worker_index);
         gpu_workers.push(
             thread::Builder::new()
                 .name(format!("xengine-gpu-{worker_index}"))
                 .spawn(move || -> Result<()> {
-                    pin_current_thread(18 + worker_index)?;
+                    pin_current_thread(worker_cpu)?;
                     while let Ok(mut job) = job_receiver.recv() {
                         let started = Instant::now();
                         let result = correlate_batch(
