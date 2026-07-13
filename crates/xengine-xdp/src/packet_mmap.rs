@@ -284,9 +284,22 @@ impl PacketMmapTx {
     }
 
     pub fn send(&mut self, frame: &[u8]) -> Result<bool> {
+        self.send_with(frame.len(), |destination| {
+            destination.copy_from_slice(frame);
+            Ok(())
+        })
+    }
+
+    /// Fill an available TX ring slot in place. The callback is not invoked
+    /// while the current slot is still owned by the kernel, so callers can
+    /// advance packet sequence state exactly once per accepted frame.
+    pub fn send_with<F>(&mut self, frame_len: usize, fill: F) -> Result<bool>
+    where
+        F: FnOnce(&mut [u8]) -> Result<()>,
+    {
         let data_offset = align(size_of::<libc::tpacket2_hdr>(), 16);
-        if data_offset + frame.len() > self.options.frame_bytes {
-            bail!("{} byte frame exceeds PACKET_TX_RING frame", frame.len());
+        if data_offset + frame_len > self.options.frame_bytes {
+            bail!("{frame_len} byte frame exceeds PACKET_TX_RING frame");
         }
         let slot = unsafe {
             self.mmap_ptr
@@ -308,10 +321,12 @@ impl PacketMmapTx {
         if status != 0 {
             bail!("PACKET_TX_RING returned unexpected frame status 0x{status:x}");
         }
+        let destination =
+            unsafe { std::slice::from_raw_parts_mut(slot.add(data_offset), frame_len) };
+        fill(destination)?;
         unsafe {
-            ptr::copy_nonoverlapping(frame.as_ptr(), slot.add(data_offset), frame.len());
-            (*header).tp_len = frame.len() as u32;
-            (*header).tp_snaplen = frame.len() as u32;
+            (*header).tp_len = frame_len as u32;
+            (*header).tp_snaplen = frame_len as u32;
             (*header).tp_mac = data_offset as u16;
             (*header).tp_net = (data_offset + 14) as u16;
         }

@@ -348,15 +348,37 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                         {
                             break;
                         }
-                        let owned_packet;
-                        let packet = if worker_config.pacing.full_rate {
-                            generator.next_wire_packet_into(&mut full_rate_packet)?;
-                            Some(full_rate_packet.as_slice())
+                        let transmitted = if worker_config.pacing.full_rate
+                            && matches!(socket, TxSocket::PacketMmap(_))
+                        {
+                            let mut stalls = 0u64;
+                            while !match &mut socket {
+                                TxSocket::PacketMmap(socket) => socket
+                                    .send_with(xengine_xdp::packet::WIRE_PACKET_BYTES, |frame| {
+                                        generator.next_wire_packet_into(frame)
+                                    })?,
+                                TxSocket::AfXdp(_) => unreachable!(),
+                            } {
+                                stalls += 1;
+                                if stalls == 1_000_000 {
+                                    bail!("TX worker {queue} stalled after {stalls} retries");
+                                }
+                                if !running.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            true
                         } else {
-                            owned_packet = generator.next_wire_packet()?;
-                            owned_packet.as_deref()
-                        };
-                        if let Some(packet) = packet {
+                            let owned_packet;
+                            let packet = if worker_config.pacing.full_rate {
+                                generator.next_wire_packet_into(&mut full_rate_packet)?;
+                                Some(full_rate_packet.as_slice())
+                            } else {
+                                owned_packet = generator.next_wire_packet()?;
+                                owned_packet.as_deref()
+                            };
+                            let Some(packet) = packet else { continue };
                             let mut stalls = 0u64;
                             let sent = |socket: &mut TxSocket, packet: &[u8]| -> Result<bool> {
                                 match socket {
@@ -374,6 +396,9 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                                 }
                                 std::hint::spin_loop();
                             }
+                            true
+                        };
+                        if transmitted {
                             emitted += 1;
                             if emitted.is_multiple_of(burst_packets) {
                                 // A whole-burst busy wait burns one logical CPU per TX

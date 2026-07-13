@@ -35,19 +35,21 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     if out.len() != WIRE_PACKET_BYTES {
         return Err(PacketError::WireLength(out.len()));
     }
-    out.fill(0);
     out[0..6].copy_from_slice(&spec.destination_mac);
     out[6..12].copy_from_slice(&spec.source_mac);
     out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
     let ip = &mut out[ETHERNET_HEADER..ETHERNET_HEADER + IPV4_HEADER];
     ip[0] = 0x45;
+    ip[1] = 0;
     ip[2..4]
         .copy_from_slice(&((IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&0u16.to_be_bytes());
     ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
     ip[12..16].copy_from_slice(&spec.source_ip.octets());
     ip[16..20].copy_from_slice(&spec.destination_ip.octets());
+    ip[10..12].copy_from_slice(&0u16.to_be_bytes());
     let checksum = ipv4_checksum(ip);
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
     let udp_start = ETHERNET_HEADER + IPV4_HEADER;
@@ -56,6 +58,7 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     udp[2..4].copy_from_slice(&spec.destination_port.to_be_bytes());
     udp[4..6].copy_from_slice(&((UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
     // IPv4 UDP checksum deliberately zero, matching the T510 RTL stream.
+    udp[6..8].copy_from_slice(&0u16.to_be_bytes());
     let data = udp_start + UDP_HEADER;
     out[data..data + xengine_protocol::HEADER_BYTES].copy_from_slice(&spec.header.encode());
     out[data + xengine_protocol::HEADER_BYTES..].copy_from_slice(spec.payload);
@@ -152,6 +155,42 @@ mod tests {
         let (source, destination, datagram) = udp_payload(&wire[ETHERNET_HEADER..]).unwrap();
         let (decoded, samples) =
             Stage1Header::validate_datagram(datagram, source, destination).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(samples, payload);
+    }
+
+    #[test]
+    fn overwrites_all_reused_header_bytes_without_clearing_payload_storage() {
+        let payload = [9u8; xengine_protocol::PAYLOAD_BYTES];
+        let header = Stage1Header::new(3, 7, 11);
+        let mut wire = [0xffu8; WIRE_PACKET_BYTES];
+        write_wire_packet(
+            &mut wire,
+            &WireSpec {
+                source_mac: [1; 6],
+                destination_mac: [2; 6],
+                source_ip: "10.0.0.1".parse().unwrap(),
+                destination_ip: "10.0.0.2".parse().unwrap(),
+                source_port: header.source_port(),
+                destination_port: header.destination_port(),
+                header,
+                payload: &payload,
+            },
+        )
+        .unwrap();
+        let ip = &wire[ETHERNET_HEADER..ETHERNET_HEADER + IPV4_HEADER];
+        assert_eq!(ip[1], 0);
+        assert_eq!(&ip[4..6], &[0, 0]);
+        assert_eq!(ipv4_checksum(ip), 0);
+        let udp = ETHERNET_HEADER + IPV4_HEADER;
+        assert_eq!(&wire[udp + 6..udp + 8], &[0, 0]);
+        let (_, _, datagram) = udp_payload(&wire).unwrap();
+        let (decoded, samples) = Stage1Header::validate_datagram(
+            datagram,
+            header.source_port(),
+            header.destination_port(),
+        )
+        .unwrap();
         assert_eq!(decoded, header);
         assert_eq!(samples, payload);
     }
