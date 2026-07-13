@@ -30,8 +30,8 @@ gpu:
   device: 0
   enabled: true
   phase_table_path: null
-  coordinator_cpu: 4
-  worker_cpu_affinity: [9, 19]
+  coordinator_cpu: 17
+  worker_cpu_affinity: [18, 19]
 output:
   enabled: false
   directory: /home/xieyangfan/xengine-data/stage3

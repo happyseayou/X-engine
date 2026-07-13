@@ -43,6 +43,13 @@ fi
 mtu="$(cat "/sys/class/net/${INTERFACE}/mtu")"
 combined="$(ethtool -l "${INTERFACE}" | awk '
   /Current hardware settings:/{on=1;next} on&&!found&&/^Combined:/{print $2;found=1}')"
+max_combined="$(ethtool -l "${INTERFACE}" | awk '
+  /Pre-set maximums:/{on=1;next} /Current hardware settings:/{on=0}
+  on&&!found&&/^Combined:/{print $2;found=1}')"
+((max_combined >= 12)) || {
+  echo "${INTERFACE} needs at least 12 combined queues, has ${max_combined:-0}" >&2
+  exit 2
+}
 rx_usecs="$(ethtool -c "${INTERFACE}" | awk '!found&&/^rx-usecs:/{print $2;found=1}')"
 rx_frames="$(ethtool -c "${INTERFACE}" | awk '!found&&/^rx-frames:/{print $2;found=1}')"
 adaptive_rx="$(ethtool -c "${INTERFACE}" | awk '!found&&/^Adaptive RX:/{print $3;found=1}')"
@@ -52,21 +59,24 @@ rss_queues="$(ethtool -x "${INTERFACE}" | awk '
   END{print max+0}')"
 irq_state="${STATE}.irqs"
 : >"${irq_state}"
+xps_state="${STATE}.xps"
+: >"${xps_state}"
 pci_address="$(basename "$(readlink -f "/sys/class/net/${INTERFACE}/device")")"
-mapfile -t rx_irq_pairs < <(awk -v pci="${pci_address}" '
-  $NF ~ ("^mlx5_comp[0-7]@pci:" pci "$") {
+mapfile -t original_irq_pairs < <(awk -v pci="${pci_address}" '
+  $NF ~ ("^mlx5_comp[0-9]+@pci:" pci "$") {
     irq=$1; sub(":$", "", irq)
     name=$NF; sub("^mlx5_comp", "", name); sub("@.*$", "", name)
     print name, irq
   }' /proc/interrupts | sort -n)
-((${#rx_irq_pairs[@]} == 8)) || {
-  echo "expected 8 mlx5 RX completion IRQs for ${pci_address}, found ${#rx_irq_pairs[@]}" >&2
-  exit 2
-}
-for pair in "${rx_irq_pairs[@]}"; do
+for pair in "${original_irq_pairs[@]}"; do
   read -r _ irq <<<"${pair}"
   affinity="$(cat "/proc/irq/${irq}/smp_affinity_list" 2>/dev/null || true)"
   [[ -n "${affinity}" ]] && printf '%s %s\n' "${irq}" "${affinity}" >>"${irq_state}"
+done
+for xps_path in /sys/class/net/"${INTERFACE}"/queues/tx-*/xps_cpus; do
+  [[ -e "${xps_path}" ]] || continue
+  printf '%s %s\n' "$(basename "$(dirname "${xps_path}")")" "$(cat "${xps_path}")" \
+    >>"${xps_state}"
 done
 irqbalance_active="$(systemctl is-active irqbalance 2>/dev/null || true)"
 ntuple="$(ethtool -k "${INTERFACE}" | awk '/^ntuple-filters:/{print $2}')"
@@ -90,6 +100,7 @@ fi
   printf 'GOVERNOR=%q\n' "${governor}"
   printf 'RSS_QUEUES=%q\n' "${rss_queues}"
   printf 'IRQ_STATE=%q\n' "${irq_state}"
+  printf 'XPS_STATE=%q\n' "${xps_state}"
   printf 'IRQBALANCE_ACTIVE=%q\n' "${irqbalance_active}"
   printf 'NTUPLE=%q\n' "${ntuple}"
   printf 'CLSACT_ADDED=%q\n' 1
@@ -108,8 +119,34 @@ if ((xdp_detached)); then
 fi
 
 sudo ip link set dev "${INTERFACE}" mtu 9000
-if ((combined < 8)); then sudo ethtool -L "${INTERFACE}" combined 8; fi
+# RX remains on queues 0..7 while TX uses independent completion queues 8..11.
+# Sharing mlx5 completion queues made full-rate receive starve TX descriptor
+# reclamation and produced a self-reinforcing one-way traffic imbalance.
+stage_combined="${combined}"
+((stage_combined >= 12)) || stage_combined=12
+[[ "${combined}" == "${stage_combined}" ]] || \
+  sudo ethtool -L "${INTERFACE}" combined "${stage_combined}"
 sudo ethtool -X "${INTERFACE}" equal 8
+mapfile -t stage_irq_pairs < <(awk -v pci="${pci_address}" '
+  $NF ~ ("^mlx5_comp([0-9]|1[01])@pci:" pci "$") {
+    irq=$1; sub(":$", "", irq)
+    name=$NF; sub("^mlx5_comp", "", name); sub("@.*$", "", name)
+    print name, irq
+  }' /proc/interrupts | sort -n)
+((${#stage_irq_pairs[@]} == 12)) || {
+  echo "expected 12 mlx5 completion IRQs for ${pci_address}, found ${#stage_irq_pairs[@]}" >&2
+  false
+}
+# Ordinary host traffic is forced to queue 0 below.  Raw Stage27j traffic is
+# emitted on CPUs 10..13, whose exclusive XPS mappings select TX queues 8..11.
+for xps_path in /sys/class/net/"${INTERFACE}"/queues/tx-*/xps_cpus; do
+  echo 0 | sudo tee "${xps_path}" >/dev/null
+done
+for queue_cpu in '8 10' '9 11' '10 12' '11 13'; do
+  read -r queue cpu <<<"${queue_cpu}"
+  printf -v mask '%x' "$((1 << cpu))"
+  echo "${mask}" | sudo tee "/sys/class/net/${INTERFACE}/queues/tx-${queue}/xps_cpus" >/dev/null
+done
 [[ "${ntuple}" == on ]] || sudo ethtool -K "${INTERFACE}" ntuple on
 for block in $(seq 0 15); do
   sudo ethtool -N "${INTERFACE}" flow-type udp4 dst-port "$((4308 + block))" \
@@ -120,10 +157,10 @@ sudo ethtool -C "${INTERFACE}" adaptive-rx off rx-usecs 32 rx-frames 128
 [[ "${irqbalance_active}" != active ]] || sudo systemctl stop irqbalance
 # Keep receive softirq paired with the RX worker set on physical cores 0..4
 # and 9.  Queues 0/5 and 1/6 share two SMT cores; the other four queues get a
-# physical core each.  Physical cores 5..8 remain exclusive to TX CPUs
-# 10..13 so a node receiving at full rate cannot starve its own simulator.
-irq_cpus=(0 1 2 3 4 5 6 19)
-for pair in "${rx_irq_pairs[@]}"; do
+# physical core each.  TX CPUs 10..13 use separate NIC completion queues;
+# GPU coordination may share their SMT siblings without sharing RX NAPI work.
+irq_cpus=(0 1 2 3 4 5 6 19 10 11 12 13)
+for pair in "${stage_irq_pairs[@]}"; do
   read -r index irq <<<"${pair}"
   irq_cpu="${irq_cpus[index]}"
   echo "${irq_cpu}" | sudo tee "/proc/irq/${irq}/smp_affinity_list" >/dev/null || true
@@ -135,7 +172,7 @@ done
 # PACKET_QDISC_BYPASS is required by the full-rate simulator, but it can fill
 # the same hardware TX queue selected for SSH, NFS, and hpc-monitor.  Raw
 # PACKET_TX_RING frames bypass clsact; ordinary host traffic crosses this rule
-# and is kept on queue 0, while the Stage27j flows remain on queues 2..5.
+# and is kept on queue 0, while the Stage27j flows remain on queues 8..11.
 sudo tc qdisc add dev "${INTERFACE}" clsact
 sudo tc filter add dev "${INTERFACE}" egress pref 49152 protocol all \
   matchall action skbedit queue_mapping 0

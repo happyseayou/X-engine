@@ -376,6 +376,17 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
                             }
                             emitted += 1;
                             if emitted.is_multiple_of(burst_packets) {
+                                // A whole-burst busy wait burns one logical CPU per TX
+                                // queue and steals execution resources from the X-engine
+                                // thread on the sibling.  Sleep for the coarse portion of
+                                // the absolute deadline, retaining a short spin tail for
+                                // sub-burst pacing accuracy.
+                                let spin_tail = Duration::from_micros(10);
+                                let remaining =
+                                    next_burst.saturating_duration_since(Instant::now());
+                                if remaining > spin_tail {
+                                    thread::sleep(remaining - spin_tail);
+                                }
                                 while Instant::now() < next_burst {
                                     std::hint::spin_loop();
                                 }

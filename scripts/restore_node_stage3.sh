@@ -20,6 +20,14 @@ sudo ethtool -C "${INTERFACE}" adaptive-rx "${ADAPTIVE_RX}" \
 sudo ethtool -L "${INTERFACE}" combined "${COMBINED}" || true
 [[ -z "${RSS_QUEUES:-}" || "${RSS_QUEUES}" == 0 ]] || \
   sudo ethtool -X "${INTERFACE}" equal "${RSS_QUEUES}" || true
+if [[ -f "${XPS_STATE:-}" ]]; then
+  while read -r queue mask; do
+    path="/sys/class/net/${INTERFACE}/queues/${queue}/xps_cpus"
+    [[ -e "${path}" ]] || continue
+    echo "${mask}" | sudo tee "${path}" >/dev/null || true
+  done <"${XPS_STATE}"
+  rm -f "${XPS_STATE}"
+fi
 sudo ip link set dev "${INTERFACE}" mtu "${MTU}" || true
 if [[ -n "${GOVERNOR}" ]]; then
   for governor_path in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
