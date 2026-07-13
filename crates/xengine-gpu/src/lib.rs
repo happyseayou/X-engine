@@ -399,4 +399,44 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected);
     }
+
+    #[test]
+    fn packed_stage27j_tiled_matches_input_major_with_missing_inputs() {
+        let spectra = 17usize;
+        let channels = 2usize;
+        let inputs = 32usize;
+        let mut standard = vec![0i16; spectra * channels * inputs * 2];
+        let mut valid = vec![1u8; spectra * inputs];
+        for time in 0..spectra {
+            for channel in 0..channels {
+                for input in 0..inputs {
+                    let offset = ((time * channels + channel) * inputs + input) * 2;
+                    standard[offset] = (time as i16 * 3 + channel as i16 - input as i16) % 23;
+                    standard[offset + 1] = (input as i16 * 2 - time as i16) % 19;
+                }
+            }
+            valid[time * inputs + (time % inputs)] = 0;
+        }
+        let mut packed = vec![0u8; standard.len() * std::mem::size_of::<i16>()];
+        for time in 0..spectra {
+            for channel in 0..channels {
+                for input in 0..inputs {
+                    let source = ((time * channels + channel) * inputs + input) * 2;
+                    let destination =
+                        (((time * (inputs / 8) + input / 8) * channels + channel) * 8 + input % 8)
+                            * 2;
+                    packed[destination * 2..destination * 2 + 2]
+                        .copy_from_slice(&standard[source].to_ne_bytes());
+                    packed[destination * 2 + 2..destination * 2 + 4]
+                        .copy_from_slice(&standard[source + 1].to_ne_bytes());
+                }
+            }
+        }
+        let mut gpu = GpuCorrelator::new(spectra, channels, inputs).unwrap();
+        let expected = gpu.correlate(&standard, &valid, None, spectra).unwrap();
+        let actual = gpu
+            .correlate_packed_board_major(&packed, &valid, spectra)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
 }

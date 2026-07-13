@@ -50,6 +50,67 @@ __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float
     counts[cell] = count;
 }
 
+// The Stage27j hot path always has 32 inputs and board-major packed payloads.
+// Loading IQ independently for all 528 baselines reads every input about 33
+// times and saturates the unified memory fabric on Spark.  A block owns one
+// channel and stages 16 time samples once for all baseline threads.
+constexpr uint32_t STAGE27J_INPUTS = 32;
+constexpr uint32_t STAGE27J_BASELINES = STAGE27J_INPUTS * (STAGE27J_INPUTS + 1) / 2;
+constexpr uint32_t STAGE27J_THREADS = 544;
+constexpr uint32_t STAGE27J_TIME_TILE = 16;
+
+__global__ void cmac_stage27j_tiled_kernel(const int16_t *iq, const uint8_t *valid,
+                                           uint32_t spectra, uint32_t channels,
+                                           double *out, uint64_t *counts) {
+    const uint32_t channel = blockIdx.x;
+    const uint32_t baseline = threadIdx.x;
+    __shared__ int16_t tile_iq[STAGE27J_TIME_TILE][STAGE27J_INPUTS][2];
+    __shared__ uint8_t tile_valid[STAGE27J_TIME_TILE][STAGE27J_INPUTS];
+
+    uint32_t a = 0, b = 0;
+    if (baseline < STAGE27J_BASELINES) baseline_pair(baseline, STAGE27J_INPUTS, a, b);
+    float sum_r = 0.0f, sum_i = 0.0f;
+    uint64_t count = 0;
+
+    for (uint32_t time0 = 0; time0 < spectra; time0 += STAGE27J_TIME_TILE) {
+        const uint32_t tile_frames = min(STAGE27J_TIME_TILE, spectra - time0);
+        const uint32_t load_count = tile_frames * STAGE27J_INPUTS;
+        if (threadIdx.x < load_count) {
+            const uint32_t tile_time = threadIdx.x / STAGE27J_INPUTS;
+            const uint32_t input = threadIdx.x % STAGE27J_INPUTS;
+            const uint32_t time = time0 + tile_time;
+            const size_t source =
+                ((((size_t)time * (STAGE27J_INPUTS / 8) + input / 8) * channels + channel) * 8
+                 + input % 8) * 2;
+            tile_iq[tile_time][input][0] = iq[source];
+            tile_iq[tile_time][input][1] = iq[source + 1];
+            tile_valid[tile_time][input] = valid[(size_t)time * STAGE27J_INPUTS + input];
+        }
+        __syncthreads();
+
+        if (baseline < STAGE27J_BASELINES) {
+            for (uint32_t tile_time = 0; tile_time < tile_frames; ++tile_time) {
+                if (!tile_valid[tile_time][a] || !tile_valid[tile_time][b]) continue;
+                const float ar = (float)tile_iq[tile_time][a][0];
+                const float ai = (float)tile_iq[tile_time][a][1];
+                const float br = (float)tile_iq[tile_time][b][0];
+                const float bi = (float)tile_iq[tile_time][b][1];
+                sum_r += ar * br + ai * bi;
+                sum_i += ai * br - ar * bi;
+                ++count;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (baseline < STAGE27J_BASELINES) {
+        const size_t cell = (size_t)channel * STAGE27J_BASELINES + baseline;
+        out[cell * 2] = (double)sum_r;
+        out[cell * 2 + 1] = (double)sum_i;
+        counts[cell] = count;
+    }
+}
+
 struct Context {
     uint32_t max_spectra;
     uint32_t channels;
@@ -120,9 +181,14 @@ extern "C" int xengine_cuda_correlate_persistent(void *opaque, const int16_t *iq
         RUN_TRY(cudaMemcpyAsync(ctx->phasors, phasors, phasor_bytes, cudaMemcpyHostToDevice, ctx->stream));
         device_phasors = ctx->phasors;
     }
-    cmac_kernel<<<(ctx->cells + 255) / 256, 256, 0, ctx->stream>>>(
-        ctx->iq, ctx->valid, device_phasors, spectra, ctx->channels, ctx->inputs,
-        packed_board_major != 0, ctx->visibility, ctx->counts);
+    if (packed_board_major && ctx->inputs == STAGE27J_INPUTS && !device_phasors) {
+        cmac_stage27j_tiled_kernel<<<ctx->channels, STAGE27J_THREADS, 0, ctx->stream>>>(
+            ctx->iq, ctx->valid, spectra, ctx->channels, ctx->visibility, ctx->counts);
+    } else {
+        cmac_kernel<<<(ctx->cells + 255) / 256, 256, 0, ctx->stream>>>(
+            ctx->iq, ctx->valid, device_phasors, spectra, ctx->channels, ctx->inputs,
+            packed_board_major != 0, ctx->visibility, ctx->counts);
+    }
     RUN_TRY(cudaGetLastError());
     RUN_TRY(cudaMemcpyAsync(visibility_sum, ctx->visibility, ctx->cells * 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream));
     RUN_TRY(cudaMemcpyAsync(valid_count, ctx->counts, ctx->cells * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream));
