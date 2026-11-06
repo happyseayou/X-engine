@@ -1,0 +1,30 @@
+[Unit]
+Description=Current eight-input GPU X-engine
+After=network-online.target
+Wants=network-online.target
+Conflicts=t510-time-rx.service
+
+[Service]
+Type=simple
+User=astrolab
+Group=astrolab
+StateDirectory=xengine
+StateDirectoryMode=0750
+RuntimeDirectory=xengine
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/xengine/current
+ExecStart=/opt/xengine/current/bin/xengine --current-config /opt/xengine/current/configs/current.yaml
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Nice=-10
+CPUWeight=10000
+IOWeight=10000
+UMask=0027
+Restart=no
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

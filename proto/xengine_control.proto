@@ -19,7 +19,7 @@ message InputMapping {
 message StartObservationRequest {
   string observation_id = 1;
   string config_version = 2;
-  uint64 epoch_sample0 = 3;
+  optional uint64 epoch_sample0 = 3;
   uint32 sample0_stride_raw = 4;
   uint32 integration_frames = 5;
   uint32 frequency_average = 6;
@@ -60,4 +60,10 @@ message StatusReply {
   uint64 accepted_packets = 4;
   uint64 completed_integrations = 5;
   string last_error = 6;
+  uint32 logical_input_count = 7;
+  repeated uint32 owned_blocks = 8;
+  uint32 channels_per_block = 9;
+  string stream_contract_json = 10;
+  optional uint64 locked_epoch_sample0 = 11;
+  uint64 sync_generation = 12;
 }

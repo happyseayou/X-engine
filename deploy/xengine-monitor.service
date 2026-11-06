@@ -1,0 +1,18 @@
+[Unit]
+Description=Current F-X realtime experiment panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=astrolab
+Group=astrolab
+WorkingDirectory=/opt/xengine/current
+ExecStart=/opt/xengine/current/bin/xengine-monitor --current-backend http://127.0.0.1:50053 --listen 0.0.0.0:8080
+NoNewPrivileges=true
+UMask=0027
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use xengine_config::{parse_mac, SimulatorConfig, SimulatorPattern, TransportBackend};
-use xengine_protocol::{Stage1Header, PAYLOAD_BYTES};
+use xengine_protocol::{Stage1Header, PAYLOAD_BYTES, REQUIRED_STAGE32_SYNC, SAMPLE0_RATE_HZ};
 use xengine_xdp::packet::{build_wire_packet, write_wire_packet, WireSpec};
 
 #[derive(Debug, Default, Clone)]
@@ -31,7 +31,6 @@ pub struct Generator {
     spectrum: u64,
     cursor: usize,
     packet_ordinal: u64,
-    unix_sec: u64,
     payload_cycle: Vec<Vec<u8>>,
     rng: SmallRng,
     reorder: VecDeque<Vec<u8>>,
@@ -47,15 +46,6 @@ impl Generator {
             SimulatorPattern::Random { seed } => seed,
             _ => 0x2701_2026,
         };
-        let unix_sec = config.pacing.start_unix_ns.map_or_else(
-            || {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-            },
-            |start_ns| start_ns / 1_000_000_000,
-        );
         let mut this = Self {
             config,
             source_mac,
@@ -63,7 +53,6 @@ impl Generator {
             spectrum: 0,
             cursor: 0,
             packet_ordinal: 0,
-            unix_sec,
             payload_cycle: Vec::new(),
             rng: SmallRng::seed_from_u64(seed),
             reorder: VecDeque::new(),
@@ -71,6 +60,29 @@ impl Generator {
         };
         this.precompute_payloads();
         Ok(this)
+    }
+
+    fn stage32_header(&self, board: u16, block: u16, spectrum: u64) -> Result<Stage1Header> {
+        let mut header = Stage1Header::new_with_sample_rate(
+            board,
+            block,
+            spectrum,
+            self.config.t510.spec_sample_rate_hz,
+        )?;
+        header.sample0 = header
+            .sample0
+            .saturating_add(self.config.t510.epoch_sample0);
+        header.unix_sec = self.config.t510.epoch_tai_seconds;
+        header.pps_count = header.sample0 / u64::from(SAMPLE0_RATE_HZ);
+        header.scale_id = self.config.t510.scale_id;
+        header.fft_shift = self.config.t510.fft_shift;
+        header.sync_generation = self.config.t510.sync_generation;
+        header.sync_observation_tag = self.config.t510.sync_observation_tag;
+        header.sync_metadata = (u64::from(self.config.t510.signal_chain_tag) << 32)
+            | u64::from(self.config.t510.schedule_tag);
+        header.sync_status =
+            (u64::from(self.config.t510.mts_result_id) << 32) | u64::from(REQUIRED_STAGE32_SYNC);
+        Ok(header)
     }
 
     pub fn next_wire_packet(&mut self) -> Result<Option<Vec<u8>>> {
@@ -91,21 +103,13 @@ impl Generator {
             self.stats.dropped += 1;
             return Ok(self.reorder.pop_front());
         }
-        let mut header = Stage1Header::new(
+        let header = self.stage32_header(
             board,
             block,
             self.spectrum.saturating_sub((self.cursor == 0) as u64),
-        );
-        header.sample0 = header
-            .sample0
-            .saturating_add(self.config.t510.epoch_sample0);
-        header.epoch_mode = self.config.t510.epoch_mode;
-        header.scale_id = self.config.t510.scale_id;
-        header.fft_shift = self.config.t510.fft_shift;
-        header.spec_sample_rate_hz = self.config.t510.spec_sample_rate_hz;
-        header.pps_count = header.sample0 / 245_760_000;
-        header.unix_sec = self.unix_sec.saturating_add(header.pps_count);
-        let payload_slot = (header.sample0 / xengine_protocol::SAMPLE0_STRIDE_RAW as u64) as usize
+        )?;
+        let payload_slot = (header.sample0 / u64::from(self.config.t510.sample0_stride_raw))
+            as usize
             % self.payload_cycle.len();
         let source_port = header.source_port();
         let mut packet = build_wire_packet(&WireSpec {
@@ -163,17 +167,9 @@ impl Generator {
             self.spectrum += 1;
         }
         let spectrum = self.spectrum.saturating_sub((self.cursor == 0) as u64);
-        let mut header = Stage1Header::new(board, block, spectrum);
-        header.sample0 = header
-            .sample0
-            .saturating_add(self.config.t510.epoch_sample0);
-        header.epoch_mode = self.config.t510.epoch_mode;
-        header.scale_id = self.config.t510.scale_id;
-        header.fft_shift = self.config.t510.fft_shift;
-        header.spec_sample_rate_hz = self.config.t510.spec_sample_rate_hz;
-        header.pps_count = header.sample0 / 245_760_000;
-        header.unix_sec = self.unix_sec.saturating_add(header.pps_count);
-        let payload_slot = (header.sample0 / xengine_protocol::SAMPLE0_STRIDE_RAW as u64) as usize
+        let header = self.stage32_header(board, block, spectrum)?;
+        let payload_slot = (header.sample0 / u64::from(self.config.t510.sample0_stride_raw))
+            as usize
             % self.payload_cycle.len();
         write_wire_packet(
             packet,
@@ -192,20 +188,20 @@ impl Generator {
         Ok(())
     }
 
-    pub fn packets_per_second(&self) -> u64 {
-        u64::from(self.config.pacing.spectrum_rate_hz)
-            * self.config.blocks.len() as u64
-            * self.config.board_ids.len() as u64
+    pub fn packets_per_second(&self) -> f64 {
+        self.config.pacing.spectrum_rate_hz
+            * self.config.blocks.len() as f64
+            * self.config.board_ids.len() as f64
     }
     pub fn target_bits_per_second(&self) -> f64 {
-        self.packets_per_second() as f64
+        self.packets_per_second()
             * xengine_xdp::packet::WIRE_ON_MEDIUM_BYTES as f64
             * 8.0
             * self.config.pacing.rate_scale
     }
 
     pub fn udp_payload_bits_per_second(&self) -> f64 {
-        self.packets_per_second() as f64
+        self.packets_per_second()
             * xengine_protocol::UDP_PAYLOAD_BYTES as f64
             * 8.0
             * self.config.pacing.rate_scale
@@ -453,8 +449,8 @@ pub fn run(config: SimulatorConfig) -> Result<()> {
     Ok(())
 }
 
-fn compute_burst_period(burst_packets: u64, packets_per_second: u64, rate_scale: f64) -> Duration {
-    Duration::from_secs_f64(burst_packets as f64 / packets_per_second as f64 / rate_scale)
+fn compute_burst_period(burst_packets: u64, packets_per_second: f64, rate_scale: f64) -> Duration {
+    Duration::from_secs_f64(burst_packets as f64 / packets_per_second / rate_scale)
 }
 
 fn ramped_rate_scale(target: f64, ramp: Duration, elapsed: Duration) -> f64 {
@@ -509,7 +505,7 @@ mod tests {
     use xengine_config::*;
     fn config() -> SimulatorConfig {
         SimulatorConfig {
-            schema_version: 1,
+            schema_version: 3,
             interface: "eth0".into(),
             source_ip: Ipv4Addr::new(10, 0, 0, 1),
             source_mac: "00:01:02:03:04:05".into(),
@@ -530,7 +526,7 @@ mod tests {
             },
             pattern: SimulatorPattern::Counter,
             pacing: PacingConfig {
-                spectrum_rate_hz: 30000,
+                spectrum_rate_hz: xengine_protocol::SPECTRUM_RATE_160_HZ,
                 rate_scale: 1.,
                 burst_packets: 64,
                 ramp_seconds: 0,

@@ -23,6 +23,7 @@ const XDP_TX_RING: i32 = 3;
 const XDP_UMEM_REG: i32 = 4;
 const XDP_UMEM_FILL_RING: i32 = 5;
 const XDP_UMEM_COMPLETION_RING: i32 = 6;
+const XDP_STATISTICS: i32 = 7;
 const XDP_OPTIONS: i32 = 8;
 const XDP_ZEROCOPY: u16 = 1 << 2;
 const XDP_COPY: u16 = 1 << 1;
@@ -75,6 +76,45 @@ struct MmapOffsets {
 #[derive(Clone, Copy, Default)]
 struct XdpOptions {
     flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XdpStatistics {
+    pub rx_dropped: u64,
+    pub rx_invalid_descriptors: u64,
+    pub tx_invalid_descriptors: u64,
+    pub rx_ring_full: u64,
+    pub rx_fill_ring_empty_descriptors: u64,
+    pub tx_ring_empty_descriptors: u64,
+}
+
+impl XdpStatistics {
+    pub fn saturating_sub(self, previous: Self) -> Self {
+        Self {
+            rx_dropped: self.rx_dropped.saturating_sub(previous.rx_dropped),
+            rx_invalid_descriptors: self
+                .rx_invalid_descriptors
+                .saturating_sub(previous.rx_invalid_descriptors),
+            tx_invalid_descriptors: self
+                .tx_invalid_descriptors
+                .saturating_sub(previous.tx_invalid_descriptors),
+            rx_ring_full: self.rx_ring_full.saturating_sub(previous.rx_ring_full),
+            rx_fill_ring_empty_descriptors: self
+                .rx_fill_ring_empty_descriptors
+                .saturating_sub(previous.rx_fill_ring_empty_descriptors),
+            tx_ring_empty_descriptors: self
+                .tx_ring_empty_descriptors
+                .saturating_sub(previous.tx_ring_empty_descriptors),
+        }
+    }
+
+    pub fn has_rx_errors(self) -> bool {
+        self.rx_dropped != 0
+            || self.rx_invalid_descriptors != 0
+            || self.rx_ring_full != 0
+            || self.rx_fill_ring_empty_descriptors != 0
+    }
 }
 
 #[repr(C)]
@@ -414,21 +454,36 @@ impl AfXdpSocket {
         })
     }
 
+    pub fn statistics(&self) -> Result<XdpStatistics> {
+        let mut statistics = XdpStatistics::default();
+        get_opt(self.fd.as_raw_fd(), XDP_STATISTICS, &mut statistics)?;
+        Ok(statistics)
+    }
+
     /// Copies one complete Ethernet frame out of a possibly multi-buffer RX
     /// chain. UMEM addresses are returned to the fill ring only after EOP.
     pub fn receive(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut packet = Vec::new();
+        self.receive_into(&mut packet)
+            .map(|received| received.then_some(packet))
+    }
+
+    /// Reuses caller-owned storage for one complete multi-buffer frame. This
+    /// avoids a heap allocation for every jumbo packet on the real-time path.
+    pub fn receive_into(&mut self, packet: &mut Vec<u8>) -> Result<bool> {
         let Some(rx) = &self.rx else {
             bail!("socket has no RX ring")
         };
+        packet.clear();
         let producer = unsafe { rx.read_u32(rx.producer) };
         fence(Ordering::Acquire);
         if producer == self.rx_consumer {
             self.wake_rx_if_needed()?;
-            return Ok(None);
+            return Ok(false);
         }
         let mut cursor = self.rx_consumer;
-        let mut descriptors = Vec::new();
-        let mut packet = Vec::new();
+        let mut descriptors = [0u64; 64];
+        let mut descriptor_count = 0usize;
         while cursor != producer {
             let descriptor = unsafe {
                 self.rx
@@ -455,18 +510,22 @@ impl AfXdpSocket {
                 )
             };
             packet.extend_from_slice(bytes);
-            descriptors.push(base as u64);
+            if descriptor_count >= descriptors.len() {
+                bail!("AF_XDP packet exceeds 64 UMEM segments")
+            }
+            descriptors[descriptor_count] = base as u64;
+            descriptor_count += 1;
             cursor = cursor.wrapping_add(1);
             if descriptor.options & XDP_PKT_CONTD == 0 {
-                self.recycle_rx(&descriptors)?;
+                self.recycle_rx(&descriptors[..descriptor_count])?;
                 self.rx_consumer = cursor;
                 fence(Ordering::Release);
                 let rx = self.rx.as_ref().expect("RX checked");
                 unsafe { rx.write_u32(rx.consumer, cursor) };
-                return Ok(Some(packet));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
     /// Enqueues one Ethernet frame on a multi-buffer TX ring. Returns false

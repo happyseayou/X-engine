@@ -1,0 +1,20 @@
+observation_id: stage4-stage32-160-real8
+config_version: stage4-stage32-160-v1
+epoch_sample0: null
+sample0_stride_raw: 8192
+integration_frames: 78125
+frequency_average: 1
+active_board_ids: [0]
+input_map:
+  - {global_input: 0, board_id: 0, board_input: 0, antenna: board-0-lane-0, polarization: X}
+  - {global_input: 1, board_id: 0, board_input: 1, antenna: board-0-lane-1, polarization: Y}
+  - {global_input: 2, board_id: 0, board_input: 2, antenna: board-0-lane-2, polarization: X}
+  - {global_input: 3, board_id: 0, board_input: 3, antenna: board-0-lane-3, polarization: Y}
+  - {global_input: 4, board_id: 0, board_input: 4, antenna: board-0-lane-4, polarization: X}
+  - {global_input: 5, board_id: 0, board_input: 5, antenna: board-0-lane-5, polarization: Y}
+  - {global_input: 6, board_id: 0, board_input: 6, antenna: board-0-lane-6, polarization: X}
+  - {global_input: 7, board_id: 0, board_input: 7, antenna: board-0-lane-7, polarization: Y}
+pfb_coefficient_id: t510-stage32-160-pfb4
+delay_model_version: identity
+phase_model_version: identity
+phase_table_path: null

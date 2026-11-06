@@ -1,6 +1,7 @@
 pub mod assembler;
 pub mod correlator;
 pub mod pipeline;
+pub mod current;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,7 @@ pub struct VisibilityChunk {
     pub instance_id: String,
     pub integration_id: u64,
     pub blocks: Vec<u16>,
+    pub total_blocks: usize,
     pub sample0_start: u64,
     pub sample0_end: u64,
     pub sample0_stride_raw: u32,
@@ -29,6 +31,8 @@ pub struct VisibilityChunk {
     pub frequency_average: u16,
     pub input_count: usize,
     pub input_map_json: String,
+    pub rank_block_map_json: String,
+    pub stream_contract_json: String,
     pub channel_count_per_block: usize,
     pub baseline_pairs: Vec<(u16, u16)>,
     /// Shape: [block][channel][baseline][real,imag].

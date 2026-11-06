@@ -10,3 +10,4 @@ clap.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 xengine-control = { path = "../../crates/xengine-control" }
+xengine-config = { path = "../../crates/xengine-config" }

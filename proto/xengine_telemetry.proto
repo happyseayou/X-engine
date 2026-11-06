@@ -33,6 +33,14 @@ message TelemetryFrame {
   repeated uint32 flags = 15;
   MetricSnapshot metrics = 16;
   uint64 overwritten_frames = 17;
+  uint32 protocol_version = 18;
+  uint64 correction_id = 19;
+  uint64 model_tag = 20;
+  uint64 effective_sample0 = 21;
+  uint32 configuration_crc32 = 22;
+  uint32 sample_rate_hz = 23;
+  uint64 expected_frames = 24;
+  uint64 invalid_frames = 25;
 }
 
 service TelemetryService {

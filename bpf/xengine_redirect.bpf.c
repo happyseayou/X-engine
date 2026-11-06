@@ -16,10 +16,32 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 16);
+    __uint(max_entries, 256);
     __type(key, __u32);
     __type(value, __u8);
 } owned_blocks SEC(".maps");
+
+struct xengine_stream_layout {
+    __u16 destination_base_port;
+    __u16 block_count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xengine_stream_layout);
+} stream_layout SEC(".maps");
+
+// Optional local ingress shedding for a dedicated X-engine node. The loader
+// enables this only when XENGINE_XDP_DROP_TIME=1; the default continues to pass
+// the 4300-4307 TIME stream to the host network stack.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8);
+} drop_time_stream SEC(".maps");
 
 // The XSKMAP deliberately cannot be inspected with bpftool: its values are
 // process-local socket FDs.  Keep classification counters in a normal map so
@@ -32,7 +54,8 @@ enum xengine_xdp_stat {
     XENGINE_XDP_BLOCK_NOT_OWNED = 3,
     XENGINE_XDP_REDIRECTED = 4,
     XENGINE_XDP_XSKMAP_MISS = 5,
-    XENGINE_XDP_STAT_COUNT = 6,
+    XENGINE_XDP_TIME_DROPPED = 6,
+    XENGINE_XDP_STAT_COUNT = 7,
 };
 
 struct {
@@ -96,11 +119,25 @@ int xengine_redirect(struct xdp_md *ctx)
         return XDP_PASS;
     }
     __u16 port = bpf_ntohs(udp->dest);
-    if (port < 4308 || port > 4323) {
+    if (port >= 4300 && port <= 4307) {
+        __u32 key = 0;
+        __u8 *drop = bpf_map_lookup_elem(&drop_time_stream, &key);
+        if (drop && *drop) {
+            count_stat(XENGINE_XDP_TIME_DROPPED);
+            return XDP_DROP;
+        }
         count_stat(XENGINE_XDP_PORT_NOT_OWNED);
         return XDP_PASS;
     }
-    __u32 block = port - 4308;
+    __u32 layout_key = 0;
+    struct xengine_stream_layout *layout =
+        bpf_map_lookup_elem(&stream_layout, &layout_key);
+    if (!layout || port < layout->destination_base_port ||
+        port - layout->destination_base_port >= layout->block_count) {
+        count_stat(XENGINE_XDP_PORT_NOT_OWNED);
+        return XDP_PASS;
+    }
+    __u32 block = port - layout->destination_base_port;
     __u8 *owned = bpf_map_lookup_elem(&owned_blocks, &block);
     if (!owned || !*owned) {
         count_stat(XENGINE_XDP_BLOCK_NOT_OWNED);

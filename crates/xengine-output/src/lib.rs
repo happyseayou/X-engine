@@ -132,6 +132,9 @@ impl Hdf5Writer {
             "delay_model_version": chunk.delay_model_version, "phase_model_version": chunk.phase_model_version,
             "sample0_stride_raw": chunk.sample0_stride_raw, "integration_frames": chunk.integration_frames,
             "frequency_average": chunk.frequency_average, "input_map": serde_json::from_str::<serde_json::Value>(&chunk.input_map_json)?,
+            "rank_block_map": serde_json::from_str::<serde_json::Value>(&chunk.rank_block_map_json)?,
+            "stream_contract": serde_json::from_str::<serde_json::Value>(&chunk.stream_contract_json)?,
+            "total_blocks": chunk.total_blocks,
             "quality": chunk.quality,
         }))?;
         metadata
@@ -164,6 +167,7 @@ mod tests {
             instance_id: "test".into(),
             integration_id: 0,
             blocks: vec![0],
+            total_blocks: 1,
             sample0_start: 0,
             sample0_end: 8192,
             sample0_stride_raw: 8192,
@@ -171,6 +175,8 @@ mod tests {
             frequency_average: 1,
             input_count: 2,
             input_map_json: "[]".into(),
+            rank_block_map_json: "[[0,[0]]]".into(),
+            stream_contract_json: "{}".into(),
             channel_count_per_block: 256,
             baseline_pairs: pairs,
             visibility_sum: vec![0.; cells * 2],

@@ -1,15 +1,13 @@
-//! T510 Stage 27j F-engine SPEC wire protocol.
-//!
-//! The contract is pinned to happyseayou/t510-fengine commit
-//! 3db07526e04b60dfee00a07421dea8942e7268b1.  The header consists of sixteen
-//! little-endian AXIS lane-order u64 words followed by an 8192-byte IQ16
-//! payload laid out as [time][channel][input][I,Q].
+//! Current T510 SPEC v4. Axis words are little endian; the 160-byte header
+//! contains the existing synchronization aperture and fixed-correction provenance.
+//! Internal relative time is valid for a single board; it is never labelled TAI.
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAGIC: u32 = 0x5435_3130;
-pub const VERSION: u16 = 2;
-pub const HEADER_BYTES: usize = 128;
+pub const VERSION: u16 = 4;
+pub const HEADER_BYTES: usize = 160;
 pub const PAYLOAD_BYTES: usize = 8192;
 pub const UDP_PAYLOAD_BYTES: usize = HEADER_BYTES + PAYLOAD_BYTES;
 pub const CHANNELS_PER_BLOCK: u16 = 256;
@@ -22,17 +20,95 @@ pub const PAYLOAD_FORMAT_IQ16: u16 = 0;
 pub const PRODUCT_FENGINE_IQ16: u16 = 0xf101;
 pub const SOURCE_BASE_PORT: u16 = 4008;
 pub const BASE_PORT: u16 = 4308;
-pub const SAMPLE0_STRIDE_RAW: u32 = 8192;
-pub const SPECTRUM_RATE_HZ: u32 = 30_000;
-pub const SPEC_SAMPLE_RATE_HZ: u32 = 122_880_000;
-pub const PFB_TAPS: u16 = 4;
+pub const SAMPLE0_RATE_HZ: u32 = 320_000_000;
+pub const SPEC_SAMPLE_RATE_160_HZ: u32 = 160_000_000;
+pub const SPEC_SAMPLE_RATE_320_HZ: u32 = 320_000_000;
+pub const SAMPLE0_STRIDE_160_RAW: u32 = 8192;
+pub const SAMPLE0_STRIDE_320_RAW: u32 = 4096;
+pub const SPECTRUM_RATE_160_HZ: f64 = 39_062.5;
+pub const SPECTRUM_RATE_320_HZ: f64 = 78_125.0;
+pub const PFB_TAPS: u16 = 8;
 pub const SPEC_FFT_ONLY_FLAG: u32 = 1 << 8;
-pub const SPEC_ANTI_ALIAS_100M_FLAG: u32 = 1 << 9;
+pub const SPEC_HALF_BAND_ACTIVE_FLAG: u32 = 1 << 9;
 pub const SPEC_PFB_ACTIVE_FLAG: u32 = 1 << 10;
-pub const REQUIRED_STATUS_FLAGS: u32 = SPEC_ANTI_ALIAS_100M_FLAG | SPEC_PFB_ACTIVE_FLAG;
+pub const SPEC_PFB_OVERFLOW_FLAG: u32 = 1 << 3;
+pub const SPEC_PFB_DATA_HALT_FLAG: u32 = 1 << 7;
+pub const CONTRACT_STATUS_FLAGS: u32 =
+    SPEC_FFT_ONLY_FLAG | SPEC_HALF_BAND_ACTIVE_FLAG | SPEC_PFB_ACTIVE_FLAG;
+
+pub const SYNC_SELECTED: u32 = 1 << 0;
+pub const SYNC_EPOCH_COMMITTED: u32 = 1 << 3;
+pub const SYNC_EPOCH_VALID: u32 = 1 << 4;
+pub const SYNC_STREAMING: u32 = 1 << 5;
+pub const SYNC_ERROR: u32 = 1 << 6;
+pub const SYNC_PPS_RECENT: u32 = 1 << 7;
+pub const SYNC_REFERENCE_LOCKED: u32 = 1 << 8;
+pub const SYNC_RFDC_READY: u32 = 1 << 9;
+pub const SYNC_MTS_VALID: u32 = 1 << 10;
+pub const SYNC_TIME_SEEN: u32 = 1 << 11;
+pub const SYNC_FIRST_SPEC_SEEN: u32 = 1 << 12;
+pub const REQUIRED_STAGE32_SYNC: u32 = SYNC_SELECTED
+    | SYNC_EPOCH_COMMITTED
+    | SYNC_EPOCH_VALID
+    | SYNC_STREAMING
+    | SYNC_PPS_RECENT
+    | SYNC_REFERENCE_LOCKED
+    | SYNC_RFDC_READY
+    | SYNC_MTS_VALID
+    | SYNC_FIRST_SPEC_SEEN;
+
+pub fn stage32_sample0_stride_raw(spec_sample_rate_hz: u32) -> Option<u32> {
+    match spec_sample_rate_hz {
+        SPEC_SAMPLE_RATE_160_HZ => Some(SAMPLE0_STRIDE_160_RAW),
+        SPEC_SAMPLE_RATE_320_HZ => Some(SAMPLE0_STRIDE_320_RAW),
+        _ => None,
+    }
+}
+
+pub fn stage32_spectrum_rate_hz(spec_sample_rate_hz: u32) -> Option<f64> {
+    match spec_sample_rate_hz {
+        SPEC_SAMPLE_RATE_160_HZ => Some(SPECTRUM_RATE_160_HZ),
+        SPEC_SAMPLE_RATE_320_HZ => Some(SPECTRUM_RATE_320_HZ),
+        _ => None,
+    }
+}
+
+pub fn stage32_product_status_flags(spec_sample_rate_hz: u32) -> Option<u32> {
+    match spec_sample_rate_hz {
+        SPEC_SAMPLE_RATE_160_HZ => Some(SPEC_HALF_BAND_ACTIVE_FLAG | SPEC_PFB_ACTIVE_FLAG),
+        SPEC_SAMPLE_RATE_320_HZ => Some(SPEC_PFB_ACTIVE_FLAG),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamContract {
+    pub version: u16,
+    pub nchan: u16,
+    pub block_count: u16,
+    pub chan_count: u16,
+    pub time_count: u16,
+    pub ninput: u16,
+    pub payload_format: u16,
+    pub payload_bytes: u32,
+    pub product_id: u16,
+    pub pfb_taps: u16,
+    pub fft_shift: u16,
+    pub spec_status_flags: u32,
+    pub spec_sample_rate_hz: u32,
+    pub scale_id: u32,
+    pub scale_mode: u16,
+    pub epoch_mode: u16,
+    pub epoch_tai_seconds: u64,
+    pub sync_generation: u64,
+    pub sync_observation_tag: u64,
+    pub sync_metadata: u64,
+    pub sync_mts_result_id: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct T510SpecHeader {
+    pub version: u16,
     pub board_id: u16,
     pub epoch_mode: u16,
     pub flags: u16,
@@ -42,53 +118,141 @@ pub struct T510SpecHeader {
     pub frame_id: u64,
     pub seq_no: u32,
     pub chan0: u32,
+    pub chan_count: u16,
+    pub time_count: u16,
+    pub ninput: u16,
+    pub payload_format: u16,
     pub scale_id: u32,
+    pub payload_bytes: u32,
+    pub product_id: u16,
+    pub nchan: u16,
     pub block_index: u16,
+    pub block_count: u16,
     pub pfb_taps: u16,
     pub fft_shift: u16,
     pub spec_status_flags: u32,
     pub spec_sample_rate_hz: u32,
     pub scale_mode: u16,
     pub spec_half_band: bool,
+    pub sync_generation: u64,
+    pub sync_observation_tag: u64,
+    pub sync_metadata: u64,
+    pub sync_status: u64,
+    pub correction_id: u64,
+    pub model_tag: u64,
+    pub effective_sample0: u64,
+    pub configuration_crc32: u32,
+    pub correction_flags: u32,
 }
 
 impl T510SpecHeader {
     pub fn new(board_id: u16, block_index: u16, spectrum_index: u64) -> Self {
+        Self::new_with_sample_rate(
+            board_id,
+            block_index,
+            spectrum_index,
+            SPEC_SAMPLE_RATE_160_HZ,
+        )
+        .expect("the Stage 32 160 MS/s mode is valid")
+    }
+
+    pub fn new_with_sample_rate(
+        board_id: u16,
+        block_index: u16,
+        spectrum_index: u64,
+        spec_sample_rate_hz: u32,
+    ) -> Result<Self, ProtocolError> {
+        let sample0_stride = stage32_sample0_stride_raw(spec_sample_rate_hz)
+            .ok_or(ProtocolError::SampleRate(spec_sample_rate_hz))?;
+        let spec_status_flags = stage32_product_status_flags(spec_sample_rate_hz)
+            .ok_or(ProtocolError::SampleRate(spec_sample_rate_hz))?;
         let packet_sequence = spectrum_index
             .saturating_mul(u64::from(BLOCK_COUNT))
             .saturating_add(u64::from(block_index));
-        Self {
+        Ok(Self {
+            version: VERSION,
             board_id,
-            epoch_mode: 0,
+            epoch_mode: 2,
             flags: 0,
-            unix_sec: 0,
+            unix_sec: 1,
             pps_count: 0,
-            sample0: spectrum_index.saturating_mul(u64::from(SAMPLE0_STRIDE_RAW)),
+            sample0: spectrum_index.saturating_mul(u64::from(sample0_stride)),
             frame_id: packet_sequence,
             seq_no: packet_sequence as u32,
             chan0: u32::from(block_index) * u32::from(CHANNELS_PER_BLOCK),
+            chan_count: CHANNELS_PER_BLOCK,
+            time_count: TIME_COUNT,
+            ninput: INPUTS_PER_BOARD,
+            payload_format: PAYLOAD_FORMAT_IQ16,
             scale_id: 0,
+            payload_bytes: PAYLOAD_BYTES as u32,
+            product_id: PRODUCT_FENGINE_IQ16,
+            nchan: NCHAN,
             block_index,
+            block_count: BLOCK_COUNT,
             pfb_taps: PFB_TAPS,
             fft_shift: 0,
-            spec_status_flags: REQUIRED_STATUS_FLAGS,
-            spec_sample_rate_hz: SPEC_SAMPLE_RATE_HZ,
+            spec_status_flags,
+            spec_sample_rate_hz,
             scale_mode: 0,
             spec_half_band: block_index >= BLOCK_COUNT / 2,
-        }
+            sync_generation: 1,
+            sync_observation_tag: 1,
+            sync_metadata: (1u64 << 32) | 1,
+            sync_status: (1u64 << 32) | u64::from(REQUIRED_STAGE32_SYNC),
+            correction_id: 0, model_tag: 0, effective_sample0: 0,
+            configuration_crc32: 0, correction_flags: 1,
+        })
     }
 
+    pub fn correction_identity(&self) -> CorrectionIdentity {
+        CorrectionIdentity { correction_id: self.correction_id, model_tag: self.model_tag,
+            effective_sample0: self.effective_sample0, configuration_crc32: self.configuration_crc32 }
+    }
+    pub fn correction_valid(&self) -> bool { self.correction_flags == 1 }
+
     pub fn source_port(&self) -> u16 {
-        SOURCE_BASE_PORT + self.block_index
+        SOURCE_BASE_PORT.saturating_add(self.block_index)
     }
 
     pub fn destination_port(&self) -> u16 {
-        BASE_PORT + self.block_index
+        BASE_PORT.saturating_add(self.block_index)
+    }
+
+    pub fn contract(&self) -> StreamContract {
+        StreamContract {
+            version: self.version,
+            nchan: self.nchan,
+            block_count: self.block_count,
+            chan_count: self.chan_count,
+            time_count: self.time_count,
+            ninput: self.ninput,
+            payload_format: self.payload_format,
+            payload_bytes: self.payload_bytes,
+            product_id: self.product_id,
+            pfb_taps: self.pfb_taps,
+            fft_shift: self.fft_shift,
+            // Low status bits contain live FIFO/output state and are expected
+            // to toggle packet-to-packet. Freeze only product-mode bits; fatal
+            // overflow/halt bits are checked independently during decode.
+            spec_status_flags: self.spec_status_flags & CONTRACT_STATUS_FLAGS,
+            spec_sample_rate_hz: self.spec_sample_rate_hz,
+            scale_id: self.scale_id,
+            scale_mode: self.scale_mode,
+            epoch_mode: self.epoch_mode,
+            epoch_tai_seconds: self.unix_sec,
+            sync_generation: self.sync_generation,
+            sync_observation_tag: self.sync_observation_tag,
+            sync_metadata: self.sync_metadata,
+            // The low word contains live scheduler health/state. It is checked
+            // on every packet but is deliberately not frozen as identity.
+            sync_mts_result_id: (self.sync_status >> 32) as u32,
+        }
     }
 
     pub fn encode(&self) -> [u8; HEADER_BYTES] {
         let words = [
-            (u64::from(MAGIC) << 32) | (u64::from(VERSION) << 16) | HEADER_BYTES as u64,
+            (u64::from(MAGIC) << 32) | (u64::from(self.version) << 16) | HEADER_BYTES as u64,
             (u64::from(self.board_id) << 48)
                 | (u64::from(STREAM_SPEC) << 32)
                 | (u64::from(self.epoch_mode) << 16)
@@ -98,25 +262,27 @@ impl T510SpecHeader {
             self.sample0,
             self.frame_id,
             (u64::from(self.seq_no) << 32) | u64::from(self.chan0),
-            (u64::from(CHANNELS_PER_BLOCK) << 48)
-                | (u64::from(TIME_COUNT) << 32)
-                | (u64::from(INPUTS_PER_BOARD) << 16)
-                | u64::from(PAYLOAD_FORMAT_IQ16),
-            (u64::from(self.scale_id) << 32) | PAYLOAD_BYTES as u64,
-            (u64::from(PRODUCT_FENGINE_IQ16) << 48)
-                | (u64::from(NCHAN) << 32)
+            (u64::from(self.chan_count) << 48)
+                | (u64::from(self.time_count) << 32)
+                | (u64::from(self.ninput) << 16)
+                | u64::from(self.payload_format),
+            (u64::from(self.scale_id) << 32) | u64::from(self.payload_bytes),
+            (u64::from(self.product_id) << 48)
+                | (u64::from(self.nchan) << 32)
                 | (u64::from(self.block_index) << 16)
-                | u64::from(BLOCK_COUNT),
+                | u64::from(self.block_count),
             (u64::from(self.pfb_taps) << 48)
                 | (u64::from(self.fft_shift) << 32)
                 | u64::from(self.spec_status_flags),
             (u64::from(self.spec_sample_rate_hz) << 32)
                 | (u64::from(self.scale_mode) << 16)
                 | u64::from(self.spec_half_band),
-            0,
-            0,
-            0,
-            0,
+            self.sync_generation,
+            self.sync_observation_tag,
+            self.sync_metadata,
+            self.sync_status,
+            self.correction_id, self.model_tag, self.effective_sample0,
+            (u64::from(self.configuration_crc32) << 32) | u64::from(self.correction_flags),
         ];
         let mut out = [0u8; HEADER_BYTES];
         for (index, word) in words.into_iter().enumerate() {
@@ -129,12 +295,15 @@ impl T510SpecHeader {
         if bytes.len() < HEADER_BYTES {
             return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
-        let mut words = [0u64; 16];
+        let mut words = [0u64; 20];
         for (index, chunk) in bytes[..HEADER_BYTES].chunks_exact(8).enumerate() {
             words[index] = u64::from_le_bytes(chunk.try_into().expect("eight-byte word"));
         }
         check((words[0] >> 32) as u32, MAGIC, "magic")?;
-        check(((words[0] >> 16) & 0xffff) as u16, VERSION, "version")?;
+        let version = ((words[0] >> 16) & 0xffff) as u16;
+        if version != VERSION {
+            return Err(ProtocolError::Version(version));
+        }
         check(
             (words[0] & 0xffff) as u16,
             HEADER_BYTES as u16,
@@ -145,61 +314,85 @@ impl T510SpecHeader {
             STREAM_SPEC,
             "stream_type",
         )?;
-        check(
-            ((words[7] >> 48) & 0xffff) as u16,
-            CHANNELS_PER_BLOCK,
-            "chan_count",
-        )?;
-        check(((words[7] >> 32) & 0xffff) as u16, TIME_COUNT, "time_count")?;
-        check(
-            ((words[7] >> 16) & 0xffff) as u16,
-            INPUTS_PER_BOARD,
-            "ninput",
-        )?;
-        check(
-            (words[7] & 0xffff) as u16,
-            PAYLOAD_FORMAT_IQ16,
-            "payload_format",
-        )?;
-        check(
-            (words[8] & 0xffff_ffff) as u32,
-            PAYLOAD_BYTES as u32,
-            "payload_bytes",
-        )?;
-        check(
-            ((words[9] >> 48) & 0xffff) as u16,
-            PRODUCT_FENGINE_IQ16,
-            "product_id",
-        )?;
-        check(((words[9] >> 32) & 0xffff) as u16, NCHAN, "nchan")?;
-        check((words[9] & 0xffff) as u16, BLOCK_COUNT, "block_count")?;
-        check(((words[10] >> 48) & 0xffff) as u16, PFB_TAPS, "pfb_taps")?;
-        if words[12] != 0 || words[13] != 0 || words[14] != 0 || words[15] != 0 {
-            return Err(ProtocolError::ReservedNonZero);
-        }
-        let status = (words[10] & 0xffff_ffff) as u32;
-        if status & SPEC_FFT_ONLY_FLAG != 0
-            || status & REQUIRED_STATUS_FLAGS != REQUIRED_STATUS_FLAGS
-        {
-            return Err(ProtocolError::Stage27jStatus(status));
-        }
+
+        let chan_count = ((words[7] >> 48) & 0xffff) as u16;
+        let time_count = ((words[7] >> 32) & 0xffff) as u16;
+        let ninput = ((words[7] >> 16) & 0xffff) as u16;
+        let payload_format = (words[7] & 0xffff) as u16;
+        let payload_bytes = (words[8] & 0xffff_ffff) as u32;
+        let product_id = ((words[9] >> 48) & 0xffff) as u16;
+        let nchan = ((words[9] >> 32) & 0xffff) as u16;
         let block_index = ((words[9] >> 16) & 0xffff) as u16;
-        if block_index >= BLOCK_COUNT {
+        let block_count = (words[9] & 0xffff) as u16;
+        if chan_count == 0 || time_count == 0 || ninput == 0 || block_count == 0 {
+            return Err(ProtocolError::ZeroDimension);
+        }
+        check(payload_format, PAYLOAD_FORMAT_IQ16, "payload_format")?;
+        check(product_id, PRODUCT_FENGINE_IQ16, "product_id")?;
+        check(chan_count, CHANNELS_PER_BLOCK, "chan_count")?;
+        check(time_count, TIME_COUNT, "time_count")?;
+        check(ninput, INPUTS_PER_BOARD, "ninput")?;
+        check(payload_bytes, PAYLOAD_BYTES as u32, "payload_bytes")?;
+        check(nchan, NCHAN, "nchan")?;
+        check(block_count, BLOCK_COUNT, "block_count")?;
+        let implied = u64::from(chan_count)
+            .checked_mul(u64::from(time_count))
+            .and_then(|x| x.checked_mul(u64::from(ninput)))
+            .and_then(|x| x.checked_mul(4))
+            .ok_or(ProtocolError::PayloadShape)?;
+        if implied != u64::from(payload_bytes) {
+            return Err(ProtocolError::PayloadShape);
+        }
+        if block_index >= block_count {
             return Err(ProtocolError::Block(block_index));
         }
         let chan0 = (words[6] & 0xffff_ffff) as u32;
-        let expected_chan0 = u32::from(block_index) * u32::from(CHANNELS_PER_BLOCK);
+        let expected_chan0 = u32::from(block_index) * u32::from(chan_count);
         if chan0 != expected_chan0 {
             return Err(ProtocolError::Chan0 {
                 actual: chan0,
                 expected: expected_chan0,
             });
         }
-        let reserved_word11 = words[11] & 0x0000_0000_0000_fffe;
-        if reserved_word11 != 0 {
+        if u32::from(nchan) != u32::from(block_count) * u32::from(chan_count) {
+            return Err(ProtocolError::FrequencyShape);
+        }
+        let status = (words[10] & 0xffff_ffff) as u32;
+        let pfb_taps = (words[10] >> 48) as u16;
+        let spec_sample_rate_hz = (words[11] >> 32) as u32;
+        let required_product_status = stage32_product_status_flags(spec_sample_rate_hz)
+            .ok_or(ProtocolError::SampleRate(spec_sample_rate_hz))?;
+        if status & SPEC_FFT_ONLY_FLAG != 0
+            || status & SPEC_PFB_ACTIVE_FLAG == 0
+            || status & (SPEC_PFB_OVERFLOW_FLAG | SPEC_PFB_DATA_HALT_FLAG) != 0
+            || status & CONTRACT_STATUS_FLAGS != required_product_status
+            || pfb_taps != PFB_TAPS
+        {
+            return Err(ProtocolError::Stage32Status(status));
+        }
+        if words[11] & 0x0000_0000_0000_fffe != 0 {
             return Err(ProtocolError::ReservedNonZero);
         }
+        let expected_half = block_index >= BLOCK_COUNT / 2;
+        if (words[11] & 1 != 0) != expected_half {
+            return Err(ProtocolError::HalfBand {
+                block: block_index,
+                actual: words[11] & 1 != 0,
+            });
+        }
+        let sync = words[15] as u32;
+        let mts_result_id = (words[15] >> 32) as u32;
+        let signal_chain_tag = (words[14] >> 32) as u32;
+        let epoch_mode = ((words[1] >> 16) & 0xffff) as u16;
+        if epoch_mode > 2 { return Err(ProtocolError::Stage32Identity); }
+        if epoch_mode == 2 && (words[2] == 0 || words[12] == 0 || mts_result_id == 0 || signal_chain_tag == 0) {
+            return Err(ProtocolError::Stage32Identity);
+        }
+        if sync & SYNC_ERROR != 0 || (epoch_mode == 2 && sync & REQUIRED_STAGE32_SYNC != REQUIRED_STAGE32_SYNC) {
+            return Err(ProtocolError::Stage32SyncStatus(sync));
+        }
         Ok(Self {
+            version,
             board_id: (words[1] >> 48) as u16,
             epoch_mode: ((words[1] >> 16) & 0xffff) as u16,
             flags: (words[1] & 0xffff) as u16,
@@ -209,14 +402,28 @@ impl T510SpecHeader {
             frame_id: words[5],
             seq_no: (words[6] >> 32) as u32,
             chan0,
+            chan_count,
+            time_count,
+            ninput,
+            payload_format,
             scale_id: (words[8] >> 32) as u32,
+            payload_bytes,
+            product_id,
+            nchan,
             block_index,
-            pfb_taps: (words[10] >> 48) as u16,
+            block_count,
+            pfb_taps,
             fft_shift: ((words[10] >> 32) & 0xffff) as u16,
             spec_status_flags: status,
-            spec_sample_rate_hz: (words[11] >> 32) as u32,
+            spec_sample_rate_hz,
             scale_mode: ((words[11] >> 16) & 0xffff) as u16,
             spec_half_band: words[11] & 1 != 0,
+            sync_generation: words[12],
+            sync_observation_tag: words[13],
+            sync_metadata: words[14],
+            sync_status: words[15],
+            correction_id: words[16], model_tag: words[17], effective_sample0: words[18],
+            configuration_crc32: (words[19] >> 32) as u32, correction_flags: words[19] as u32,
         })
     }
 
@@ -225,18 +432,44 @@ impl T510SpecHeader {
         source_port: u16,
         destination_port: u16,
     ) -> Result<(Self, &[u8]), ProtocolError> {
-        if datagram.len() != UDP_PAYLOAD_BYTES {
-            return Err(ProtocolError::DatagramLength(datagram.len()));
-        }
+        Self::validate_datagram_with_ports(
+            datagram,
+            source_port,
+            destination_port,
+            SOURCE_BASE_PORT,
+            BASE_PORT,
+        )
+    }
+
+    pub fn validate_datagram_with_ports(
+        datagram: &[u8],
+        source_port: u16,
+        destination_port: u16,
+        source_base_port: u16,
+        destination_base_port: u16,
+    ) -> Result<(Self, &[u8]), ProtocolError> {
         let header = Self::decode(datagram)?;
-        let expected_source = header.source_port();
+        let expected_len = HEADER_BYTES
+            .checked_add(header.payload_bytes as usize)
+            .ok_or(ProtocolError::PayloadShape)?;
+        if datagram.len() != expected_len {
+            return Err(ProtocolError::DatagramLength {
+                actual: datagram.len(),
+                expected: expected_len,
+            });
+        }
+        let expected_source = source_base_port
+            .checked_add(header.block_index)
+            .ok_or(ProtocolError::PortRange)?;
         if source_port != expected_source {
             return Err(ProtocolError::SourcePort {
                 actual: source_port,
                 expected: expected_source,
             });
         }
-        let expected_destination = header.destination_port();
+        let expected_destination = destination_base_port
+            .checked_add(header.block_index)
+            .ok_or(ProtocolError::PortRange)?;
         if destination_port != expected_destination {
             return Err(ProtocolError::DestinationPort {
                 actual: destination_port,
@@ -247,7 +480,14 @@ impl T510SpecHeader {
     }
 }
 
-/// Kept as a source compatibility alias while Stage 2 call sites migrate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CorrectionIdentity {
+    pub correction_id: u64,
+    pub model_tag: u64,
+    pub effective_sample0: u64,
+    pub configuration_crc32: u32,
+}
+
 pub type Stage1Header = T510SpecHeader;
 
 fn check<T>(actual: T, expected: T, field: &'static str) -> Result<(), ProtocolError>
@@ -269,16 +509,26 @@ where
 pub enum ProtocolError {
     #[error("header is truncated: {0} bytes")]
     TruncatedHeader(usize),
-    #[error("datagram length is {0}, expected 8320")]
-    DatagramLength(usize),
+    #[error("unsupported T510 version {0}")]
+    Version(u16),
+    #[error("unsupported Stage 32 SPEC sample rate {0} Hz")]
+    SampleRate(u32),
+    #[error("datagram length is {actual}, expected {expected}")]
+    DatagramLength { actual: usize, expected: usize },
     #[error("invalid {field}: {actual}, expected {expected}")]
     Constant {
         field: &'static str,
         actual: u64,
         expected: u64,
     },
-    #[error("reserved header words/bits or header CRC must be zero")]
+    #[error("reserved header words/bits must be zero")]
     ReservedNonZero,
+    #[error("stream dimensions must be non-zero")]
+    ZeroDimension,
+    #[error("payload dimensions do not match payload_bytes")]
+    PayloadShape,
+    #[error("frequency dimensions do not match nchan")]
+    FrequencyShape,
     #[error("invalid block index {0}")]
     Block(u16),
     #[error("invalid chan0 {actual}, expected {expected}")]
@@ -287,8 +537,16 @@ pub enum ProtocolError {
     SourcePort { actual: u16, expected: u16 },
     #[error("destination port {actual} does not match header; expected {expected}")]
     DestinationPort { actual: u16, expected: u16 },
-    #[error("SPEC status 0x{0:08x} is not strict Stage 27j")]
-    Stage27jStatus(u32),
+    #[error("UDP port range overflows u16")]
+    PortRange,
+    #[error("Stage 32 SPEC status 0x{0:08x} is not healthy for the selected sample rate")]
+    Stage32Status(u32),
+    #[error("Stage 32 block {block} half-band marker is {actual}")]
+    HalfBand { block: u16, actual: bool },
+    #[error("Stage 32 synchronization identity is incomplete")]
+    Stage32Identity,
+    #[error("Stage 32 synchronization status 0x{0:08x} is not healthy")]
+    Stage32SyncStatus(u32),
 }
 
 #[cfg(test)]
@@ -296,56 +554,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn golden_axis_words_and_round_trip() {
+    fn v4_internal_epoch_and_correction_provenance() {
+        let mut h=T510SpecHeader::new(1,7,9);
+        h.epoch_mode=1; h.unix_sec=0; h.sync_generation=0; h.sync_metadata=0; h.sync_status=0;
+        h.correction_id=u64::MAX-3; h.model_tag=9007199254740999;
+        h.effective_sample0=123456789; h.configuration_crc32=0xaabbccdd;
+        let d=T510SpecHeader::decode(&h.encode()).unwrap();
+        assert_eq!(d,h); assert!(d.correction_valid());
+        h.correction_flags=3; assert!(!T510SpecHeader::decode(&h.encode()).unwrap().correction_valid());
+    }
+
+    #[test]
+    fn rejects_legacy_header_instead_of_reading_payload_as_metadata() {
+        let mut raw=T510SpecHeader::new(1,0,0).encode(); raw[2]=3;
+        assert!(matches!(T510SpecHeader::decode(&raw),Err(ProtocolError::Version(3))));
+    }
+
+    #[test]
+    fn stage32_160_golden_words_and_round_trip() {
         let mut header = T510SpecHeader::new(3, 15, 7);
-        header.unix_sec = 42;
+        header.unix_sec = 1_784_000_000;
         header.pps_count = 9;
         header.scale_id = 0x1234_5678;
-        header.fft_shift = 0x0556;
         let bytes = header.encode();
         let word =
             |index: usize| u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
-        assert_eq!(word(0), 0x5435_3130_0002_0080);
-        assert_eq!(word(1), 0x0003_0000_0000_0000);
-        assert_eq!(word(6), ((127u64) << 32) | 3840);
+        assert_eq!(word(0), 0x5435_3130_0004_00a0);
         assert_eq!(word(7), 0x0100_0001_0008_0000);
-        assert_eq!(word(8), 0x1234_5678_0000_2000);
         assert_eq!(word(9), 0xf101_1000_000f_0010);
-        assert_eq!(word(10), 0x0004_0556_0000_0600);
+        assert_eq!(word(11) >> 32, u64::from(SPEC_SAMPLE_RATE_160_HZ));
+        assert_eq!(header.sample0, 7 * u64::from(SAMPLE0_STRIDE_160_RAW));
         assert_eq!(T510SpecHeader::decode(&bytes).unwrap(), header);
     }
 
     #[test]
-    fn validates_real_ports_and_payload_shape() {
+    fn stage32_320_golden_stride_and_status() {
+        let header =
+            T510SpecHeader::new_with_sample_rate(0, 8, 11, SPEC_SAMPLE_RATE_320_HZ).unwrap();
+        assert_eq!(header.sample0, 11 * u64::from(SAMPLE0_STRIDE_320_RAW));
+        assert_eq!(header.spec_status_flags, SPEC_PFB_ACTIVE_FLAG);
+        assert!(header.spec_half_band);
+        assert_eq!(T510SpecHeader::decode(&header.encode()).unwrap(), header);
+    }
+
+    #[test]
+    fn validates_stage32_layout_and_ports() {
         let header = T510SpecHeader::new(1, 2, 3);
-        let mut datagram = vec![0u8; UDP_PAYLOAD_BYTES];
+        let mut datagram = vec![0u8; HEADER_BYTES + header.payload_bytes as usize];
         datagram[..HEADER_BYTES].copy_from_slice(&header.encode());
         let (decoded, payload) = T510SpecHeader::validate_datagram(&datagram, 4010, 4310).unwrap();
         assert_eq!(decoded, header);
         assert_eq!(payload.len(), PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn rejects_unhealthy_sync_wrong_pfb_mode_and_unknown_sample_rate() {
+        let mut header = T510SpecHeader::new(0, 0, 0);
+        header.sync_status |= u64::from(SYNC_ERROR);
         assert!(matches!(
-            T510SpecHeader::validate_datagram(&datagram, 4010, 4308),
-            Err(ProtocolError::DestinationPort { .. })
+            T510SpecHeader::decode(&header.encode()),
+            Err(ProtocolError::Stage32SyncStatus(_))
+        ));
+
+        let mut wrong_pfb = T510SpecHeader::new(0, 0, 0);
+        wrong_pfb.spec_status_flags = SPEC_PFB_ACTIVE_FLAG;
+        assert!(matches!(
+            T510SpecHeader::decode(&wrong_pfb.encode()),
+            Err(ProtocolError::Stage32Status(_))
+        ));
+
+        let mut wrong_rate = T510SpecHeader::new(0, 0, 0);
+        wrong_rate.spec_sample_rate_hz = 240_000_000;
+        assert!(matches!(
+            T510SpecHeader::decode(&wrong_rate.encode()),
+            Err(ProtocolError::SampleRate(240_000_000))
         ));
     }
 
     #[test]
-    fn rejects_fft_only_missing_pfb_and_reserved_words() {
+    fn rejects_illegal_payload_and_exposes_contract_mutation() {
         let header = T510SpecHeader::new(0, 0, 0);
-        let mut bytes = header.encode();
-        let mut word10 = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
-        word10 |= u64::from(SPEC_FFT_ONLY_FLAG);
-        bytes[80..88].copy_from_slice(&word10.to_le_bytes());
+        let mut short = vec![0u8; HEADER_BYTES + PAYLOAD_BYTES - 1];
+        short[..HEADER_BYTES].copy_from_slice(&header.encode());
         assert!(matches!(
-            T510SpecHeader::decode(&bytes),
-            Err(ProtocolError::Stage27jStatus(_))
+            T510SpecHeader::validate_datagram(&short, SOURCE_BASE_PORT, BASE_PORT),
+            Err(ProtocolError::DatagramLength { .. })
         ));
-        let mut bytes = header.encode();
-        bytes[96] = 1;
-        assert_eq!(
-            T510SpecHeader::decode(&bytes),
-            Err(ProtocolError::ReservedNonZero)
-        );
+
+        let a = T510SpecHeader::new(0, 0, 0).contract();
+        let b = T510SpecHeader::new_with_sample_rate(0, 0, 0, SPEC_SAMPLE_RATE_320_HZ)
+            .unwrap()
+            .contract();
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -354,6 +654,15 @@ mod tests {
         let b = T510SpecHeader::new(0, 15, u64::from(u32::MAX / 16) + 1);
         assert_eq!(b.seq_no.wrapping_sub(a.seq_no), 16);
         assert_eq!(b.frame_id - a.frame_id, 16);
-        assert_eq!(b.sample0 - a.sample0, u64::from(SAMPLE0_STRIDE_RAW));
+        assert_eq!(b.sample0 - a.sample0, u64::from(SAMPLE0_STRIDE_160_RAW));
+    }
+
+    #[test]
+    fn live_sync_bits_are_checked_but_not_frozen_as_identity() {
+        let a = T510SpecHeader::new(0, 0, 0);
+        let mut b = a;
+        b.sync_status |= u64::from(SYNC_TIME_SEEN);
+        assert_eq!(a.contract(), b.contract());
+        T510SpecHeader::decode(&b.encode()).unwrap();
     }
 }

@@ -36,10 +36,24 @@ int xengine_cuda_correlate_persistent(
     char *error,
     size_t error_capacity);
 
+typedef struct {
+    const uint8_t *base;
+    uint64_t first, slots, slot_bytes, payload_offset;
+} xengine_spec_ring;
+int xengine_cuda_host_map(void *pointer, size_t bytes, void **device, char *error, size_t capacity);
+int xengine_cuda_correlate_rings(void *context, const xengine_spec_ring *rings,
+    uint32_t spectra, double *sum, uint64_t *count, char *error, size_t capacity);
 void xengine_cuda_destroy(void *context);
 
 int xengine_cuda_host_register(void *pointer, size_t bytes, char *error, size_t error_capacity);
 void xengine_cuda_host_unregister(void *pointer);
+
+int xengine_cuda_memory_info(
+    int device,
+    size_t *free_bytes,
+    size_t *total_bytes,
+    char *error,
+    size_t error_capacity);
 
 #ifdef __cplusplus
 }

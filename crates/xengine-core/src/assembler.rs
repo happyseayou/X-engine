@@ -1,15 +1,73 @@
 use crate::QualityCounters;
+use smallvec::{smallvec, SmallVec};
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::{Deref, Range},
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use xengine_protocol::{Stage1Header, PAYLOAD_BYTES};
+use xengine_protocol::Stage1Header;
+
+#[derive(Debug)]
+pub struct PayloadBuffer {
+    pub data: Vec<u8>,
+    range: Range<usize>,
+    pub pool_index: usize,
+}
+
+impl PayloadBuffer {
+    pub fn new(data: impl Into<Vec<u8>>, pool_index: usize) -> Self {
+        let data = data.into();
+        let range = 0..data.len();
+        Self {
+            data,
+            range,
+            pool_index,
+        }
+    }
+
+    pub fn from_range(
+        data: Vec<u8>,
+        range: Range<usize>,
+        pool_index: usize,
+    ) -> Result<Self, Range<usize>> {
+        if range.end > data.len() || range.start > range.end {
+            return Err(range);
+        }
+        Ok(Self {
+            data,
+            range,
+            pool_index,
+        })
+    }
+}
+
+impl Deref for PayloadBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data[self.range.clone()]
+    }
+}
+
+impl AsRef<[u8]> for PayloadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Box<[u8]>> for PayloadBuffer {
+    fn from(data: Box<[u8]>) -> Self {
+        Self::new(data.into_vec(), 0)
+    }
+}
 
 #[derive(Debug)]
 pub struct Packet {
     pub header: Stage1Header,
-    pub payload: Box<[u8; PAYLOAD_BYTES]>,
+    /// One time spectrum only, even when the original UDP payload contained
+    /// multiple spectra (`header.time_count > 1`).
+    pub payload: PayloadBuffer,
     pub arrival: Instant,
 }
 
@@ -17,8 +75,11 @@ pub struct Packet {
 pub struct AssembledSpectrum {
     pub block_index: u16,
     pub sample0: u64,
-    pub board_ids: Vec<u16>,
-    pub payloads: Vec<Option<Box<[u8; PAYLOAD_BYTES]>>>,
+    pub seq_no: u32,
+    pub frame_id: u64,
+    pub payloads: SmallVec<[Option<PayloadBuffer>; 4]>,
+    pub channel_count: usize,
+    pub wire_inputs_per_board: usize,
     pub complete: bool,
 }
 
@@ -36,11 +97,18 @@ pub enum AssemblyError {
     UnknownBoard(u16),
     #[error("assembler ring would overwrite uncommitted data")]
     RingFull,
+    #[error("packet shape changed within assembled spectrum")]
+    ShapeChanged,
 }
 
 struct Slot {
     first_arrival: Instant,
-    payloads: Vec<Option<Box<[u8; PAYLOAD_BYTES]>>>,
+    payloads: SmallVec<[Option<PayloadBuffer>; 4]>,
+    seq_no: u32,
+    frame_id: u64,
+    channel_count: usize,
+    wire_inputs_per_board: usize,
+    spectrum_payload_bytes: usize,
 }
 
 pub struct Assembler {
@@ -87,6 +155,23 @@ impl Assembler {
             .board_slots
             .get(&packet.header.board_id)
             .ok_or(AssemblyError::UnknownBoard(packet.header.board_id))?;
+        // Single-board spectra are reordered centrally after fanout merge.
+        // Emit every validated packet here so an earlier sample that arrives
+        // after a later one is not discarded before the reorder window sees it.
+        if self.board_ids.len() == 1 {
+            self.counters.accepted_packets += 1;
+            self.counters.complete_spectra += 1;
+            return Ok(Some(AssembledSpectrum {
+                block_index: block,
+                sample0: packet.header.sample0,
+                seq_no: packet.header.seq_no,
+                frame_id: packet.header.frame_id,
+                payloads: smallvec![Some(packet.payload)],
+                channel_count: usize::from(packet.header.chan_count),
+                wire_inputs_per_board: usize::from(packet.header.ninput),
+                complete: true,
+            }));
+        }
         if self
             .committed_through
             .get(&block)
@@ -104,7 +189,18 @@ impl Assembler {
         let slot = self.slots.entry(key).or_insert_with(|| Slot {
             first_arrival: packet.arrival,
             payloads: (0..self.board_ids.len()).map(|_| None).collect(),
+            seq_no: packet.header.seq_no,
+            frame_id: packet.header.frame_id,
+            channel_count: usize::from(packet.header.chan_count),
+            wire_inputs_per_board: usize::from(packet.header.ninput),
+            spectrum_payload_bytes: packet.payload.len(),
         });
+        if slot.channel_count != usize::from(packet.header.chan_count)
+            || slot.wire_inputs_per_board != usize::from(packet.header.ninput)
+            || slot.spectrum_payload_bytes != packet.payload.len()
+        {
+            return Err(AssemblyError::ShapeChanged);
+        }
         if slot.payloads[board_slot].is_some() {
             self.counters.duplicate_packets += 1;
             return Ok(None);
@@ -150,8 +246,11 @@ impl Assembler {
         Some(AssembledSpectrum {
             block_index: key.0,
             sample0: key.1,
-            board_ids: self.board_ids.clone(),
+            seq_no: slot.seq_no,
+            frame_id: slot.frame_id,
             payloads: slot.payloads,
+            channel_count: slot.channel_count,
+            wire_inputs_per_board: slot.wire_inputs_per_board,
             complete,
         })
     }
@@ -164,7 +263,9 @@ mod tests {
     fn packet(board: u16, block: u16, spectrum: u64, at: Instant) -> Packet {
         Packet {
             header: Stage1Header::new(board, block, spectrum),
-            payload: Box::new([board as u8; PAYLOAD_BYTES]),
+            payload: vec![board as u8; xengine_protocol::PAYLOAD_BYTES]
+                .into_boxed_slice()
+                .into(),
             arrival: at,
         }
     }

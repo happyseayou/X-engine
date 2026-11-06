@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Router};
 use prometheus::{Encoder, IntCounter, IntGauge, Registry, TextEncoder};
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
@@ -27,6 +27,12 @@ pub struct Snapshot {
     pub accepted_packets: u64,
     pub completed_integrations: u64,
     pub last_error: String,
+    pub logical_input_count: u32,
+    pub owned_blocks: Vec<u32>,
+    pub channels_per_block: u32,
+    pub stream_contract_json: String,
+    pub locked_epoch_sample0: Option<u64>,
+    pub sync_generation: u64,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -37,6 +43,12 @@ impl Default for Snapshot {
             accepted_packets: 0,
             completed_integrations: 0,
             last_error: String::new(),
+            logical_input_count: 0,
+            owned_blocks: Vec::new(),
+            channels_per_block: 0,
+            stream_contract_json: String::new(),
+            locked_epoch_sample0: None,
+            sync_generation: 0,
         }
     }
 }
@@ -45,6 +57,23 @@ impl Default for Snapshot {
 pub trait LifecycleHooks: Send + Sync + 'static {
     async fn start(&self, request: &StartObservationRequest) -> Result<()>;
     async fn stop(&self, observation_id: &str, drain: bool) -> Result<()>;
+    fn runtime_status(&self) -> RuntimeStatus {
+        RuntimeStatus::default()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeStatus {
+    pub engine_state: Option<EngineState>,
+    pub runtime_error: String,
+    pub accepted_packets: Option<u64>,
+    pub completed_integrations: Option<u64>,
+    pub logical_input_count: u32,
+    pub owned_blocks: Vec<u32>,
+    pub channels_per_block: u32,
+    pub stream_contract_json: String,
+    pub locked_epoch_sample0: Option<u64>,
+    pub sync_generation: u64,
 }
 
 pub struct NoopHooks;
@@ -147,13 +176,20 @@ impl XengineControl for ControlService {
         _: Request<GetStatusRequest>,
     ) -> Result<Response<StatusReply>, Status> {
         let state = self.state.read().await;
+        let runtime = self.hooks.runtime_status();
         Ok(Response::new(StatusReply {
-            state: state.state as i32,
+            state: runtime.engine_state.unwrap_or(state.state) as i32,
             observation_id: state.observation_id.clone(),
             config_version: state.config_version.clone(),
-            accepted_packets: state.accepted_packets,
-            completed_integrations: state.completed_integrations,
-            last_error: state.last_error.clone(),
+            accepted_packets: runtime.accepted_packets.unwrap_or(state.accepted_packets),
+            completed_integrations: runtime.completed_integrations.unwrap_or(state.completed_integrations),
+            last_error: if runtime.runtime_error.is_empty(){state.last_error.clone()}else{runtime.runtime_error},
+            logical_input_count: runtime.logical_input_count,
+            owned_blocks: runtime.owned_blocks,
+            channels_per_block: runtime.channels_per_block,
+            stream_contract_json: runtime.stream_contract_json,
+            locked_epoch_sample0: runtime.locked_epoch_sample0,
+            sync_generation: runtime.sync_generation,
         }))
     }
 }
@@ -162,15 +198,34 @@ fn validate_start(x: &StartObservationRequest) -> std::result::Result<(), String
     if x.observation_id.trim().is_empty() || x.config_version.trim().is_empty() {
         return Err("observation_id and config_version are required".into());
     }
-    if x.sample0_stride_raw == 0
-        || x.integration_frames == 0
-        || x.frequency_average == 0
-        || 256 % x.frequency_average != 0
-    {
+    if x.sample0_stride_raw == 0 || x.integration_frames == 0 || x.frequency_average == 0 {
         return Err("invalid stride/integration/frequency average".into());
     }
-    if x.active_board_ids.is_empty() || x.input_map.len() != x.active_board_ids.len() * 8 {
-        return Err("active board/input map mismatch".into());
+    let boards: BTreeSet<_> = x.active_board_ids.iter().copied().collect();
+    if boards.is_empty() || boards.len() != x.active_board_ids.len() {
+        return Err("active board IDs must be non-empty and unique".into());
+    }
+    if !(2..=256).contains(&x.input_map.len()) {
+        return Err("input_map must contain 2..=256 logical inputs".into());
+    }
+    let globals: BTreeSet<_> = x.input_map.iter().map(|item| item.global_input).collect();
+    if globals.len() != x.input_map.len() || globals.iter().copied().ne(0..x.input_map.len() as u32)
+    {
+        return Err("global inputs must be unique and contiguous from zero".into());
+    }
+    let mut physical = BTreeSet::new();
+    let mut used_boards = BTreeSet::new();
+    for item in &x.input_map {
+        if !boards.contains(&item.board_id) {
+            return Err("input_map references an inactive board".into());
+        }
+        if !physical.insert((item.board_id, item.board_input)) {
+            return Err("physical board inputs must be unique".into());
+        }
+        used_boards.insert(item.board_id);
+    }
+    if used_boards != boards {
+        return Err("every active board must contribute at least one input".into());
     }
     Ok(())
 }
@@ -199,6 +254,7 @@ pub struct Metrics {
     pub late_packets: IntCounter,
     pub assembly_queue_depth: IntGauge,
     pub assembly_queue_high_water: IntGauge,
+    pub assembler_timeouts: IntGauge,
     pub packet_mmap_drops: IntGauge,
     pub packet_mmap_freeze_queue: IntGauge,
     pub sequence_gaps: IntCounter,
@@ -215,6 +271,13 @@ pub struct Metrics {
     pub mpi_collective_mode: IntGauge,
     pub hdf5_window_slot: IntGauge,
     pub hdf5_throughput_mib_s_x1000: IntGauge,
+    pub logical_input_count: IntGauge,
+    pub frequency_block_start: IntGauge,
+    pub frequency_block_count: IntGauge,
+    pub channels_per_block: IntGauge,
+    pub stream_protocol_version: IntGauge,
+    pub locked_epoch_sample0: IntGauge,
+    pub sync_generation: IntGauge,
 }
 impl Metrics {
     pub fn new() -> Result<Self> {
@@ -230,7 +293,7 @@ impl Metrics {
             accepted_packets: metric!(
                 IntCounter,
                 "xengine_packets_accepted_total",
-                "Accepted strict T510 Stage 27j SPEC packets"
+                "Accepted strict T510 Stage 32 v3 SPEC packets"
             ),
             invalid_packets: metric!(
                 IntCounter,
@@ -252,6 +315,11 @@ impl Metrics {
                 IntGauge,
                 "xengine_assembly_queue_high_water",
                 "Assembler-to-GPU queue high-water mark"
+            ),
+            assembler_timeouts: metric!(
+                IntGauge,
+                "xengine_assembler_timeouts_total",
+                "Spectra committed after an assembler timeout"
             ),
             packet_mmap_drops: metric!(
                 IntGauge,
@@ -317,6 +385,41 @@ impl Metrics {
                 "xengine_hdf5_throughput_mib_s_x1000",
                 "Latest HDF5 payload throughput in MiB/s multiplied by 1000"
             ),
+            logical_input_count: metric!(
+                IntGauge,
+                "xengine_logical_input_count",
+                "Logical input count frozen for the observation"
+            ),
+            frequency_block_start: metric!(
+                IntGauge,
+                "xengine_frequency_block_start",
+                "First frequency block owned by this rank"
+            ),
+            frequency_block_count: metric!(
+                IntGauge,
+                "xengine_frequency_block_count",
+                "Frequency block count owned by this rank"
+            ),
+            channels_per_block: metric!(
+                IntGauge,
+                "xengine_channels_per_block",
+                "Channels in each UDP frequency block"
+            ),
+            stream_protocol_version: metric!(
+                IntGauge,
+                "xengine_stream_protocol_version",
+                "Locked T510 protocol version"
+            ),
+            locked_epoch_sample0: metric!(
+                IntGauge,
+                "xengine_locked_epoch_sample0",
+                "Locked local observation epoch sample0"
+            ),
+            sync_generation: metric!(
+                IntGauge,
+                "xengine_sync_generation",
+                "Locked Stage 32 synchronization generation"
+            ),
             registry,
         })
     }
@@ -348,9 +451,9 @@ mod tests {
         let request = StartObservationRequest {
             observation_id: "obs".into(),
             config_version: "v1".into(),
-            epoch_sample0: 0,
+            epoch_sample0: None,
             sample0_stride_raw: 8192,
-            integration_frames: 30000,
+            integration_frames: 78125,
             frequency_average: 1,
             active_board_ids: vec![0],
             input_map: (0..8)

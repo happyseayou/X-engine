@@ -156,6 +156,23 @@ impl PacketMmapRx {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        self.receive_batch_inner(&mut on_packet, true)
+    }
+
+    /// Consume only blocks already owned by userspace. Unlike
+    /// [`Self::receive_batch`], this never polls for the next packet, so a zero
+    /// return proves that the reader has caught up to the current ring tail.
+    pub fn drain_available<F>(&mut self, mut on_packet: F) -> Result<usize>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        self.receive_batch_inner(&mut on_packet, false)
+    }
+
+    fn receive_batch_inner<F>(&mut self, on_packet: &mut F, poll_when_empty: bool) -> Result<usize>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
         let mut packets = 0usize;
         loop {
             let block = unsafe {
@@ -165,7 +182,7 @@ impl PacketMmapRx {
             };
             let status = unsafe { ptr::read_volatile(&(*block).header.block_status) };
             if status & TP_STATUS_USER == 0 {
-                if packets == 0 && self.poll_readable()? {
+                if poll_when_empty && packets == 0 && self.poll_readable()? {
                     continue;
                 }
                 break;

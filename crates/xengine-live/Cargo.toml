@@ -1,0 +1,31 @@
+[package]
+name = "xengine-live"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["cuda"]
+cuda = ["xengine-gpu/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+crossbeam-channel.workspace = true
+hdf5.workspace = true
+hex.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+xengine-core = { path = "../xengine-core" }
+xengine-protocol = { path = "../xengine-protocol" }
+xengine-gpu = { path = "../xengine-gpu", default-features = false }
+xengine-xdp = { path = "../xengine-xdp" }
+xengine-control = { path = "../xengine-control" }

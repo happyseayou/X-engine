@@ -10,3 +10,5 @@
 *.a
 .idea/
 .vscode/
+__pycache__/
+/tests/node_modules/

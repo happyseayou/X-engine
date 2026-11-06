@@ -8,7 +8,7 @@ license.workspace = true
 crossbeam-channel.workspace = true
 num-complex.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 xengine-config = { path = "../xengine-config" }
 xengine-protocol = { path = "../xengine-protocol" }
-

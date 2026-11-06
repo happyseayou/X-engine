@@ -12,6 +12,8 @@ extern "C" {
         ifindex: i32,
         blocks: *const u16,
         block_count: usize,
+        destination_base_port: u16,
+        total_blocks: u16,
         error: *mut c_char,
         error_capacity: usize,
     ) -> *mut c_void;
@@ -33,7 +35,13 @@ unsafe impl Send for XdpProgram {}
 impl XdpProgram {
     /// Loads with UPDATE_IF_NOEXIST, so an existing management-interface XDP
     /// program is never replaced.
-    pub fn load(object: impl AsRef<Path>, interface: &str, blocks: &[u16]) -> Result<Self> {
+    pub fn load(
+        object: impl AsRef<Path>,
+        interface: &str,
+        blocks: &[u16],
+        destination_base_port: u16,
+        total_blocks: u16,
+    ) -> Result<Self> {
         let object = CString::new(object.as_ref().as_os_str().as_encoded_bytes())
             .context("BPF object path contains NUL")?;
         let interface = CString::new(interface).context("interface contains NUL")?;
@@ -48,6 +56,8 @@ impl XdpProgram {
                 ifindex as i32,
                 blocks.as_ptr(),
                 blocks.len(),
+                destination_base_port,
+                total_blocks,
                 error.as_mut_ptr().cast(),
                 error.len(),
             )

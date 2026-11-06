@@ -1,0 +1,46 @@
+schema_version: 3
+instance_id: spark-426d
+interface: enp1s0f0np0
+bind_ip: 10.0.1.16
+owned_blocks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+active_boards: [0]
+rx_queues: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+cpu_affinity: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+transport:
+  backend: af-xdp
+  worker_count: 16
+  realtime_priority: null
+  fanout_group: 1060
+  ring_mb: 4096
+  block_mb: 4
+  frame_kb: 16
+  batch_size: 1024
+  integration_deadline_ms: 100
+xdp:
+  mode: copy
+  frame_size: 4096
+  umem_frames: 65536
+  ring_size: 65536
+  require_multi_buffer_segments: 3
+assembly:
+  reorder_depth_frames: 131072
+  timeout_ms: 5
+  gpu_batch_frames: 78125
+  queue_capacity: 2097152
+gpu:
+  device: 0
+  enabled: true
+  worker_count: 2
+  context_count: 2
+  verify_first_batch_frames: 32
+  phase_table_path: null
+  coordinator_cpu: 0
+  worker_cpu_affinity: [18, 19]
+output:
+  enabled: false
+  directory: /home/astrolab/xengine-runtime/stage4
+  writer_queue_capacity: 8
+control:
+  grpc_listen: "0.0.0.0:50051"
+  metrics_listen: "0.0.0.0:9100"
+  telemetry_listen: "0.0.0.0:50052"

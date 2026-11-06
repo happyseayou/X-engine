@@ -26,11 +26,16 @@ use xengine_control::telemetry_proto::{
     telemetry_service_client::TelemetryServiceClient, Baseline, SelectionRequest, SubscribeRequest,
     TelemetryFrame,
 };
+mod current;
 
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
-    config: PathBuf,
+    config: Option<PathBuf>,
+    #[arg(long)]
+    current_backend: Option<String>,
+    #[arg(long, default_value="0.0.0.0:8080")]
+    listen: String,
     #[arg(long)]
     validate_config: bool,
 }
@@ -38,17 +43,21 @@ struct Args {
 struct AppState {
     inner: Arc<RwLock<MonitorState>>,
     selection: broadcast::Sender<Selection>,
+    refresh_hz: usize,
+    history_seconds: usize,
 }
 struct MonitorState {
     frames: VecDeque<Merged>,
     max_frames: usize,
-    rank_status: [RankStatus; 2],
+    rank_status: Vec<RankStatus>,
     pending: HashMap<u64, Pending>,
     bins: usize,
+    total_channels: usize,
+    channels_per_block: usize,
 }
 struct Pending {
     first_seen: Instant,
-    ranks: [Option<TelemetryFrame>; 2],
+    ranks: Vec<Option<TelemetryFrame>>,
 }
 #[derive(Default, Clone, Serialize)]
 struct RankStatus {
@@ -94,7 +103,7 @@ struct Selection {
 }
 #[derive(Serialize)]
 struct StatusResponse {
-    ranks: [RankStatus; 2],
+    ranks: Vec<RankStatus>,
     history_frames: usize,
     latest_window: Option<u64>,
 }
@@ -117,7 +126,8 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
-    let config: ClusterConfig = load_yaml(&args.config)?;
+    if let Some(backend) = args.current_backend { return current::run(backend,args.listen).await; }
+    let config: ClusterConfig = load_yaml(args.config.as_ref().ok_or_else(||anyhow::anyhow!("--config or --current-backend required"))?)?;
     config.validate()?;
     if args.validate_config {
         println!(
@@ -134,11 +144,15 @@ async fn main() -> Result<()> {
         inner: Arc::new(RwLock::new(MonitorState {
             frames: VecDeque::new(),
             max_frames: config.monitor.history_seconds * config.monitor.refresh_hz,
-            rank_status: Default::default(),
+            rank_status: vec![RankStatus::default(); config.ranks.len()],
             pending: HashMap::new(),
             bins: config.monitor.output_bins,
+            total_channels: usize::from(config.stream.nchan),
+            channels_per_block: usize::from(config.stream.channels_per_block),
         })),
         selection,
+        refresh_hz: config.monitor.refresh_hz,
+        history_seconds: config.monitor.history_seconds,
     };
     for rank in &config.ranks {
         tokio::spawn(subscribe_rank(
@@ -233,10 +247,11 @@ fn ingest_frame(state: &AppState, rank: usize, frame: TelemetryFrame) {
         overwritten: frame.overwritten_frames,
         metrics: metric_status,
     };
+    let rank_count = s.rank_status.len();
     let complete = {
         let pending = s.pending.entry(id).or_insert_with(|| Pending {
             first_seen: Instant::now(),
-            ranks: [None, None],
+            ranks: vec![None; rank_count],
         });
         pending.ranks[rank] = Some(frame);
         pending.ranks.iter().all(Option::is_some)
@@ -267,11 +282,21 @@ fn flush_expired(state: &AppState, timeout: Duration) {
 }
 fn commit(s: &mut MonitorState, p: Pending) {
     let bins = s.bins;
-    let input_count = 32;
-    let mut auto = vec![vec![f32::NAN; bins]; input_count];
+    let input_count = p
+        .ranks
+        .iter()
+        .filter_map(Option::as_ref)
+        .map(|frame| frame.input_count as usize)
+        .max()
+        .unwrap_or(0);
+    if input_count == 0 {
+        return;
+    }
+    let mut auto_full = vec![vec![f32::NAN; s.total_channels]; input_count];
+    let mut count_full = vec![vec![0u32; s.total_channels]; input_count];
     let mut baseline_pairs = Vec::new();
-    let mut real = Vec::<Vec<f32>>::new();
-    let mut imag = Vec::<Vec<f32>>::new();
+    let mut real_full = Vec::<Vec<f32>>::new();
+    let mut imag_full = Vec::<Vec<f32>>::new();
     let mut missing = Vec::new();
     let mut window = 0;
     let mut sample0 = 0;
@@ -282,20 +307,22 @@ fn commit(s: &mut MonitorState, p: Pending) {
         };
         window = f.window_id;
         sample0 = f.sample0_start;
-        let local_bins = bins / 2;
         let channel_count = f.channel_count as usize;
-        if channel_count == 0
+        let channel_start = f.block_start as usize * s.channels_per_block;
+        if f.input_count as usize != input_count
+            || channel_count == 0
+            || channel_start + channel_count > s.total_channels
             || f.auto_power.len() < input_count * channel_count
             || f.valid_count.len() < input_count * channel_count
         {
             missing.push(rank as u32);
             continue;
         }
-        for (input, input_auto) in auto.iter_mut().enumerate().take(input_count) {
+        for input in 0..input_count {
             let src = &f.auto_power[input * channel_count..(input + 1) * channel_count];
             let counts = &f.valid_count[input * channel_count..(input + 1) * channel_count];
-            let down = downsample_weighted(src, counts, local_bins);
-            input_auto[rank * local_bins..(rank + 1) * local_bins].copy_from_slice(&down);
+            auto_full[input][channel_start..channel_start + channel_count].copy_from_slice(src);
+            count_full[input][channel_start..channel_start + channel_count].copy_from_slice(counts);
         }
         if baseline_pairs.is_empty() {
             baseline_pairs = f
@@ -303,27 +330,34 @@ fn commit(s: &mut MonitorState, p: Pending) {
                 .iter()
                 .map(|b| (b.input_i as u16, b.input_j as u16))
                 .collect();
-            real = vec![vec![f32::NAN; bins]; baseline_pairs.len()];
-            imag = real.clone();
+            real_full = vec![vec![f32::NAN; s.total_channels]; baseline_pairs.len()];
+            imag_full = real_full.clone();
         }
-        for b in 0..real.len().min(f.baselines.len()) {
+        for b in 0..real_full.len().min(f.baselines.len()) {
             if f.baseline_real.len() < (b + 1) * channel_count
                 || f.baseline_imag.len() < (b + 1) * channel_count
             {
                 break;
             }
-            let a = downsample(
-                &f.baseline_real[b * channel_count..(b + 1) * channel_count],
-                local_bins,
-            );
-            let c = downsample(
-                &f.baseline_imag[b * channel_count..(b + 1) * channel_count],
-                local_bins,
-            );
-            real[b][rank * local_bins..(rank + 1) * local_bins].copy_from_slice(&a);
-            imag[b][rank * local_bins..(rank + 1) * local_bins].copy_from_slice(&c);
+            real_full[b][channel_start..channel_start + channel_count]
+                .copy_from_slice(&f.baseline_real[b * channel_count..(b + 1) * channel_count]);
+            imag_full[b][channel_start..channel_start + channel_count]
+                .copy_from_slice(&f.baseline_imag[b * channel_count..(b + 1) * channel_count]);
         }
     }
+    let auto = auto_full
+        .iter()
+        .zip(&count_full)
+        .map(|(values, counts)| downsample_weighted(values, counts, bins))
+        .collect();
+    let real = real_full
+        .iter()
+        .map(|values| downsample(values, bins))
+        .collect();
+    let imag = imag_full
+        .iter()
+        .map(|values| downsample(values, bins))
+        .collect();
     s.frames.push_back(Merged {
         window_id: window,
         sample0_start: sample0,
@@ -389,10 +423,18 @@ async fn api_status(State(state): State<AppState>) -> Json<StatusResponse> {
         latest_window: s.frames.back().map(|x| x.window_id),
     })
 }
-async fn api_config() -> Json<serde_json::Value> {
-    Json(
-        serde_json::json!({"refresh_hz":10,"history_seconds":60,"bins":1024,"inputs":32,"max_baselines":8}),
-    )
+async fn api_config(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let s = state.inner.read();
+    let inputs = s.frames.back().map_or(0, |frame| frame.auto_power.len());
+    Json(serde_json::json!({
+        "refresh_hz": state.refresh_hz,
+        "history_seconds": state.history_seconds,
+        "bins": s.bins,
+        "inputs": inputs,
+        "ranks": s.rank_status.len(),
+        "channels": s.total_channels,
+        "max_baselines": 8
+    }))
 }
 async fn api_snapshot(State(state): State<AppState>) -> impl IntoResponse {
     match build_snapshot(&state, 0, &[]) {
@@ -411,12 +453,15 @@ async fn websocket(socket: WebSocket, state: AppState) {
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
-        tokio::select! {msg=recv.next()=>match msg{Some(Ok(Message::Text(x)))=>if let Ok(new)=serde_json::from_str::<Selection>(&x){if new.input<32&&new.baselines.len()<=8{selection=new;let _=state.selection.send(selection.clone());}},Some(Ok(Message::Close(_)))|None=>break,_=>{}},_=tick.tick()=>if let Some(snapshot)=build_snapshot(&state,selection.input,&selection.baselines){if send.send(Message::Text(serde_json::to_string(&snapshot).unwrap().into())).await.is_err(){break}}}
+        tokio::select! {msg=recv.next()=>match msg{Some(Ok(Message::Text(x)))=>if let Ok(new)=serde_json::from_str::<Selection>(&x){let input_count=state.inner.read().frames.back().map_or(0,|frame|frame.auto_power.len());if new.input<input_count&&new.baselines.len()<=8&&new.baselines.iter().all(|&(a,b)|usize::from(a)<input_count&&usize::from(b)<input_count){selection=new;let _=state.selection.send(selection.clone());}},Some(Ok(Message::Close(_)))|None=>break,_=>{}},_=tick.tick()=>if let Some(snapshot)=build_snapshot(&state,selection.input,&selection.baselines){if send.send(Message::Text(serde_json::to_string(&snapshot).unwrap().into())).await.is_err(){break}}}
     }
 }
 fn build_snapshot(state: &AppState, input: usize, requested: &[(u16, u16)]) -> Option<Snapshot> {
     let s = state.inner.read();
     let latest = s.frames.back()?.clone();
+    if input >= latest.auto_power.len() {
+        return None;
+    }
     let waterfall = s
         .frames
         .iter()

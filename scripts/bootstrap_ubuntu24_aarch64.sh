@@ -3,9 +3,9 @@ set -euo pipefail
 
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential clang llvm cmake ninja-build pkg-config curl ca-certificates \
+  build-essential clang llvm cmake ninja-build pkg-config curl ca-certificates ripgrep \
   libelf-dev libbpf-dev zlib1g-dev linux-tools-common \
-  openmpi-bin libopenmpi-dev libhdf5-openmpi-dev hdf5-tools
+  openmpi-bin libopenmpi-dev libhdf5-openmpi-dev hdf5-tools protobuf-compiler
 
 if ! h5pcc -showconfig | grep -q 'Parallel HDF5: yes'; then
   echo "error: h5pcc does not select a parallel HDF5 build" >&2

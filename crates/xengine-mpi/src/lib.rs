@@ -195,6 +195,7 @@ pub struct ParallelWindowSpec<'a> {
     pub observation_id: &'a str,
     pub window_id: u64,
     pub ntime: u64,
+    pub total_blocks: usize,
     pub nchan: usize,
     pub baseline_pairs: &'a [(u16, u16)],
     pub metadata: &'a serde_json::Value,
@@ -229,7 +230,7 @@ impl ParallelWindowWriter {
                 xmpi_writer_open(
                     cpath.as_ptr(),
                     spec.ntime,
-                    16,
+                    spec.total_blocks as u64,
                     spec.nchan as u64,
                     spec.baseline_pairs.len() as u64,
                     flat.as_ptr(),

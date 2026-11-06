@@ -1,0 +1,208 @@
+//! Independent readback of committed native integer products and 1 s merges.
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+pub fn run(root: &Path) -> Result<Value> {
+    let result: Value = serde_json::from_slice(&fs::read(root.join("result.json"))?)?;
+    if result["complete"] != true {
+        bail!("experiment did not complete: {result}")
+    }
+    let metadata_manifest: serde_json::Map<String, Value> =
+        serde_json::from_slice(&fs::read(root.join("metadata-manifest.json"))?)?;
+    for (name, digest) in &metadata_manifest {
+        if name.contains('/') || name.contains("..") {
+            bail!("invalid metadata manifest path")
+        }
+        let mut file = fs::File::open(root.join(name))?;
+        let mut sha = Sha256::new();
+        std::io::copy(&mut file, &mut sha)?;
+        if hex::encode(sha.finalize()) != digest.as_str().unwrap_or("") {
+            bail!("metadata SHA mismatch: {name}")
+        }
+    }
+    for name in [
+        "settings.json",
+        "events.jsonl",
+        "points.jsonl",
+        "points.csv",
+        "manifest.jsonl",
+    ] {
+        if !metadata_manifest.contains_key(name) {
+            bail!("missing metadata integrity entry: {name}")
+        }
+    }
+    let formal = result["mode"] == "formal";
+    let settings: Value = serde_json::from_slice(&fs::read(root.join("settings.json"))?)?;
+    let epoch = settings["epoch_sample0"]
+        .as_str()
+        .context("missing data epoch")?
+        .parse::<u64>()?;
+    let stride = settings["sample0_stride_raw"]
+        .as_u64()
+        .context("missing spectrum stride")?;
+    let pairs = xengine_core::current::pair_list();
+    let mut locked_model = None;
+    let selected_bin = settings
+        .pointer("/selection/bins/0")
+        .and_then(Value::as_u64)
+        .unwrap_or(256) as usize;
+    if selected_bin >= 4096 {
+        bail!("invalid selected bin")
+    }
+    let mut last_phase = [None; 36];
+    let mut unwrapped = [0f64; 36];
+    let mut phase_min = [0f64; 36];
+    let mut phase_max = [0f64; 36];
+    let mut power_min = [f64::INFINITY; 8];
+    let mut power_max = [f64::NEG_INFINITY; 8];
+    let mut files = 0u64;
+    let mut native = 0u64;
+    let mut seconds = 0u64;
+    let mut end = None;
+    let requested_start = result["start_sample0"]
+        .as_str()
+        .context("missing record start")?
+        .parse::<u64>()?;
+    let mut valid_frames = 0u64;
+    for line in fs::read_to_string(root.join("manifest.jsonl"))?.lines() {
+        let m: Value = serde_json::from_str(line)?;
+        let name = m["file"].as_str().context("manifest filename")?;
+        if name.contains('/') || !name.starts_with("products-") {
+            bail!("invalid manifest path")
+        }
+        let path = root.join(name);
+        let mut input = fs::File::open(&path)?;
+        let mut sha = Sha256::new();
+        std::io::copy(&mut input, &mut sha)?;
+        if hex::encode(sha.finalize()) != m["sha256"].as_str().unwrap_or("") {
+            bail!("SHA mismatch: {name}")
+        }
+        let f = hdf5::File::open(&path)?;
+        let ds = f.dataset("native/sum_i64")?;
+        let shape = ds.shape();
+        if shape.len() != 4 || shape[1..] != [4096, 36, 2] {
+            bail!("invalid native dimensions")
+        };
+        let n = shape[0];
+        let cells = 4096 * 36;
+        let sums = ds.read_raw::<i64>()?;
+        let counts = f.dataset("native/n_valid")?.read_raw::<u64>()?;
+        if counts.len() != n * cells {
+            bail!("valid count dimensions")
+        }
+        let read = |key: &str| -> Result<Vec<u64>> {
+            Ok(f.dataset(&format!("native/{key}"))?.read_raw::<u64>()?)
+        };
+        let starts = read("sample0_start")?;
+        let ends = read("sample0_end")?;
+        let models = read("correction_id")?;
+        let tags = read("model_tag")?;
+        let crcs = read("configuration_crc32")?;
+        let effective = read("effective_sample0")?;
+        let flags = read("flags")?;
+        let invalid = read("invalid_frames")?;
+        for t in 0..n {
+            let identity = (models[t], tags[t], crcs[t], effective[t]);
+            if formal && locked_model.is_some_and(|m| m != identity) {
+                bail!("formal model identity changed")
+            }
+            locked_model = Some(identity);
+            if formal && end.is_none() && starts[t] != requested_start {
+                bail!("formal recording skipped its requested start")
+            }
+            if ends[t] <= starts[t] || end.is_some_and(|e| starts[t] != e) {
+                bail!("product data-time discontinuity")
+            };
+            end = Some(ends[t]);
+            let expected =
+                (ends[t] - epoch).div_ceil(stride) - (starts[t] - epoch).div_ceil(stride);
+            if formal
+                && (flags[t] != 0
+                    || invalid[t] != 0
+                    || counts[t * cells..(t + 1) * cells]
+                        .iter()
+                        .any(|&v| v != expected))
+            {
+                bail!("formal native quality/count mismatch")
+            };
+            valid_frames += counts[t * cells];
+            for (k, &(a, b)) in pairs.iter().enumerate() {
+                let cell = t * cells + selected_bin * 36 + k;
+                if counts[cell] == 0 {
+                    continue;
+                }
+                let re = sums[cell * 2] as f64 / counts[cell] as f64;
+                let im = sums[cell * 2 + 1] as f64 / counts[cell] as f64;
+                let phase = im.atan2(re).to_degrees();
+                if let Some(previous) = last_phase[k] {
+                    unwrapped[k] += xengine_core::current::wrap(phase - previous);
+                }
+                last_phase[k] = Some(phase);
+                phase_min[k] = phase_min[k].min(unwrapped[k]);
+                phase_max[k] = phase_max[k].max(unwrapped[k]);
+                if a == b && re > 0. {
+                    let db = 10. * re.log10();
+                    power_min[a] = power_min[a].min(db);
+                    power_max[a] = power_max[a].max(db);
+                }
+            }
+            for bin in 0..4096 {
+                for &(a, b) in &pairs {
+                    let k = t * cells + bin * 36 + xengine_core::current::pair_index(a, b);
+                    let re = i128::from(sums[k * 2]);
+                    let im = i128::from(sums[k * 2 + 1]);
+                    let aa = t * cells + bin * 36 + xengine_core::current::pair_index(a, a);
+                    let bb = t * cells + bin * 36 + xengine_core::current::pair_index(b, b);
+                    if a == b && (im != 0 || re < 0) {
+                        bail!("auto power is not real/nonnegative")
+                    };
+                    if re * re + im * im > i128::from(sums[aa * 2]) * i128::from(sums[bb * 2]) {
+                        bail!("Cauchy-Schwarz violation")
+                    }
+                }
+            }
+        }
+        if f.link_exists("one_second") {
+            if n != 10 || models.iter().any(|&v| v != models[0]) {
+                bail!("mixed/incomplete native rows advertised as a second")
+            }
+            let merged = f.dataset("one_second/sum_i64")?.read_raw::<i64>()?;
+            let weights = f.dataset("one_second/n_valid")?.read_raw::<u64>()?;
+            if merged.len() != cells * 2 || weights.len() != cells {
+                bail!("second dimensions")
+            }
+            for k in 0..cells {
+                let r = (0..10).map(|t| sums[(t * cells + k) * 2]).sum::<i64>();
+                let im = (0..10).map(|t| sums[(t * cells + k) * 2 + 1]).sum::<i64>();
+                let count = (0..10).map(|t| counts[t * cells + k]).sum::<u64>();
+                if merged[k * 2] != r || merged[k * 2 + 1] != im || weights[k] != count {
+                    bail!("100 ms -> 1 s integer merge mismatch")
+                }
+            }
+            seconds += 1;
+        } else if formal {
+            bail!("formal file lacks complete 1 s product")
+        }
+        native += n as u64;
+        files += 1;
+    }
+    if files != result["files"].as_u64().unwrap_or(0)
+        || native != result["rows"].as_u64().unwrap_or(0)
+    {
+        bail!("result/manifest row or file count mismatch")
+    }
+    let expected_end = result["end_sample0"]
+        .as_str()
+        .context("missing record end")?
+        .parse::<u64>()?;
+    if files == 0 {
+        bail!("no committed scientific products")
+    }
+    if formal && end != Some(expected_end) {
+        bail!("formal record did not reach requested end")
+    }
+    Ok(
+        json!({"status":"PASS","files":files,"native_products":native,"complete_seconds":seconds,"valid_spectra":valid_frames,"checks":["manifest_sha256","integer_types_shapes","data_time","valid_counts","auto_real_nonnegative","cauchy_schwarz","exact_100ms_to_1s_merge"],"raw_iq_oracle":"performed separately by GPU startup and offline gate","drift":{"bin":selected_bin,"direction":"Xi*conj(Xj)","pairs":pairs,"unwrapped_phase_change_deg":unwrapped.as_slice(),"unwrapped_phase_span_deg":phase_min.iter().zip(phase_max).map(|(lo,hi)|hi-lo).collect::<Vec<_>>(),"power_span_db":power_min.iter().zip(power_max).map(|(lo,hi)|if lo.is_finite(){Some(hi-lo)}else{None}).collect::<Vec<_>>() }}),
+    )
+}

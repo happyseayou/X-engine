@@ -9,6 +9,12 @@ mod runtime;
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
+    current_config: Option<PathBuf>,
+    #[arg(long)]
+    current_gpu_check: bool,
+    #[arg(long)]
+    current_review: Option<PathBuf>,
+    #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
     cluster_config: Option<PathBuf>,
@@ -24,6 +30,11 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
+    if let Some(path) = args.current_review { return xengine_live::review(&path); }
+    if args.current_gpu_check { return xengine_live::gpu_check(); }
+    if let Some(path) = args.current_config {
+        return xengine_live::run(&path, args.validate_config || args.dry_run).await;
+    }
     if args.validate_config || args.dry_run {
         if let Some(path) = args.cluster_config.as_ref() {
             let cluster: ClusterConfig = load_yaml(path)?;
@@ -38,12 +49,28 @@ async fn main() -> Result<()> {
                         rank.node_config.display()
                     )
                 }
+                if node
+                    .owned_blocks
+                    .iter()
+                    .any(|&block| block >= cluster.stream.block_count)
+                {
+                    bail!(
+                        "rank {} owns a block outside the stream contract",
+                        rank.rank
+                    )
+                }
             }
             println!(
-                "valid Stage 2/3 cluster: two ranks, MPI interface {}, output {}",
+                "valid Stage 32 cluster: {} rank(s), {} frequency blocks, \
+                 spec_sample_rate_hz={}, spectrum_rate_hz={:.1}, MPI interface {}, output {}",
+                cluster.world_size,
+                cluster.stream.block_count,
+                cluster.stream.spec_sample_rate_hz,
+                cluster.spectrum_rate_hz,
                 cluster.mpi_interface,
                 cluster.output_directory.display()
             );
+            println!("Stage 32 HDF5 output disabled on every configured rank");
         } else if let Some(path) = args.config.as_ref() {
             let node: NodeConfig = load_yaml(path)?;
             node.validate()?;
@@ -98,13 +125,12 @@ async fn main() -> Result<()> {
     mpi.barrier_io()?;
 
     let metrics = Metrics::new()?;
-    let input_count = node.active_boards.len() * 8;
     let telemetry = TelemetryHub::new(
         mpi.rank() as u32,
         hostname.clone(),
         node.owned_blocks.iter().map(|&x| x as u32).collect(),
-        (node.owned_blocks.len() * 256) as u32,
-        input_count as u32,
+        (node.owned_blocks.len() * usize::from(cluster.stream.channels_per_block)) as u32,
+        0,
     );
     let local = Arc::new(runtime::EngineHooks::new(
         node.clone(),
@@ -114,6 +140,14 @@ async fn main() -> Result<()> {
         telemetry.clone(),
         mpi.rank() as u32,
         hostname.clone(),
+        cluster.stream.clone(),
+        cluster.window_spectra,
+        cluster.spectrum_rate_hz,
+        cluster
+            .ranks
+            .iter()
+            .map(|rank| (rank.rank, rank.blocks.clone()))
+            .collect(),
     ));
     let metrics_addr = node
         .control

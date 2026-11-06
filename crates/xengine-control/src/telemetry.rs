@@ -21,7 +21,7 @@ use tonic::{Request, Response, Status};
 pub struct TelemetryHub {
     sender: watch::Sender<TelemetryFrame>,
     selection: Arc<RwLock<Vec<(u16, u16)>>>,
-    config: TelemetryConfigReply,
+    config: Arc<RwLock<TelemetryConfigReply>>,
     overwritten: Arc<AtomicU64>,
 }
 impl TelemetryHub {
@@ -30,7 +30,7 @@ impl TelemetryHub {
         Self {
             sender,
             selection: Arc::new(RwLock::new(Vec::new())),
-            config: TelemetryConfigReply {
+            config: Arc::new(RwLock::new(TelemetryConfigReply {
                 rank,
                 hostname,
                 blocks,
@@ -38,7 +38,7 @@ impl TelemetryHub {
                 input_count: inputs,
                 refresh_hz: 10,
                 window_spectra: 3000,
-            },
+            })),
             overwritten: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -54,6 +54,12 @@ impl TelemetryHub {
     }
     pub fn overwritten(&self) -> u64 {
         self.overwritten.load(Ordering::Relaxed)
+    }
+    pub fn configure(&self, channels: u32, inputs: u32) {
+        let mut config = self.config.write();
+        config.channel_count = channels;
+        config.input_count = inputs;
+        self.selection.write().clear();
     }
 }
 
@@ -83,7 +89,8 @@ impl TelemetryService for TelemetryHub {
         }
         let mut out = Vec::with_capacity(value.baselines.len());
         for Baseline { input_i, input_j } in value.baselines {
-            if input_i >= self.config.input_count || input_j >= self.config.input_count {
+            let input_count = self.config.read().input_count;
+            if input_i >= input_count || input_j >= input_count {
                 return Ok(Response::new(SelectionReply {
                     accepted: false,
                     error: "input outside configured range".into(),
@@ -101,7 +108,7 @@ impl TelemetryService for TelemetryHub {
         &self,
         _: Request<TelemetryConfigRequest>,
     ) -> std::result::Result<Response<TelemetryConfigReply>, Status> {
-        Ok(Response::new(self.config.clone()))
+        Ok(Response::new(self.config.read().clone()))
     }
 }
 pub async fn serve(address: SocketAddr, hub: TelemetryHub) -> Result<()> {
@@ -118,7 +125,7 @@ mod tests {
     #[tokio::test]
     async fn watch_stream_is_latest_only_and_selection_is_bounded() {
         let hub = TelemetryHub::new(0, "spark-1".into(), (0..8).collect(), 2048, 32);
-        assert_eq!(hub.config.window_spectra, 3000);
+        assert_eq!(hub.config.read().window_spectra, 3000);
         let mut stream = hub
             .subscribe_telemetry(Request::new(SubscribeRequest {
                 client_id: "test".into(),

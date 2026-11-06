@@ -1,0 +1,49 @@
+schema_version: 3
+interface: lo
+source_ip: 127.0.0.1
+source_mac: "02:00:00:00:32:01"
+destination_ip: 127.0.0.1
+destination_mac: "02:00:00:00:32:02"
+blocks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+board_ids: [0, 1, 2, 3]
+tx_queues: [0]
+cpu_affinity: []
+transport:
+  backend: packet-mmap
+  worker_count: 1
+  realtime_priority: null
+  fanout_group: 803
+  ring_mb: 64
+  block_mb: 4
+  frame_kb: 16
+  batch_size: 1024
+  integration_deadline_ms: 100
+t510:
+  epoch_sample0: 0
+  epoch_tai_seconds: 1784000000
+  sync_generation: 32320001
+  sync_observation_tag: 2
+  signal_chain_tag: 1513226242
+  schedule_tag: 2
+  mts_result_id: 1
+  scale_id: 0
+  fft_shift: 0
+  spec_sample_rate_hz: 320000000
+  sample0_stride_raw: 4096
+xdp:
+  mode: copy
+  frame_size: 4096
+  umem_frames: 4096
+  ring_size: 2048
+  require_multi_buffer_segments: 3
+pattern:
+  kind: counter
+pacing:
+  spectrum_rate_hz: 78125.0
+  rate_scale: 0.001
+  burst_packets: 64
+  ramp_seconds: 0
+  full_rate: false
+  start_unix_ns: null
+  spectra_limit: 16
+impairments: {}

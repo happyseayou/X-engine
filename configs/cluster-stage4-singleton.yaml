@@ -1,0 +1,29 @@
+schema_version: 5
+world_size: 1
+stream:
+  protocol_version: 3
+  nchan: 4096
+  block_count: 16
+  channels_per_block: 256
+  time_count: 1
+  inputs_per_board: 8
+  payload_bytes: 8192
+  spec_sample_rate_hz: 160000000
+  source_base_port: 4008
+  destination_base_port: 4308
+output_directory: /home/astrolab/xengine-runtime/stage4
+window_spectra: 2343750
+spectrum_rate_hz: 39062.5
+mpi_interface: enp1s0f0np0
+ranks:
+  - rank: 0
+    hostname: spark-426d
+    node_config: configs/astrolab-stage4.yaml
+    blocks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    telemetry_endpoint: http://127.0.0.1:50052
+monitor:
+  listen: 0.0.0.0:8080
+  history_seconds: 60
+  refresh_hz: 10
+  output_bins: 1024
+  rank_timeout_ms: 300

@@ -49,6 +49,22 @@ mod ffi {
             error: *mut c_char,
             error_capacity: usize,
         ) -> i32;
+        pub fn xengine_cuda_correlate_rings(
+            context: *mut c_void,
+            rings: *const super::SpecRingView,
+            spectra: u32,
+            sum: *mut f64,
+            count: *mut u64,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
+        pub fn xengine_cuda_host_map(
+            pointer: *mut c_void,
+            bytes: usize,
+            device: *mut *mut c_void,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
         pub fn xengine_cuda_destroy(context: *mut c_void);
         pub fn xengine_cuda_host_register(
             pointer: *mut c_void,
@@ -57,6 +73,13 @@ mod ffi {
             error_capacity: usize,
         ) -> i32;
         pub fn xengine_cuda_host_unregister(pointer: *mut c_void);
+        pub fn xengine_cuda_memory_info(
+            device: i32,
+            free_bytes: *mut usize,
+            total_bytes: *mut usize,
+            error: *mut c_char,
+            error_capacity: usize,
+        ) -> i32;
     }
 }
 
@@ -105,6 +128,61 @@ impl<T> Drop for PinnedHostBuffer<T> {
     }
 }
 
+/// Mapped pinned region; caller must keep its allocation alive and not move it.
+pub struct MappedHostRegion {
+    pub device: *mut u8,
+    host: *mut std::ffi::c_void,
+}
+impl MappedHostRegion {
+    /// # Safety
+    /// Allocation must remain alive until drop; no GPU use may outlive it.
+    pub unsafe fn new(host: *mut u8, bytes: usize) -> Result<Self, GpuError> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut device = std::ptr::null_mut();
+            let mut error = [0u8; 512];
+            let code = ffi::xengine_cuda_host_map(
+                host.cast(),
+                bytes,
+                &mut device,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            );
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            Ok(Self {
+                device: device.cast(),
+                host: host.cast(),
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (host, bytes);
+            Err(GpuError::Disabled)
+        }
+    }
+}
+impl Drop for MappedHostRegion {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        unsafe {
+            ffi::xengine_cuda_host_unregister(self.host)
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SpecRingView {
+    pub base: *const u8,
+    pub first: u64,
+    pub slots: u64,
+    pub slot_bytes: u64,
+    pub payload_offset: u64,
+}
 pub struct GpuCorrelator {
     max_spectra: usize,
     channels: usize,
@@ -119,9 +197,9 @@ unsafe impl Send for GpuCorrelator {}
 
 impl GpuCorrelator {
     pub fn new(max_spectra: usize, channels: usize, inputs: usize) -> Result<Self, GpuError> {
-        if max_spectra == 0 || channels == 0 || inputs == 0 {
+        if max_spectra == 0 || channels == 0 || !(2..=256).contains(&inputs) {
             return Err(GpuError::Shape(
-                "persistent correlator dimensions must be non-zero".into(),
+                "persistent dimensions require spectra/channels > 0 and 2..=256 inputs".into(),
             ));
         }
         #[cfg(feature = "cuda")]
@@ -210,6 +288,45 @@ impl GpuCorrelator {
         }
     }
 
+    /// # Safety
+    /// All mapped views must cover `spectra` slots; producer must not overwrite
+    /// them until this synchronous call returns. Complete valid frames only.
+    pub unsafe fn correlate_spec_rings(
+        &mut self,
+        rings: &[SpecRingView; 16],
+        spectra: usize,
+    ) -> Result<(Vec<f64>, Vec<u64>), GpuError> {
+        if self.inputs != 8 || self.channels != 4096 || spectra == 0 || spectra > self.max_spectra {
+            return Err(GpuError::Shape("mapped ring dimensions".into()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut sum = vec![0.; 4096 * 36 * 2];
+            let mut count = vec![0; 4096 * 36];
+            let mut error = [0u8; 512];
+            let code = ffi::xengine_cuda_correlate_rings(
+                self.context.as_ptr(),
+                rings.as_ptr(),
+                spectra as u32,
+                sum.as_mut_ptr(),
+                count.as_mut_ptr(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            );
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            Ok((sum, count))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = rings;
+            Err(GpuError::Disabled)
+        }
+    }
     pub fn correlate_packed_board_major(
         &mut self,
         iq: &[u8],
@@ -256,6 +373,56 @@ impl GpuCorrelator {
             let _ = (iq, input_valid, spectra, vis, counts);
             Err(GpuError::Disabled)
         }
+    }
+}
+
+/// Exact persistent device allocation performed by one CUDA context.
+pub fn estimated_device_bytes(max_spectra: usize, channels: usize, inputs: usize) -> Option<usize> {
+    let correlations = inputs.checked_mul(inputs.checked_add(1)?)?.checked_div(2)?;
+    let cells = channels.checked_mul(correlations)?;
+    max_spectra
+        .checked_mul(channels)?
+        .checked_mul(inputs)?
+        .checked_mul(2)?
+        .checked_mul(std::mem::size_of::<i16>())?
+        .checked_add(max_spectra.checked_mul(inputs)?)?
+        .checked_add(
+            channels
+                .checked_mul(inputs)?
+                .checked_mul(2)?
+                .checked_mul(4)?,
+        )?
+        .checked_add(cells.checked_mul(2)?.checked_mul(8)?)?
+        .checked_add(cells.checked_mul(8)?)
+}
+
+pub fn memory_info(device: i32) -> Result<(usize, usize), GpuError> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        let mut error = [0u8; 512];
+        let code = unsafe {
+            ffi::xengine_cuda_memory_info(
+                device,
+                &mut free,
+                &mut total,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(GpuError::Cuda {
+                code,
+                message: error_message(&error),
+            });
+        }
+        Ok((free, total))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        Err(GpuError::Disabled)
     }
 }
 
@@ -401,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_stage27j_tiled_matches_input_major_with_missing_inputs() {
+    fn packed_32_input_tiled_matches_input_major_with_missing_inputs() {
         let spectra = 17usize;
         let channels = 2usize;
         let inputs = 32usize;
