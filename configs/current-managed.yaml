@@ -1,0 +1,16 @@
+# Hub is the only F-engine owner. Do not run beside the standalone receiver.
+control_mode: managed
+interface: enp1s0f0np0
+board_agent_url: http://192.168.100.117:8010
+board_id: 1
+listen: 127.0.0.1:50053
+grpc: 127.0.0.1:50051
+telemetry: 127.0.0.1:50052
+metrics: 127.0.0.1:9100
+data_root: /var/lib/xengine
+ring_slots: 32768
+kernel_ring_mb_per_worker: 1024
+gpu_batch: 512
+rx_cpus: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+gpu_cpu: 18
+gpu_device: 0

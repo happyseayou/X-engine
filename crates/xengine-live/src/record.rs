@@ -31,6 +31,8 @@ struct Inner {
     formal: bool,
     source: Value,
     hardware: Value,
+    plan: Option<crate::managed::TrackingPlan>,
+    started: std::time::Instant,
 }
 impl Recorder {
     pub fn new(root: PathBuf) -> Self {
@@ -46,6 +48,8 @@ impl Recorder {
                 formal: false,
                 source: Value::Null,
                 hardware: Value::Null,
+                plan: None,
+                started: std::time::Instant::now(),
             })),
         }
     }
@@ -69,10 +73,39 @@ impl Recorder {
             Some("armed" | "recording" | "draining")
         )
     }
+    /// No F status poll is needed: a stopped/expired producer may never emit an
+    /// expiry packet. A recording must fail closed if complete data stops.
+    pub fn check_data_timeout(&self, age: std::time::Duration, timeout: std::time::Duration) {
+        let stale = {
+            let i = self.inner.lock();
+            i.tx.is_some() && i.started.elapsed() >= timeout && age >= timeout
+        };
+        if stale {
+            self.stop("data timeout: no new complete spectrum products for 3 seconds");
+        }
+    }
     pub fn preflight(&self) -> Result<()> {
         preflight(&self.root)
     }
     pub fn start(&self, mode: &str, seconds: u64, start: u64, metadata: Value) -> Result<Value> {
+        let requested_plan = if mode == "approved_tracking_plan" {
+            let p: crate::managed::TrackingPlan =
+                serde_json::from_value(metadata["tracking_plan"].clone())?;
+            p.validate()?;
+            if p.origin_sample0.is_none() {
+                bail!("tracking origin must be reconciled before recording")
+            }
+            Some(p)
+        } else {
+            None
+        };
+        start
+            .checked_add(
+                seconds
+                    .checked_mul(320_000_000)
+                    .ok_or_else(|| anyhow::anyhow!("record duration overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("record end overflow"))?;
         let mut i = self.inner.lock();
         if matches!(
             i.status["state"].as_str(),
@@ -80,7 +113,12 @@ impl Recorder {
         ) {
             bail!("recording already active")
         }
-        if !(1..=3600).contains(&seconds) || !matches!(mode, "interactive" | "formal") {
+        if !(1..=3600).contains(&seconds)
+            || !matches!(
+                mode,
+                "interactive" | "formal" | "fixed_model" | "approved_tracking_plan"
+            )
+        {
             bail!("mode must be interactive/formal and duration_seconds within 1..3600")
         }
         fs::create_dir_all(&self.root)?;
@@ -101,13 +139,17 @@ impl Recorder {
         )?;
         let (tx, rx) = bounded(32);
         i.tx = Some(tx);
+        i.started = std::time::Instant::now();
         i.start = start;
-        i.end = start + seconds * 320_000_000;
+        i.end = start
+            .checked_add(seconds * 320_000_000)
+            .ok_or_else(|| anyhow::anyhow!("recording time overflow"))?;
         i.next = start;
-        i.formal = mode == "formal";
+        i.formal = mode != "interactive";
+        i.plan = requested_plan;
         i.source = metadata["source"].clone();
         i.hardware = metadata["hardware"].clone();
-        i.model = if i.formal {
+        i.model = if i.formal && i.plan.is_none() {
             Some(xengine_protocol::CorrectionIdentity {
                 correction_id: metadata["hardware"]["correction_id"]
                     .as_str()
@@ -124,6 +166,16 @@ impl Recorder {
                 configuration_crc32: metadata["hardware"]["configuration_crc32"]
                     .as_u64()
                     .unwrap_or(0) as u32,
+                model_reference_sample0: parse_id(
+                    &metadata["hardware"]["model_reference_sample0"],
+                    0,
+                ),
+                model_valid_until_sample0: parse_id(
+                    &metadata["hardware"]["model_valid_until_sample0"],
+                    u64::MAX,
+                ),
+                source_epoch: parse_id(&metadata["hardware"]["source_epoch"], 0),
+                source_model_id: parse_id(&metadata["hardware"]["source_model_id"], 0),
             })
         } else {
             None
@@ -142,7 +194,7 @@ impl Recorder {
                         .open(dir.join("events.jsonl"))?;
                     let mut points=OpenOptions::new().create_new(true).write(true).open(dir.join("points.jsonl"))?;
                     let mut csv=OpenOptions::new().create_new(true).write(true).open(dir.join("points.csv"))?;
-                    writeln!(csv,"sample0_start,sample0_end,correction_id,model_tag,effective_sample0,configuration_crc32,bin,input_i,input_j,cross_re,cross_im,n_valid,flags")?;
+                    writeln!(csv,"sample0_start,sample0_end,correction_id,model_tag,effective_sample0,configuration_crc32,bin,input_i,input_j,cross_re,cross_im,n_valid,flags,source_epoch,source_model_id,model_reference_sample0,model_valid_until_sample0")?;
                     let bins:Vec<usize>=metadata.pointer("/selection/bins").and_then(Value::as_array).map(|a|a.iter().filter_map(Value::as_u64).filter(|&x|x<4096).map(|x|x as usize).take(8).collect()).unwrap_or_else(||vec![if metadata.pointer("/stream_contract/spec_sample_rate_hz").and_then(Value::as_u64)==Some(160000000){512}else{256}]);
                     let mut rows = Vec::new();
                     let mut second = None;
@@ -159,15 +211,16 @@ impl Recorder {
                                     for (a,b) in xengine_core::current::pair_list() {
                                         let k=bin*36+xengine_core::current::pair_index(a,b);
                                         let (r,im)=row.mean(bin,a,b).unwrap_or((0.,0.));
-                                        writeln!(csv,"{},{},{},{},{},{},{},{},{},{},{},{},{}",row.sample0_start,row.sample0_end,row.model.correction_id,row.model.model_tag,row.model.effective_sample0,row.model.configuration_crc32,bin,a,b,r,im,row.n_valid[k],row.flags)?;
+                                        writeln!(csv,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",row.sample0_start,row.sample0_end,row.model.correction_id,row.model.model_tag,row.model.effective_sample0,row.model.configuration_crc32,bin,a,b,r,im,row.n_valid[k],row.flags,row.model.source_epoch,row.model.source_model_id,row.model.model_reference_sample0,row.model.model_valid_until_sample0)?;
                                         values.push(json!({"i":a,"j":b,"re":r,"im":im,"n_valid":row.n_valid[k]}));
                                     }
-                                    writeln!(points,"{}",json!({"sample0_start":row.sample0_start.to_string(),"sample0_end":row.sample0_end.to_string(),"correction_id":row.model.correction_id.to_string(),"model_tag":row.model.model_tag.to_string(),"configuration_crc32":row.model.configuration_crc32,"effective_sample0":row.model.effective_sample0.to_string(),"bin":bin,"flags":row.flags,"values":values}))?;
+                                    writeln!(points,"{}",json!({"sample0_start":row.sample0_start.to_string(),"sample0_end":row.sample0_end.to_string(),"correction_id":row.model.correction_id.to_string(),"model_tag":row.model.model_tag.to_string(),"configuration_crc32":row.model.configuration_crc32,"effective_sample0":row.model.effective_sample0.to_string(),"model_reference_sample0":row.model.model_reference_sample0.to_string(),"model_valid_until_sample0":row.model.model_valid_until_sample0.to_string(),"source_epoch":row.model.source_epoch.to_string(),"source_model_id":row.model.source_model_id.to_string(),"bin":bin,"flags":row.flags,"values":values}))?;
                                 }
 
                                 let sec = (row.sample0_start - start) / 320_000_000;
                                 if second.is_some_and(|s| s != sec) && !rows.is_empty() {
-                                    write_file(&dir, index, &rows)?;
+                                    let plan=inner.lock().plan.clone();
+                                    write_file_with_metadata(&dir, index, &rows, &metadata, plan.as_ref())?;
                                     rows.clear();
                                     index += 1;
                                 }
@@ -181,7 +234,8 @@ impl Recorder {
                             }
                             Message::Finish(ok, error) => {
                                 if !rows.is_empty() {
-                                    write_file(&dir, index, &rows)?;
+                                    let plan=inner.lock().plan.clone();
+                                    write_file_with_metadata(&dir, index, &rows, &metadata, plan.as_ref())?;
                                     index += 1;
                                 }
                                 events.sync_all()?;points.sync_all()?;csv.sync_all()?;
@@ -196,6 +250,8 @@ impl Recorder {
                                 let mut i = inner.lock();
                                 i.status["state"] = json!(if ok { "completed" } else { "failed" });
                                 i.status["complete"] = json!(ok);
+                                i.status["sealed"] = json!(true);
+                                i.status["outcome"] = json!(if ok {"PASS"} else if error.starts_with("operator") {"ABORTED"} else {"FAIL"});
                                 i.status["stop_reason"]=json!(error);
                                 i.status["error"] = if ok || error.is_empty() {
                                     Value::Null
@@ -247,8 +303,11 @@ impl Recorder {
                 && (source.pointer("/dac/dac_phase_epoch")
                     != i.source.pointer("/dac/dac_phase_epoch")
                     || source.get("profile") != i.source.get("profile")
-                    || hardware.get("correction_id") != i.hardware.get("correction_id")
-                    || hardware.get("configuration_crc32") != i.hardware.get("configuration_crc32")
+                    || (i.plan.is_none()
+                        && hardware.get("correction_id") != i.hardware.get("correction_id"))
+                    || (i.plan.is_none()
+                        && hardware.get("configuration_crc32")
+                            != i.hardware.get("configuration_crc32"))
                     || hardware.get("saturation_by_adc") != i.hardware.get("saturation_by_adc"))
         };
         if changed {
@@ -286,6 +345,14 @@ impl Recorder {
         }
     }
     pub fn row(&self, row: Arc<NativeProduct>) {
+        self.accept_row(row, false);
+    }
+    /// Preserve actual complete spectra in the truncated final bucket. This
+    /// never completes an unfinished formal window or relaxes interior gaps.
+    pub fn tail_row(&self, row: Arc<NativeProduct>) {
+        self.accept_row(row, true);
+    }
+    fn accept_row(&self, row: Arc<NativeProduct>, final_row: bool) {
         let mut i = self.inner.lock();
         if i.tx.is_none() {
             return;
@@ -304,10 +371,26 @@ impl Recorder {
             ))
         } else if i.formal
             && (row.sample0_start != i.next
-                || row.invalid_frames != 0
-                || row.flags != 0
-                || row.n_valid.iter().any(|&n| n != row.expected_frames)
-                || i.model.is_some_and(|m| m != row.model))
+                || (if i.plan.is_some() {
+                    row.invalid_correction_flags & !(1 | 2 | 4) != 0
+                } else {
+                    row.invalid_frames != 0
+                })
+                || (row.flags
+                    & if i.plan.is_some() {
+                        !(1 | 4)
+                    } else if final_row {
+                        !1
+                    } else {
+                        u32::MAX
+                    })
+                    != 0
+                || row
+                    .n_valid
+                    .iter()
+                    .any(|&n| n != row.expected_frames.saturating_sub(row.invalid_frames))
+                || (i.plan.is_none() && i.model.is_some_and(|m| m != row.model))
+                || i.plan.as_ref().is_some_and(|p| !p.accepts(&row)))
         {
             Some((
                 false,
@@ -346,11 +429,25 @@ impl Recorder {
             }
         }
     }
+    pub fn approve_plan(&self, plan: crate::managed::TrackingPlan) -> Result<()> {
+        plan.validate()?;
+        let mut i = self.inner.lock();
+        if let Some(old) = &i.plan {
+            if !plan_extends(old, &plan) {
+                bail!("tracking plan update changes already approved history")
+            }
+            i.plan = Some(plan);
+        }
+        Ok(())
+    }
     pub fn finish(&self, ok: bool, error: &str) {
         let mut i = self.inner.lock();
         if let Some(tx) = i.tx.take() {
             i.status["state"] = json!("draining");
-            let _ = tx.try_send(Message::Finish(ok, error.into()));
+            if tx.try_send(Message::Finish(ok, error.into())).is_err() {
+                i.status["state"] = json!("failed");
+                i.status["error"] = json!("writer finish queue full/disconnected");
+            }
         }
     }
     pub fn stop(&self, error: &str) {
@@ -408,12 +505,46 @@ fn write_rows(group: &hdf5::Group, rows: &[Arc<NativeProduct>]) -> Result<()> {
         .shape((n, 4096, 36))
         .create("n_valid")?
         .write_raw(&counts)?;
+    let ranges: Vec<u64> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, row)| {
+            row.valid_ranges
+                .iter()
+                .flat_map(move |r| [index as u64, r[0], r[1]])
+        })
+        .collect();
+    group
+        .new_dataset::<u64>()
+        .shape((ranges.len() / 3, 3))
+        .create("valid_ranges_u64")?
+        .write_raw(&ranges)?;
     for (name, values) in [
         (
             "sample0_start",
             rows.iter().map(|r| r.sample0_start).collect::<Vec<_>>(),
         ),
         ("sample0_end", rows.iter().map(|r| r.sample0_end).collect()),
+        (
+            "model_reference_sample0",
+            rows.iter()
+                .map(|r| r.model.model_reference_sample0)
+                .collect(),
+        ),
+        (
+            "model_valid_until_sample0",
+            rows.iter()
+                .map(|r| r.model.model_valid_until_sample0)
+                .collect(),
+        ),
+        (
+            "source_epoch",
+            rows.iter().map(|r| r.model.source_epoch).collect(),
+        ),
+        (
+            "source_model_id",
+            rows.iter().map(|r| r.model.source_model_id).collect(),
+        ),
         (
             "correction_id",
             rows.iter().map(|r| r.model.correction_id).collect(),
@@ -433,6 +564,12 @@ fn write_rows(group: &hdf5::Group, rows: &[Arc<NativeProduct>]) -> Result<()> {
                 .collect(),
         ),
         ("flags", rows.iter().map(|r| u64::from(r.flags)).collect()),
+        (
+            "invalid_correction_flags",
+            rows.iter()
+                .map(|r| u64::from(r.invalid_correction_flags))
+                .collect(),
+        ),
         (
             "invalid_frames",
             rows.iter().map(|r| r.invalid_frames).collect(),
@@ -467,23 +604,68 @@ fn write_rows(group: &hdf5::Group, rows: &[Arc<NativeProduct>]) -> Result<()> {
     let _ = cells;
     Ok(())
 }
+#[cfg(test)]
 fn write_file(dir: &Path, index: u64, rows: &[Arc<NativeProduct>]) -> Result<()> {
+    write_file_with_metadata(dir, index, rows, &json!({"input_kind":"unspecified"}), None)
+}
+fn write_file_with_metadata(
+    dir: &Path,
+    index: u64,
+    rows: &[Arc<NativeProduct>],
+    settings: &Value,
+    plan: Option<&crate::managed::TrackingPlan>,
+) -> Result<()> {
     let tmp = dir.join(format!("products-{index:06}.h5.tmp"));
     let path = tmp.with_extension("");
     {
         let file = hdf5::File::create(&tmp)?;
         write_rows(&file.create_group("native")?, rows)?;
-        let complete = rows.len() == 10
-            && rows
-                .iter()
-                .all(|r| r.sample0_end - r.sample0_start == BUCKET_TICKS && r.flags == 0)
-            && rows.iter().all(|r| r.model == rows[0].model);
+        let tracking = plan.is_some();
+        let contiguous = rows
+            .windows(2)
+            .all(|w| w[0].sample0_end == w[1].sample0_start);
+        let same_source = rows
+            .iter()
+            .all(|r| r.model.source_epoch == rows[0].model.source_epoch);
+        let complete = contiguous
+            && same_source
+            && if let Some(p) = plan {
+                rows.last().unwrap().sample0_end - rows[0].sample0_start == 320_000_000
+                    && rows.iter().all(|r| {
+                        r.flags & !(1 | 4) == 0
+                            && r.invalid_correction_flags & !(1 | 2 | 4) == 0
+                            && p.accepts(r)
+                    })
+            } else {
+                rows.len() == 10
+                    && rows.iter().all(|r| {
+                        r.sample0_end - r.sample0_start == BUCKET_TICKS
+                            && r.flags == 0
+                            && r.model == rows[0].model
+                    })
+            };
         if complete {
-            let copied: Vec<_> = rows.iter().map(|r| r.as_ref().clone()).collect();
-            let merged = Arc::new(merge(&copied).map_err(anyhow::Error::msg)?);
-            write_rows(&file.create_group("one_second")?, &[merged])?;
+            let mut copied: Vec<_> = rows.iter().map(|r| r.as_ref().clone()).collect();
+            // A tracking aggregate is identified by its coverage table. Never
+            // advertise a single execution segment for a mixed sum.
+            if tracking {
+                for r in &mut copied {
+                    r.model = rows[0].model;
+                    r.flags = 0;
+                }
+            }
+            let mut merged = merge(&copied).map_err(anyhow::Error::msg)?;
+            if tracking && merged.invalid_frames > 0 {
+                merged.flags |= 4;
+            }
+            if tracking && rows.iter().any(|r| r.model != rows[0].model) {
+                merged.model.correction_id = 0;
+                merged.model.source_model_id = 0;
+            }
+            write_rows(&file.create_group("one_second")?, &[Arc::new(merged)])?;
         }
-        let metadata = json!({"schema":"xengine.products.v1","visibility_definition":"sum(Xi*conj(Xj)); mean=sum/n_valid","pairs":xengine_core::current::pair_list(),"sample0_rate_hz":320000000,"rate_hz":rows[0].rate_hz,"board_id":rows[0].board_id,"one_second_complete":complete,"input_kind":"eight_independent_dac_loopbacks"});
+        let coverage:Vec<_>=rows.iter().map(|r|json!({"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string(),"model":crate::web::identity(r.model),"flags":r.flags,"invalid_frames":r.invalid_frames,"invalid_correction_flags":r.invalid_correction_flags,"expected_frames":r.expected_frames,"valid_count":r.n_valid.first()})).collect();
+        let metadata = json!({"schema":"xengine.products.v2","visibility_definition":"sum(Xi*conj(Xj)); mean=sum/n_valid","pairs":xengine_core::current::pair_list(),"sample0_rate_hz":320000000,"rate_hz":rows[0].rate_hz,"board_id":rows[0].board_id,"one_second_complete":complete,"one_second_identity":if tracking {"execution_coverage"}else{"fixed_model"},"input_kind":settings.get("input_kind").unwrap_or(&Value::Null),"observation":settings.get("observation"),"execution_coverage":coverage,"approved_plan":plan});
         file.new_dataset::<u8>()
             .shape(serde_json::to_vec(&metadata)?.len())
             .create("metadata_json")?
@@ -541,6 +723,10 @@ mod tests {
                     },
                 );
                 r.n_valid.fill(r.expected_frames);
+                r.first_sample0 =
+                    g.epoch + (r.sample0_start - g.epoch).div_ceil(g.stride) * g.stride;
+                r.last_sample0 = r.first_sample0 + (r.expected_frames - 1) * g.stride;
+                r.valid_ranges = vec![[r.first_sample0, r.expected_frames]];
                 for (k, x) in r.sum.iter_mut().enumerate() {
                     *x = (i64::from(i32::MAX) + 1) * r.expected_frames as i64 + k as i64;
                 }
@@ -649,6 +835,102 @@ mod tests {
         fs::remove_dir_all(p).unwrap();
     }
     #[test]
+    fn approved_tracking_merges_segments_and_replays_without_crossing_source_epoch() {
+        let p = temp();
+        let rec = Recorder::new(p.clone());
+        let plan:crate::managed::TrackingPlan=serde_json::from_value(json!({
+            "plan_id":"track-a","plan_tag":"77","configuration_crc32":42,"origin_sample0":"3416",
+            "segments":[
+              {"segment_id":"1","model_reference_sample0":"0","valid_until_sample0":"640000000","source_epoch":"9","source_model_id":"11"},
+              {"segment_id":"2","model_reference_sample0":"640000000","valid_until_sample0":"1280000000","source_epoch":"9","source_model_id":"12"}
+            ]})).unwrap();
+        let mut meta = metadata();
+        meta["tracking_plan"] = serde_json::to_value(&plan).unwrap();
+        meta["input_kind"] = json!("simulated_sky_tone");
+        let start = 3416 + 15 * BUCKET_TICKS;
+        rec.start("approved_tracking_plan", 1, start, meta).unwrap();
+        for (i, mut row) in physical_rows().into_iter().enumerate() {
+            let r = Arc::make_mut(&mut row);
+            let old = r.expected_frames;
+            r.sample0_start += 15 * BUCKET_TICKS;
+            r.sample0_end += 15 * BUCKET_TICKS;
+            r.bucket += 15;
+            r.first_sample0 = 3416 + (r.sample0_start - 3416).div_ceil(8192) * 8192;
+            r.last_sample0 = 3416 + ((r.sample0_end - 3416).div_ceil(8192) - 1) * 8192;
+            r.expected_frames =
+                (r.sample0_end - 3416).div_ceil(8192) - (r.sample0_start - 3416).div_ceil(8192);
+            for v in &mut r.sum {
+                *v = *v / old as i64 * r.expected_frames as i64;
+            }
+            r.n_valid.fill(r.expected_frames);
+            let second = i >= 5;
+            r.model = CorrectionIdentity {
+                correction_id: if second { 2 } else { 1 },
+                model_tag: 77,
+                configuration_crc32: 42,
+                effective_sample0: 3416 + if second { 640000000 } else { 0 },
+                model_reference_sample0: 3416 + if second { 640000000 } else { 0 },
+                model_valid_until_sample0: 3416 + if second { 1280000000 } else { 640000000 },
+                source_epoch: 9,
+                source_model_id: if second { 12 } else { 11 },
+            };
+            if i == 5 {
+                r.invalid_frames = 1;
+                r.invalid_correction_flags = 2;
+                r.flags = 4;
+                for v in &mut r.sum {
+                    *v = *v / r.expected_frames as i64 * (r.expected_frames - 1) as i64;
+                }
+                r.n_valid.fill(r.expected_frames - 1);
+            }
+            r.valid_ranges = if i == 5 {
+                vec![
+                    [r.first_sample0, 10],
+                    [r.first_sample0 + 11 * 8192, r.n_valid[0] - 10],
+                ]
+            } else {
+                vec![[r.first_sample0, r.n_valid[0]]]
+            };
+            assert!(plan.accepts(r));
+            rec.row(row);
+        }
+        let status = wait(&rec);
+        assert_eq!(status["state"], "completed", "{status}");
+        let root = Path::new(status["directory"].as_str().unwrap());
+        let result = crate::review::run(root).unwrap();
+        assert_eq!(result["complete_seconds"], 1);
+        let f = hdf5::File::open(root.join("products-000000.h5")).unwrap();
+        assert_eq!(
+            f.dataset("one_second/correction_id")
+                .unwrap()
+                .read_raw::<u64>()
+                .unwrap(),
+            vec![0]
+        );
+        let metadata: Value = serde_json::from_slice(
+            &f.dataset("metadata_json")
+                .unwrap()
+                .read_raw::<u8>()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.dataset("native/valid_ranges_u64").unwrap().shape(),
+            vec![11, 3]
+        );
+        assert_eq!(
+            f.dataset("one_second/valid_ranges_u64").unwrap().shape(),
+            vec![2, 3]
+        );
+        assert_eq!(metadata["input_kind"], "simulated_sky_tone");
+        assert_eq!(metadata["execution_coverage"].as_array().unwrap().len(), 10);
+        drop(f);
+        let mut reset = plan.clone();
+        reset.segments[1].source_epoch = "10".into();
+        assert!(reset.validate().is_err());
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
     fn formal_capture_rejects_new_integrity_fields_even_with_zero_legacy_sum() {
         for key in [
             "rx_missing_packets",
@@ -674,6 +956,82 @@ mod tests {
         }
     }
     #[test]
+    fn stopping_preserves_final_full_window_and_records_early_tail_as_aborted() {
+        for early in [false, true] {
+            let p = temp();
+            let rec = Recorder::new(p.clone());
+            rec.start("formal", 1, 3416, metadata()).unwrap();
+            let mut all = physical_rows();
+            let mut last = all.pop().unwrap();
+            let r = Arc::make_mut(&mut last);
+            let original = r.expected_frames;
+            let g = Grid::new(3416, 160_000_000).unwrap();
+            let next = r.last_sample0 + g.stride - if early { g.stride } else { 0 };
+            crate::drain::finish_row(r, g, next);
+            if early {
+                for n in &mut r.sum {
+                    *n = *n / original as i64 * r.expected_frames as i64;
+                }
+                r.n_valid.fill(r.expected_frames);
+                r.last_sample0 -= g.stride;
+                r.valid_ranges[0][1] -= 1;
+            }
+            for row in all {
+                rec.row(row);
+            }
+            rec.tail_row(last.clone());
+            if early {
+                rec.stop("operator stopped before requested recording window ended");
+            }
+            let status = wait(&rec);
+            assert_eq!(status["rows"], 10);
+            assert_eq!(status["outcome"], if early { "ABORTED" } else { "PASS" });
+            let dir = Path::new(status["directory"].as_str().unwrap());
+            let f = hdf5::File::open(dir.join("products-000000.h5")).unwrap();
+            let counts = f
+                .dataset("native/n_valid")
+                .unwrap()
+                .read_raw::<u64>()
+                .unwrap();
+            assert_eq!(*counts.last().unwrap(), last.expected_frames);
+            assert_eq!(f.link_exists("one_second"), !early);
+            drop(f);
+            if !early {
+                assert_eq!(crate::review::run(dir).unwrap()["complete_seconds"], 1);
+            }
+            fs::remove_dir_all(p).unwrap();
+        }
+    }
+    #[test]
+    fn final_row_does_not_relax_formal_gap_counts() {
+        let p = temp();
+        let rec = Recorder::new(p.clone());
+        rec.start("formal", 1, 3416, metadata()).unwrap();
+        let mut row = physical_rows().remove(0);
+        Arc::make_mut(&mut row).n_valid[0] -= 1;
+        rec.tail_row(row);
+        assert_eq!(wait(&rec)["outcome"], "FAIL");
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn missing_data_timeout_has_startup_grace_and_seals_failure_without_expiry_packet() {
+        use std::time::{Duration, Instant};
+        let p = temp();
+        let rec = Recorder::new(p.clone());
+        rec.start("formal", 1, 3416, metadata()).unwrap();
+        rec.check_data_timeout(Duration::from_secs(10), Duration::from_secs(3));
+        assert!(rec.active());
+        rec.inner.lock().started = Instant::now() - Duration::from_secs(4);
+        rec.check_data_timeout(Duration::from_millis(100), Duration::from_secs(3));
+        assert!(rec.active());
+        rec.check_data_timeout(Duration::from_secs(4), Duration::from_secs(3));
+        let status = wait(&rec);
+        assert_eq!(status["outcome"], "FAIL");
+        assert_eq!(status["sealed"], true);
+        assert!(status["error"].as_str().unwrap().contains("data timeout"));
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
     fn formal_model_and_counter_changes_fail_without_success_seal() {
         for counter in [false, true] {
             let p = temp();
@@ -693,4 +1051,26 @@ mod tests {
             fs::remove_dir_all(p).unwrap();
         }
     }
+}
+
+fn parse_id(v: &Value, default: u64) -> u64 {
+    v.as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| v.as_u64())
+        .unwrap_or(default)
+}
+pub(crate) fn plan_extends(
+    old: &crate::managed::TrackingPlan,
+    new: &crate::managed::TrackingPlan,
+) -> bool {
+    old.plan_id == new.plan_id
+        && old.plan_tag == new.plan_tag
+        && old.configuration_crc32 == new.configuration_crc32
+        && (old.origin_sample0.is_none() || old.origin_sample0 == new.origin_sample0)
+        && new.segments.len() >= old.segments.len()
+        && old
+            .segments
+            .iter()
+            .zip(&new.segments)
+            .all(|(a, b)| serde_json::to_value(a).ok() == serde_json::to_value(b).ok())
 }

@@ -14,7 +14,7 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({"error":e.to_string()})))
 }
 pub fn identity(m: xengine_protocol::CorrectionIdentity) -> Value {
-    json!({"correction_id":m.correction_id.to_string(),"model_tag":m.model_tag.to_string(),"effective_sample0":m.effective_sample0.to_string(),"configuration_crc32":m.configuration_crc32})
+    json!({"correction_id":m.correction_id.to_string(),"model_tag":m.model_tag.to_string(),"effective_sample0":m.effective_sample0.to_string(),"configuration_crc32":m.configuration_crc32,"model_reference_sample0":m.model_reference_sample0.to_string(),"model_valid_until_sample0":m.model_valid_until_sample0.to_string(),"source_epoch":m.source_epoch.to_string(),"source_model_id":m.source_model_id.to_string()})
 }
 fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
@@ -22,6 +22,8 @@ fn number(v: &Value) -> Option<u64> {
 fn router(e: Arc<Engine>) -> Router {
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/managed/status", get(managed_status))
+        .route("/api/managed/{*operation}", post(managed_action))
         .route("/api/config", get(config))
         .route("/api/live", get(live))
         .route("/api/products", get(products))
@@ -37,6 +39,7 @@ fn router(e: Arc<Engine>) -> Router {
         .route("/api/record/status", get(record_status))
         .route("/api/event", post(operator_event))
         .route("/api/experiments/{id}/export.json", get(archive_json))
+        .route("/api/experiments/{id}/science-review", get(science_review))
         .route("/api/experiments/{id}/export.csv", get(archive_csv))
         .route(
             "/api/experiments/{id}/comparison.csv",
@@ -72,6 +75,20 @@ fn browser_ids(mut value: Value) -> Value {
                             | "sync_metadata"
                             | "captured_at_unix_ms"
                             | "dac_phase_epoch"
+                            | "source_epoch"
+                            | "source_model_id"
+                            | "owner_generation"
+                            | "model_reference_sample0"
+                            | "model_valid_until_sample0"
+                            | "valid_until_sample0"
+                            | "origin_sample0"
+                            | "segment_id"
+                            | "plan_tag"
+                            | "tai_ns"
+                            | "tai_ns_at_origin"
+                            | "dac_origin"
+                            | "adc_origin"
+                            | "time_mapping_id"
                     ) {
                         if let Some(number) = item.as_u64() {
                             *item = json!(number.to_string());
@@ -98,13 +115,14 @@ pub async fn serve(e: Arc<Engine>) -> Result<()> {
 }
 async fn config(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(
-        json!({"inputs":8,"bins":4096,"pairs":pair_list(),"sample0_rate_hz":320000000,"visibility_definition":"Xi*conj(Xj)","display_phase":"target*conj(reference)","board_id":e.config.board_id,"agent_url":e.config.board_agent_url}),
+        json!({"inputs":8,"bins":4096,"pairs":pair_list(),"sample0_rate_hz":320000000,"visibility_definition":"Xi*conj(Xj)","display_phase":"target*conj(reference)","board_id":e.config.board_id,"agent_url":e.config.board_agent_url,"control_mode":e.config.control_mode}),
     )
 }
 async fn status(State(e): State<Arc<Engine>>) -> Json<Value> {
+    let owner = e.managed.lock().public();
     let v = e.view.read();
     Json(browser_ids(
-        json!({"state":v.state,"error":v.error,"running":e.running.load(Ordering::Acquire),"age_ms":v.last_update.elapsed().as_millis().min(u64::MAX as u128)as u64,"rate_hz":v.rate,"center_hz":v.center_hz,"hardware":v.hardware,"source":v.source,"counters":e.counters.value(),"recording":e.recorder.status(),"qualification":qualification(&e,false),"contract":v.contract,"epoch_sample0":v.grid.map(|g|g.epoch.to_string()),"latest_sequence":v.rows.back().map(|r|r.0),"model":v.rows.back().map(|r|identity(r.1.model)),"baseline":v.baseline.as_ref().map(|(r,_)|json!({"model":identity(r.model),"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string()}))}),
+        json!({"control_mode":e.config.control_mode,"managed":owner,"observation_id":owner["observation_id"],"owner_generation":owner["owner_generation"],"state":v.state,"error":v.error,"valid_data":e.running.load(Ordering::Acquire) && v.rows.back().is_some_and(|(_,r)|r.flags & !1==0 && r.invalid_frames==0 && r.n_valid.iter().all(|&n|n>0)) && v.last_update.elapsed()<Duration::from_millis(700),"running":e.running.load(Ordering::Acquire),"age_ms":v.last_update.elapsed().as_millis().min(u64::MAX as u128)as u64,"rate_hz":v.rate,"center_hz":v.center_hz,"hardware":v.hardware,"source":v.source,"counters":e.counters.value(),"recording":e.recorder.status(),"last_drain":v.last_drain,"qualification":qualification(&e,false),"contract":v.contract,"epoch_sample0":v.grid.map(|g|g.epoch.to_string()),"latest_sequence":v.rows.back().map(|r|r.0),"model":v.rows.back().map(|r|identity(r.1.model)),"baseline":v.baseline.as_ref().map(|(r,_)|json!({"model":identity(r.model),"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string()}))}),
     ))
 }
 async fn start(State(e): State<Arc<Engine>>, headers: HeaderMap, Json(_): Json<Value>) -> Reply {
@@ -289,13 +307,16 @@ async fn baseline(
     Json(body): Json<Value>,
 ) -> Reply {
     lease(&e, &headers)?;
+    baseline_inner(e, body).await
+}
+async fn baseline_inner(e: Arc<Engine>, body: Value) -> Reply {
     if !e.running.load(Ordering::Acquire)
         || e.view.read().last_update.elapsed() > Duration::from_millis(700)
     {
         return Err(err("no fresh running data for baseline"));
     }
     let r = stable(&e, 20).map_err(err)?;
-    let hw = e.agent("GET", "correction", None).await.map_err(err)?;
+    let hw = current_hardware(&e).await.map_err(err)?;
     if number(&hw["correction_id"]) != Some(r.model.correction_id)
         || hw["configuration_crc32"].as_u64() != Some(u64::from(r.model.configuration_crc32))
     {
@@ -358,6 +379,7 @@ async fn baseline(
     let result = json!({"model":identity(r.model),"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string(),"matrix":matrix(&r,selected),"hardware":hw});
     {
         let mut v = e.view.write();
+        v.baseline_source = source_identity(&v.source);
         v.baseline = Some((Arc::new(r), hw));
         v.comparisons.clear();
     }
@@ -365,6 +387,14 @@ async fn baseline(
     Ok(Json(result))
 }
 fn comparison(e: &Engine, r: &NativeProduct, selection: &Select, bin: usize) -> Value {
+    if e.managed
+        .lock()
+        .contract
+        .as_ref()
+        .is_some_and(|c| c.tracking_plan.is_some())
+    {
+        return json!({"state":"tracking_requires_oracle","reason":"dynamic theory must be evaluated by Hub at the data sample0; fixed phase/delay baseline comparison is disabled"});
+    }
     let (past, hardware, current, age, source) = {
         let v = e.view.read();
         (
@@ -375,6 +405,13 @@ fn comparison(e: &Engine, r: &NativeProduct, selection: &Select, bin: usize) -> 
             v.source.clone(),
         )
     };
+    if e.view.read().baseline_source != source_identity(&source)
+        || past
+            .as_ref()
+            .is_some_and(|(b, _)| b.model.source_epoch != r.model.source_epoch)
+    {
+        return json!({"state":"baseline_required","reason":"source epoch or physical configuration changed"});
+    }
     let Some((base, old_hw)) = past else {
         return json!({"state":"baseline_required"});
     };
@@ -509,7 +546,7 @@ async fn live(State(e): State<Arc<Engine>>, Query(selection): Query<Select>) -> 
         })
         .collect();
     Ok(Json(
-        json!({"ready":age<Duration::from_millis(700)&&e.counters.rx_sample0.load(Ordering::Relaxed).saturating_sub(e.counters.last_sample0.load(Ordering::Relaxed))<224_000_000,"sequence":sequence,"hardware":hw,"rate_hz":last.rate_hz,"center_hz":center,"model":identity(last.model),"spectra":spectra,"matrix":matrix(last,bins[0]),"latest":bins.iter().map(|&b|json!({"bin":b,"rf_mhz":(center+frequency(b,last.rate_hz))/1e6,"measurement":point(latest,b,selection.reference,selection.target),"comparison":comparison(&e,latest,&selection,b)})).collect::<Vec<_>>(),"history":history,"baseline":base.map(|(r,_)|json!({"model":identity(r.model),"phases":bins.iter().map(|&b|r.phase(b,selection.target,selection.reference)).collect::<Vec<_>>()}))}),
+        json!({"ready":last.flags & !1==0 && last.invalid_frames==0 && last.n_valid.iter().all(|&n|n>0) && age<Duration::from_millis(700)&&e.counters.rx_sample0.load(Ordering::Relaxed).saturating_sub(e.counters.last_sample0.load(Ordering::Relaxed))<224_000_000,"sequence":sequence,"hardware":hw,"rate_hz":last.rate_hz,"center_hz":center,"model":identity(last.model),"spectra":spectra,"matrix":matrix(last,bins[0]),"latest":bins.iter().map(|&b|json!({"bin":b,"rf_mhz":(center+frequency(b,last.rate_hz))/1e6,"measurement":point(latest,b,selection.reference,selection.target),"comparison":comparison(&e,latest,&selection,b)})).collect::<Vec<_>>(),"history":history,"baseline":base.map(|(r,_)|json!({"model":identity(r.model),"phases":bins.iter().map(|&b|r.phase(b,selection.target,selection.reference)).collect::<Vec<_>>()}))}),
     ))
 }
 #[derive(Deserialize)]
@@ -545,6 +582,9 @@ async fn record_start(
     Json(body): Json<Value>,
 ) -> Reply {
     lease(&e, &headers)?;
+    record_start_inner(e, body).await
+}
+async fn record_start_inner(e: Arc<Engine>, body: Value) -> Reply {
     let mode = body["mode"].as_str().unwrap_or("interactive");
     if e.recorder.active() {
         return Err(err("recording already active"));
@@ -554,23 +594,45 @@ async fn record_start(
         .await
         .map_err(err)?
         .map_err(err)?;
-    let hardware = e.agent("GET", "correction", None).await.map_err(err)?;
+    let hardware = current_hardware(&e).await.map_err(err)?;
     if hardware["valid"] != true || hardware["output_applied"] != true {
         return Err(err("hardware correction is not applied/valid"));
     }
-    if mode == "formal" {
+    if matches!(mode, "formal" | "fixed_model") {
         let row = stable(&e, 20).map_err(err)?;
         if number(&hardware["correction_id"]) != Some(row.model.correction_id) {
             return Err(err("hardware and output identities differ"));
         }
     }
     let _guard = e.agent_gate.lock().await;
+    if e.config.control_mode == "managed" {
+        e.view.write().hardware = hardware.clone();
+    }
     let seconds = body["duration_seconds"].as_u64().unwrap_or(60);
+    let observation = e.managed.lock().public();
+    let approved = e
+        .managed
+        .lock()
+        .contract
+        .as_ref()
+        .and_then(|c| c.tracking_plan.clone());
+    let tracking_plan = body
+        .get("plan")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| approved.as_ref().and_then(|p| serde_json::to_value(p).ok()));
+    let input_kind = e
+        .managed
+        .lock()
+        .contract
+        .as_ref()
+        .map(|c| c.input_kind.clone())
+        .unwrap_or_else(|| "eight_independent_dac_loopbacks".into());
     let (g, last, metadata) = {
         let v = e.view.read();
         let g = v.grid.ok_or_else(|| err("no spectrum time grid"))?;
         let last = e.counters.last_sample0.load(Ordering::Relaxed);
-        let m = json!({"config":e.config,"hardware":v.hardware,"source":v.source,"stream_contract":v.contract,"baseline":v.baseline.as_ref().map(|(r,h)|json!({"model":identity(r.model),"sample0_end":r.sample0_end.to_string(),"hardware":h})),"events":v.events,"counters_before":e.counters.value(),"epoch_sample0":g.epoch.to_string(),"sample0_stride_raw":g.stride,"sample0_rate_hz":320000000,"selection":body.get("selection")});
+        let m = json!({"config":e.config,"hardware":v.hardware,"source":v.source,"stream_contract":v.contract,"baseline":v.baseline.as_ref().map(|(r,h)|json!({"model":identity(r.model),"sample0_end":r.sample0_end.to_string(),"hardware":h})),"events":v.events,"counters_before":e.counters.value(),"epoch_sample0":g.epoch.to_string(),"sample0_stride_raw":g.stride,"sample0_rate_hz":320000000,"selection":body.get("selection"),"observation":observation,"tracking_plan":tracking_plan,"input_kind":input_kind});
         (g, last, m)
     };
     if !e.running.load(Ordering::Acquire) {
@@ -648,6 +710,11 @@ fn qualification(e: &Engine, token: bool) -> Value {
     v
 }
 fn lease(e: &Engine, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, Json<Value>)> {
+    if e.config.control_mode == "managed" {
+        return Err(err(
+            "managed observation is controlled through Center-HUB; this endpoint is read-only",
+        ));
+    }
     let q = qualification(e, true);
     if matches!(q["state"].as_str(), Some("starting" | "running"))
         && headers
@@ -677,6 +744,30 @@ fn archive_path(e: &Engine, id: &str) -> Result<PathBuf> {
     };
     Ok(e.config.data_root.join("measurements").join(id))
 }
+async fn science_review(State(e): State<Arc<Engine>>, UrlPath(id): UrlPath<String>) -> Reply {
+    use sha2::{Digest, Sha256};
+    let path = archive_path(&e, &id).map_err(err)?;
+    let read = |name: &str| -> Result<(Value, Option<String>)> {
+        let file = path.join(name);
+        if !file.exists() {
+            return Ok((Value::Null, None));
+        }
+        if fs::metadata(&file)?.len() > 4 * 1024 * 1024 {
+            bail!("review summary exceeds bounded response")
+        }
+        let bytes = fs::read(file)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            bail!("review summary exceeds bounded response")
+        }
+        let hash = hex::encode(Sha256::digest(&bytes));
+        Ok((serde_json::from_slice(&bytes)?, Some(hash)))
+    };
+    let result = read("result.json").map_err(err)?.0;
+    let (review, hash) = read("science-review.json").map_err(err)?;
+    Ok(Json(browser_ids(
+        json!({"experiment_id":id,"result":result,"science_review":review,"science_review_sha256":hash}),
+    )))
+}
 async fn archive_json(State(e): State<Arc<Engine>>, UrlPath(id): UrlPath<String>) -> Reply {
     let p = archive_path(&e, &id).map_err(err)?;
     let read = |n: &str| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(p.join(n))?)?) };
@@ -703,6 +794,244 @@ async fn archive_csv(
         [("content-type", "text/csv; charset=utf-8")],
         fs::read_to_string(p.join("points.csv")).map_err(err)?,
     ))
+}
+
+fn source_identity(source: &Value) -> Value {
+    json!({"dac":source.get("dac"),"source_epoch":source.get("source_epoch"),"source_model_id":source.get("source_model_id"),"profile":source.get("profile"),"gain":source.get("gain"),"input_map":source.get("input_map"),"wiring":source.get("wiring"),"sync_generation":source.get("sync_generation")})
+}
+async fn current_hardware(e: &Arc<Engine>) -> Result<Value> {
+    if e.config.control_mode != "managed" {
+        return e.agent("GET", "correction", None).await;
+    }
+    let approved = e
+        .managed
+        .lock()
+        .contract
+        .as_ref()
+        .and_then(|c| c.tracking_plan.clone());
+    let v = e.view.read();
+    let r = v
+        .rows
+        .back()
+        .ok_or_else(|| anyhow!("waiting for valid packet identity"))?;
+    if v.last_update.elapsed() > Duration::from_millis(700) || r.1.invalid_frames != 0 {
+        bail!("waiting for fresh valid packet identity")
+    }
+    if let Some(p) = &approved {
+        if !p.accepts(&r.1) {
+            bail!("output model is not approved by tracking plan")
+        }
+    } else if number(&v.hardware["correction_id"]) != Some(r.1.model.correction_id)
+        || v.hardware["configuration_crc32"].as_u64()
+            != Some(u64::from(r.1.model.configuration_crc32))
+    {
+        bail!("Hub hardware readback does not match observed packet model")
+    }
+    let mut h = v.hardware.clone();
+    if !h.is_object() {
+        h = json!({});
+    }
+    let ids = identity(r.1.model);
+    for (k, value) in ids.as_object().unwrap() {
+        h[k] = value.clone();
+    }
+    h["valid"] = json!(true);
+    h["output_applied"] = json!(true);
+    Ok(h)
+}
+async fn managed_status(State(e): State<Arc<Engine>>) -> Json<Value> {
+    status(State(e)).await
+}
+fn validate_selection(action: &str, selection: &Value) -> Result<()> {
+    let fields = selection
+        .as_object()
+        .ok_or_else(|| anyhow!("selection must be an object"))?;
+    if action == "baseline" {
+        if fields.keys().any(|k| k != "bin")
+            || fields
+                .get("bin")
+                .is_some_and(|v| v.as_u64().is_none_or(|b| b >= 4096))
+        {
+            bail!("baseline selection accepts only bin in 0..4095")
+        }
+    } else {
+        if fields
+            .keys()
+            .any(|k| !["reference", "target", "bins"].contains(&k.as_str()))
+        {
+            bail!("unsupported record selection field")
+        }
+        for name in ["reference", "target"] {
+            if fields
+                .get(name)
+                .is_some_and(|v| v.as_u64().is_none_or(|i| i >= 8))
+            {
+                bail!("selection input outside 0..7")
+            }
+        }
+        if fields.get("reference").and_then(Value::as_u64).unwrap_or(0)
+            == fields.get("target").and_then(Value::as_u64).unwrap_or(1)
+        {
+            bail!("selection reference equals target")
+        }
+        if let Some(v) = fields.get("bins") {
+            let bins = v
+                .as_array()
+                .ok_or_else(|| anyhow!("bins must be an array"))?;
+            if bins.is_empty()
+                || bins.len() > 8
+                || bins
+                    .iter()
+                    .enumerate()
+                    .any(|(i, v)| v.as_u64().is_none_or(|b| b >= 4096) || bins[..i].contains(v))
+            {
+                bail!("select 1..8 unique original bins in 0..4095")
+            }
+        }
+    }
+    Ok(())
+}
+async fn managed_action(
+    State(e): State<Arc<Engine>>,
+    UrlPath(action): UrlPath<String>,
+    Json(req): Json<managed::Request>,
+) -> Reply {
+    if e.config.control_mode != "managed" {
+        return Err(err("service is standalone; managed control is disabled"));
+    }
+    if ![
+        "prepare",
+        "stop",
+        "record/start",
+        "record/stop",
+        "baseline",
+        "plan",
+        "hardware",
+    ]
+    .contains(&action.as_str())
+    {
+        return Err(err("unsupported managed operation"));
+    }
+    if action == "prepare" {
+        req.contract
+            .as_ref()
+            .ok_or_else(|| err("contract required"))?
+            .validate(e.config.board_id)
+            .map_err(err)?;
+    }
+    if action != "prepare" && req.contract.is_some() {
+        return Err(err("contract can only be set by prepare"));
+    }
+    if action != "record/start"
+        && (req.mode.is_some()
+            || req.duration_seconds.is_some()
+            || (req.plan.is_some() && action != "plan"))
+    {
+        return Err(err("record parameters require record/start"));
+    }
+    if !["record/start", "baseline"].contains(&action.as_str()) && req.selection.is_some() {
+        return Err(err("selection requires recording or baseline"));
+    }
+    if !["record/start", "hardware"].contains(&action.as_str())
+        && (req.source.is_some() || req.hardware.is_some())
+    {
+        return Err(err("readback requires hardware or record/start"));
+    }
+    if action == "hardware" && (req.source.is_none() || req.hardware.is_none()) {
+        return Err(err(
+            "hardware requires both source/status and correction readback",
+        ));
+    }
+    if action != "stop" && req.drain.is_some() {
+        return Err(err("drain is only valid for stop"));
+    }
+    if let Some(selection) = &req.selection {
+        validate_selection(&action, selection).map_err(err)?;
+    }
+    if let Some(plan) = &req.plan {
+        plan.validate().map_err(err)?;
+    }
+    if req.source.as_ref().is_some_and(|v| !v.is_object())
+        || req.hardware.as_ref().is_some_and(|v| !v.is_object())
+    {
+        return Err(err("source/hardware must be readback objects"));
+    }
+    let _gate = e.managed_gate.lock().await;
+    let active =
+        e.running.load(Ordering::Acquire) || e.recorder.active() || !e.threads.lock().is_empty();
+    let cached = e.managed.lock().begin(&action, &req, active).map_err(err)?;
+    if let Some(v) = cached {
+        return if v["accepted"] == false {
+            Err((StatusCode::CONFLICT, Json(v)))
+        } else {
+            Ok(Json(v))
+        };
+    }
+    e.save_managed().map_err(err)?;
+    if let Some(source) = &req.source {
+        if !source.is_object() {
+            return Err(err("source must be a readback object"));
+        }
+        e.view.write().source = source.clone();
+    }
+    if let Some(hw) = &req.hardware {
+        e.view.write().hardware = hw.clone();
+    }
+    let result: Result<Value> = async {
+        match action.as_str() {
+            "prepare" => {
+                if let Err(error)=e.start().await { let _=e.drain(false).await;e.fault(format!("prepare: {error:#}"));return Err(error) }
+                Ok(json!({"accepted":true,"state":"prepared","observation_id":req.observation_id,"owner_generation":req.owner_generation}))
+            },
+            "stop" => {
+                e.drain(req.drain.unwrap_or(true)).await?;
+                {
+                    let mut state=e.managed.lock(); state.prepared=false;
+                    for (id,op) in state.operations.iter_mut() {
+                        if id!=&req.operation_id && op.state=="pending" {
+                            op.state="complete".into();
+                            op.result=json!({"accepted":false,"error":"interrupted outcome; owner reconciled by stop/drain","reconciled_by":req.operation_id});
+                        }
+                    }
+                }
+                Ok(json!({"accepted":true,"state":"idle","recording":e.recorder.status(),"drain":e.view.read().last_drain}))
+            },
+            "record/start" => {
+                let mode=req.mode.as_deref().unwrap_or("interactive");
+                if !["interactive","fixed_model","approved_tracking_plan"].contains(&mode) { bail!("unsupported record mode") }
+                if let Some(requested_plan)=&req.plan {
+                    let approved=e.managed.lock().contract.as_ref().and_then(|c|c.tracking_plan.clone());
+                    if approved.as_ref().map(serde_json::to_value).transpose()? != Some(serde_json::to_value(requested_plan)?) { bail!("recording cannot replace the approved observation plan; use /plan first") }
+                }
+                let body=json!({"mode":mode,"duration_seconds":req.duration_seconds.unwrap_or(60),"selection":req.selection,"plan":req.plan});
+                record_start_inner(e.clone(),body).await.map(|j|j.0).map_err(|(_,j)|anyhow!(j.0.to_string()))
+            },
+            "hardware" => { let v=e.view.read();e.recorder.hardware(v.source.clone(),v.hardware.clone());Ok(json!({"accepted":true})) },
+            "plan" => {
+                let new=req.plan.clone().ok_or_else(||anyhow!("plan required"))?;
+                let old=e.managed.lock().contract.as_ref().and_then(|c|c.tracking_plan.clone()).ok_or_else(||anyhow!("observation did not declare tracking"))?;
+                if !record::plan_extends(&old,&new) { bail!("approved plan cannot rewrite previous segments/origin") }
+                e.recorder.approve_plan(new.clone())?;
+                e.managed.lock().contract.as_mut().unwrap().tracking_plan=Some(new);
+                Ok(json!({"accepted":true}))
+            },
+            "record/stop" => {e.recorder.stop("operator ended recording");Ok(e.recorder.status())},
+            "baseline" => baseline_inner(e.clone(),req.selection.clone().unwrap_or(json!({}))).await.map(|j|j.0).map_err(|(_,j)|anyhow!(j.0.to_string())),
+            _ => unreachable!()
+        }
+    }.await;
+    let value = match result {
+        Ok(v) => v,
+        Err(error) => json!({"accepted":false,"error":error.to_string()}),
+    };
+    e.managed.lock().complete(&req.operation_id, value.clone());
+    e.save_managed().map_err(err)?;
+    e.event(json!({"type":"managed_operation","operation":action,"operation_id":req.operation_id,"observation_id":req.observation_id,"owner_generation":req.owner_generation,"result":value}));
+    if value["accepted"] == false {
+        Err((StatusCode::CONFLICT, Json(value)))
+    } else {
+        Ok(Json(value))
+    }
 }
 
 fn comparisons(events: &[Value]) -> String {
@@ -840,5 +1169,261 @@ mod http_tests {
         assert_eq!(data["sync_generation"], u64::MAX.to_string());
         service.abort();
         mock.abort();
+    }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+    fn engine() -> Arc<Engine> {
+        let root = std::env::temp_dir().join(format!(
+            "x-managed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        Engine::new(Config {
+            control_mode: "managed".into(),
+            data_root: root,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+    fn req(id: &str) -> managed::Request {
+        serde_json::from_value(
+            json!({"observation_id":"obs","owner_generation":"7","operation_id":id}),
+        )
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn managed_endpoints_reject_unowned_legacy_writes_and_cache_operations() {
+        let e = engine();
+        assert!(lease(&e, &HeaderMap::new()).is_err());
+        assert!(e
+            .agent("POST", "start", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("never contacts"));
+        {
+            let mut s = e.managed.lock();
+            s.owner_generation = 7;
+            s.observation_id = "obs".into();
+        }
+        let a = managed_action(
+            State(e.clone()),
+            UrlPath("record/stop".into()),
+            Json(req("stop-1")),
+        )
+        .await
+        .unwrap()
+        .0;
+        let b = managed_action(
+            State(e.clone()),
+            UrlPath("record/stop".into()),
+            Json(req("stop-1")),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(a, b);
+        let mut stale = req("stale");
+        stale.owner_generation = "6".into();
+        assert!(
+            managed_action(State(e.clone()), UrlPath("record/stop".into()), Json(stale))
+                .await
+                .is_err()
+        );
+        let persisted: managed::State = serde_json::from_slice(
+            &fs::read(e.config.data_root.join("managed-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.owner_generation, 7);
+        assert_eq!(persisted.operations["stop-1"].state, "complete");
+        fs::remove_dir_all(&e.config.data_root).unwrap();
+    }
+    #[tokio::test]
+    async fn owned_stop_drains_and_reconciles_interrupted_operation_without_f_calls() {
+        let e = engine();
+        {
+            let mut s = e.managed.lock();
+            s.owner_generation = 7;
+            s.observation_id = "obs".into();
+            s.prepared = true;
+            s.begin("record/start", &req("interrupted"), false).unwrap();
+        }
+        e.save_managed().unwrap();
+        let value = managed_action(
+            State(e.clone()),
+            UrlPath("stop".into()),
+            Json(req("stop-reconcile")),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(value["state"], "idle");
+        assert!(!e.managed.lock().prepared);
+        assert_eq!(
+            e.managed.lock().operations["interrupted"].result["accepted"],
+            false
+        );
+        assert_eq!(e.view.read().state, "idle");
+        fs::remove_dir_all(&e.config.data_root).unwrap();
+    }
+    #[tokio::test]
+    async fn owned_stop_archives_incomplete_tail_and_releases_but_never_hides_complete_work() {
+        use crate::net::Ring;
+        use sha2::{Digest, Sha256};
+        use xengine_protocol::{T510SpecHeader as Header, PAYLOAD_BYTES};
+        for complete in [false, true] {
+            let e = engine();
+            {
+                let mut state = e.managed.lock();
+                state.owner_generation = 7;
+                state.observation_id = "obs".into();
+                state.prepared = true;
+            }
+            let rings: Vec<_> = (0..16).map(|_| Arc::new(Ring::new(2).unwrap())).collect();
+            for b in 0..if complete { 16 } else { 15 } {
+                let mut h = Header::new_with_sample_rate(1, b, 100, 320_000_000).unwrap();
+                h.sample0 += 3416;
+                h.correction_id = 99;
+                h.source_epoch = 11;
+                rings[b as usize].push(h, &[0; PAYLOAD_BYTES]).unwrap();
+            }
+            // Exercise the real common-tail wait without a GPU: the consumer
+            // completes an already-started spectrum before the stop flag is set.
+            let consumer = if !complete {
+                let ring = Arc::new(Ring::new(2).unwrap());
+                let mut h = Header::new_with_sample_rate(1, 15, 99, 320_000_000).unwrap();
+                h.sample0 += 3416;
+                ring.push(h, &[0; PAYLOAD_BYTES]).unwrap();
+                // The other blocks currently hold frame100; use a fresh aligned
+                // first frame99 followed by the partial frame100 on all 15.
+                let all: Vec<_> = (0..16)
+                    .map(|b| {
+                        if b == 15 {
+                            return ring.clone();
+                        }
+                        let r = Arc::new(Ring::new(3).unwrap());
+                        for n in 99..101 {
+                            let mut h = Header::new_with_sample_rate(1, b, n, 320_000_000).unwrap();
+                            h.sample0 += 3416;
+                            h.correction_id = 99;
+                            h.source_epoch = 11;
+                            r.push(h, &[0; PAYLOAD_BYTES]).unwrap();
+                        }
+                        r
+                    })
+                    .collect();
+                *e.rings.lock() = all.clone();
+                e.stop.store(false, Ordering::Release);
+                e.running.store(true, Ordering::Release);
+                let worker = e.clone();
+                Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    assert!(!worker.stop.load(Ordering::Acquire));
+                    for r in all {
+                        r.advance(1);
+                    }
+                }))
+            } else {
+                *e.rings.lock() = rings;
+                None
+            };
+            let response = managed_action(
+                State(e.clone()),
+                UrlPath("stop".into()),
+                Json(req("stop-tail")),
+            )
+            .await;
+            if let Some(t) = consumer {
+                t.join().unwrap();
+            }
+            let summary = e.view.read().last_drain.clone();
+            let bytes = fs::read(summary["receipt"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["sha256"], hex::encode(Sha256::digest(&bytes)));
+            let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(receipt["observation_id"], "obs");
+            assert_eq!(receipt["tail"]["zero_filled"], false);
+            if complete {
+                assert!(response.is_err());
+                assert_eq!(receipt["tail"]["complete_unprocessed_spectra"], 1);
+                assert!(e.managed.lock().prepared);
+            } else {
+                let value = response.unwrap().0;
+                assert_eq!(value["accepted"], true);
+                assert_eq!(value["state"], "idle");
+                assert_eq!(value["drain"]["tail"], "tail_incomplete");
+                assert_eq!(receipt["tail"]["packets"], 15);
+                assert_eq!(receipt["tail"]["missing_blocks_in_observed_tail"], 1);
+                assert!(!e.managed.lock().prepared);
+                // Retrying the same operation returns the same immutable receipt.
+                let cached = managed_action(
+                    State(e.clone()),
+                    UrlPath("stop".into()),
+                    Json(req("stop-tail")),
+                )
+                .await
+                .unwrap()
+                .0;
+                assert_eq!(value, cached);
+            }
+            assert!(e.rings.lock().is_empty());
+            assert_eq!(status(State(e.clone())).await.0["valid_data"], false);
+            fs::remove_dir_all(&e.config.data_root).unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn managed_status_keeps_large_ids_as_strings_and_no_fake_running() {
+        let e = engine();
+        {
+            let mut m = e.managed.lock();
+            m.owner_generation = 9007199254741001;
+            m.observation_id = "obs".into();
+        }
+        let s = status(State(e.clone())).await.0;
+        assert_eq!(s["owner_generation"], "9007199254741001");
+        assert_eq!(s["observation_id"], "obs");
+        assert_eq!(s["valid_data"], false);
+        fs::remove_dir_all(&e.config.data_root).unwrap();
+    }
+    #[tokio::test]
+    async fn independent_review_summary_is_read_only_and_hashed() {
+        use sha2::{Digest, Sha256};
+        let e = engine();
+        let dir = e.config.data_root.join("measurements/experiment-123");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("result.json"), b"{\"complete\":true}").unwrap();
+        let absent = science_review(State(e.clone()), UrlPath("experiment-123".into()))
+            .await
+            .unwrap()
+            .0;
+        assert!(absent["science_review"].is_null());
+        let bytes = b"{\"state\":\"FAIL\",\"operator_acceptance\":\"pending\"}\n";
+        fs::write(dir.join("science-review.json"), bytes).unwrap();
+        let found = science_review(State(e.clone()), UrlPath("experiment-123".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            found["science_review_sha256"],
+            hex::encode(Sha256::digest(bytes))
+        );
+        assert_eq!(found["science_review"]["state"], "FAIL");
+        assert_eq!(e.recorder.status()["state"], "idle");
+        fs::remove_dir_all(&e.config.data_root).unwrap();
+    }
+    #[test]
+    fn baseline_identity_changes_on_dac_epoch_and_frequency() {
+        let a = json!({"dac":{"dac_phase_epoch":"1","channels":[{"rf_frequency_mhz":220}]},"profile":{"center_mhz":200}});
+        let mut b = a.clone();
+        b["dac"]["dac_phase_epoch"] = json!("2");
+        assert_ne!(source_identity(&a), source_identity(&b));
+        b = a.clone();
+        b["dac"]["channels"][0]["rf_frequency_mhz"] = json!(219);
+        assert_ne!(source_identity(&a), source_identity(&b));
     }
 }

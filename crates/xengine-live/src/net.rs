@@ -213,6 +213,9 @@ impl Reorder {
         ));
         Ok(())
     }
+    pub fn pending_headers(&self) -> Vec<Header> {
+        self.pending.values().map(|(h, _)| *h).collect()
+    }
     pub fn take_gap_span(&mut self) -> Option<(SequenceGap, SequenceGap)> {
         self.gap_first.take().zip(self.gap_last.take())
     }

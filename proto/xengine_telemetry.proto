@@ -10,6 +10,7 @@ message TelemetryConfigReply {
   uint32 rank = 1; string hostname = 2; repeated uint32 blocks = 3;
   uint32 channel_count = 4; uint32 input_count = 5;
   uint32 refresh_hz = 6; uint32 window_spectra = 7;
+  uint64 window_ticks = 8; uint32 sample0_rate_hz = 9; bool selection_supported = 10;
 }
 message MetricSnapshot {
   string state = 1; double packet_rate = 2; uint64 dropped_packets = 3;
@@ -41,6 +42,11 @@ message TelemetryFrame {
   uint32 sample_rate_hz = 23;
   uint64 expected_frames = 24;
   uint64 invalid_frames = 25;
+  uint64 model_reference_sample0 = 26;
+  uint64 model_valid_until_sample0 = 27;
+  uint64 source_epoch = 28;
+  uint64 source_model_id = 29;
+  string observation_id = 30; string owner_generation = 31; string config_hash = 32;
 }
 
 service TelemetryService {

@@ -1,5 +1,7 @@
 //! Independent current eight-input data plane. No dependency on time_rx.
+mod drain;
 mod integrity;
+mod managed;
 mod net;
 mod record;
 mod review;
@@ -39,6 +41,7 @@ use xengine_xdp::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub control_mode: String,
     pub interface: String,
     pub board_agent_url: String,
     pub board_id: u16,
@@ -57,6 +60,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            control_mode: "standalone".into(),
             interface: "enp1s0f0np0".into(),
             board_agent_url: "http://192.168.100.117:8010".into(),
             board_id: 1,
@@ -124,10 +128,12 @@ pub(crate) struct View {
     pub hardware: Value,
     pub source: Value,
     pub baseline: Option<(Arc<NativeProduct>, Value)>,
+    pub baseline_source: Value,
     pub rate: u32,
     pub center_hz: f64,
     pub events: VecDeque<Value>,
     pub comparisons: std::collections::HashMap<String, u64>,
+    pub last_drain: Value,
 }
 pub(crate) struct Engine {
     pub config: Config,
@@ -136,6 +142,12 @@ pub(crate) struct Engine {
     pub recorder: Recorder,
     pub stop: Arc<AtomicBool>,
     pub running: AtomicBool,
+    pub rx_stop: AtomicBool,
+    pub last_rx_ms: AtomicU64,
+    pub rings: Mutex<Vec<Arc<Ring>>>,
+    pub reorder_tail: Mutex<Vec<Vec<Header>>>,
+    pub managed: Mutex<managed::State>,
+    pub managed_gate: tokio::sync::Mutex<()>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     pub agent_gate: tokio::sync::Mutex<()>,
     pub client: reqwest::Client,
@@ -146,11 +158,23 @@ impl Engine {
     pub(crate) fn new(config: Config) -> Result<Arc<Self>> {
         fs::create_dir_all(&config.data_root)?;
         let telemetry = TelemetryHub::new(0, "spark-426d".into(), (0..16).collect(), 4096, 8);
+        telemetry.configure_data_time(32_000_000, 320_000_000);
         let metrics = Metrics::new()?;
         metrics.engine_state.set(1);
         metrics.logical_input_count.set(8);
         metrics.frequency_block_count.set(16);
         metrics.channels_per_block.set(256);
+        let managed_state = if config.data_root.join("managed-state.json").exists() {
+            serde_json::from_slice(&fs::read(config.data_root.join("managed-state.json"))?)?
+        } else {
+            managed::State::default()
+        };
+        let reconcile = config.control_mode == "managed"
+            && (managed_state.prepared
+                || managed_state
+                    .operations
+                    .values()
+                    .any(|op| op.state == "pending"));
         Ok(Arc::new(Self {
             recorder: Recorder::new(config.data_root.join("measurements")),
             config,
@@ -165,20 +189,37 @@ impl Engine {
             view: RwLock::new(View {
                 rows: VecDeque::new(),
                 last_update: Instant::now() - Duration::from_secs(3600),
-                state: "idle".into(),
-                error: String::new(),
+                state: if reconcile {
+                    "reconciliation_required"
+                } else {
+                    "idle"
+                }
+                .into(),
+                error: if reconcile {
+                    "previous observation requires Hub stop/drain reconciliation".into()
+                } else {
+                    String::new()
+                },
                 contract: None,
                 grid: None,
                 hardware: Value::Null,
                 source: Value::Null,
                 baseline: None,
+                baseline_source: Value::Null,
                 rate: 320_000_000,
                 center_hz: 200_000_000.,
                 events: VecDeque::new(),
                 comparisons: std::collections::HashMap::new(),
+                last_drain: Value::Null,
             }),
             stop: Arc::new(AtomicBool::new(true)),
             running: AtomicBool::new(false),
+            rx_stop: AtomicBool::new(true),
+            last_rx_ms: AtomicU64::new(0),
+            rings: Mutex::new(Vec::new()),
+            reorder_tail: Mutex::new(vec![Vec::new(); 16]),
+            managed: Mutex::new(managed_state),
+            managed_gate: tokio::sync::Mutex::new(()),
             threads: Mutex::new(Vec::new()),
             agent_gate: tokio::sync::Mutex::new(()),
             client: reqwest::Client::builder()
@@ -188,7 +229,13 @@ impl Engine {
             metrics,
         }))
     }
-    pub(crate) fn event(&self, v: Value) {
+    pub(crate) fn event(&self, mut v: Value) {
+        if self.config.control_mode == "managed" {
+            let owner = self.managed.lock();
+            v["observation_id"] = json!(owner.observation_id);
+            v["owner_generation"] = json!(owner.owner_generation.to_string());
+            v["config_hash"] = json!(owner.contract.as_ref().map(|c| &c.config_hash));
+        }
         let mut view = self.view.write();
         view.events.push_back(v.clone());
         while view.events.len() > 256 {
@@ -251,6 +298,9 @@ impl Engine {
         operation: &str,
         body: Option<Value>,
     ) -> Result<Value> {
+        if self.config.control_mode == "managed" {
+            bail!("managed X-engine never contacts Board Agent; use Hub source/readback control")
+        }
         let _guard = self.agent_gate.lock().await;
         if method != "GET" && operation != "stop" && operation != "start" && self.recorder.formal()
         {
@@ -357,7 +407,21 @@ impl Engine {
             json!({"error":e,"counters":self.counters.value()}).to_string(),
         );
     }
-    fn publish(&self, mut row: NativeProduct) {
+    fn publish(&self, row: NativeProduct) {
+        self.publish_product(row, false);
+    }
+    fn publish_product(&self, mut row: NativeProduct, final_row: bool) {
+        if self.config.control_mode == "managed" {
+            let state = self.managed.lock();
+            if state
+                .contract
+                .as_ref()
+                .and_then(|c| c.tracking_plan.as_ref())
+                .is_some_and(|p| !p.accepts(&row))
+            {
+                row.flags |= 256;
+            }
+        }
         if let Some(g) = self.view.read().grid {
             row.expected_frames = (row.sample0_end - g.epoch).div_ceil(g.stride)
                 - (row.sample0_start - g.epoch).div_ceil(g.stride);
@@ -371,7 +435,11 @@ impl Engine {
         self.recorder.counters(self.counters.value());
         let row = Arc::new(row);
         let n = self.counters.rows.fetch_add(1, Ordering::Relaxed) + 1;
-        self.recorder.row(row.clone());
+        if final_row {
+            self.recorder.tail_row(row.clone());
+        } else {
+            self.recorder.row(row.clone());
+        }
         let mut v = self.view.write();
         v.rows.push_back((n, row.clone()));
         while v.rows.len() > 600 {
@@ -379,8 +447,16 @@ impl Engine {
         }
         v.last_update = Instant::now();
         if v.error.is_empty() {
-            v.state = "running".into();
-            self.metrics.engine_state.set(3);
+            let valid = row.flags & !1 == 0
+                && row.invalid_frames == 0
+                && row.n_valid.iter().all(|&n| n > 0);
+            v.state = if valid {
+                "running"
+            } else {
+                "waiting_valid_data"
+            }
+            .into();
+            self.metrics.engine_state.set(if valid { 3 } else { 2 });
         }
         drop(v);
         let pairs = xengine_core::current::pair_list();
@@ -398,8 +474,31 @@ impl Engine {
                 im[k * 4096 + bin] = i as f32;
             }
         }
+        let (observation_id, owner_generation, config_hash) = {
+            let owner = self.managed.lock();
+            (
+                owner.observation_id.clone(),
+                owner.owner_generation.to_string(),
+                owner
+                    .contract
+                    .as_ref()
+                    .map(|c| c.config_hash.clone())
+                    .unwrap_or_default(),
+            )
+        };
         self.telemetry.publish(TelemetryFrame {
-            protocol_version: 4,
+            observation_id,
+            owner_generation,
+            config_hash,
+            protocol_version: self
+                .view
+                .read()
+                .contract
+                .map_or(4, |c| u32::from(c.version)),
+            model_reference_sample0: row.model.model_reference_sample0,
+            model_valid_until_sample0: row.model.model_valid_until_sample0,
+            source_epoch: row.model.source_epoch,
+            source_model_id: row.model.source_model_id,
             correction_id: row.model.correction_id,
             model_tag: row.model.model_tag,
             effective_sample0: row.model.effective_sample0,
@@ -447,22 +546,41 @@ impl Engine {
         if self.recorder.active() {
             bail!("recording must finish before starting")
         }
-        self.agent("POST", "stop", None).await?;
-        let source = self.agent("GET", "status", None).await?;
-        if source["core_version"] != "0x00010038" {
-            bail!("F-engine is not current core 0x00010038")
-        }
-        let h = self.agent("GET", "correction", None).await?;
-        if h["board_id"].as_u64() != Some(u64::from(self.config.board_id)) {
-            bail!("board identity mismatch")
-        }
-        let rate = h["sample_rate_msps"]
-            .as_u64()
-            .ok_or_else(|| anyhow!("missing sample rate"))? as u32
-            * 1_000_000;
-        if ![160_000_000, 320_000_000].contains(&rate) {
-            bail!("unsupported sample rate")
-        }
+        let rate = if self.config.control_mode == "managed" {
+            let contract = self
+                .managed
+                .lock()
+                .contract
+                .clone()
+                .ok_or_else(|| anyhow!("missing managed contract"))?;
+            contract.validate(self.config.board_id)?;
+            let mut v = self.view.write();
+            v.source = contract.source.clone();
+            v.hardware = contract.hardware.clone();
+            v.center_hz = contract.center_hz;
+            contract.sample_rate_hz
+        } else {
+            self.agent("POST", "stop", None).await?;
+            let source = self.agent("GET", "status", None).await?;
+            if !matches!(
+                source["core_version"].as_str(),
+                Some("0x00010038" | "0x00010039")
+            ) {
+                bail!("F-engine is not current core38/core39")
+            }
+            let h = self.agent("GET", "correction", None).await?;
+            if h["board_id"].as_u64() != Some(u64::from(self.config.board_id)) {
+                bail!("board identity mismatch")
+            }
+            let rate = h["sample_rate_msps"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("missing sample rate"))? as u32
+                * 1_000_000;
+            if ![160_000_000, 320_000_000].contains(&rate) {
+                bail!("unsupported sample rate")
+            }
+            rate
+        };
         for t in self.threads.lock().drain(..) {
             let _ = t.join();
         }
@@ -477,14 +595,17 @@ impl Engine {
             v.error.clear();
             v.state = "starting".into();
         }
+        *self.reorder_tail.lock() = vec![Vec::new(); 16];
         self.counters.rx_sample0.store(0, Ordering::Relaxed);
         self.counters.last_sample0.store(0, Ordering::Relaxed);
         self.counters.queue_high.store(0, Ordering::Relaxed);
+        self.rx_stop.store(false, Ordering::Release);
         self.stop.store(false, Ordering::Release);
         tracing::info!(board_id=self.config.board_id,rate_hz=rate,counters=%self.counters.value(),"observation initializing");
         let rings: Vec<_> = (0..16)
             .map(|_| Ring::new(self.config.ring_slots).map(Arc::new))
             .collect::<Result<_>>()?;
+        *self.rings.lock() = rings.clone();
         let mut sockets = Vec::new();
         for _ in 0..16 {
             sockets.push(PacketMmapRx::open(
@@ -503,6 +624,15 @@ impl Engine {
             )?);
         }
         let (tx, rx) = bounded::<Result<()>>(17);
+        let expected_protocol = if self.config.control_mode == "managed" {
+            self.managed
+                .lock()
+                .contract
+                .as_ref()
+                .map(|c| c.protocol_version)
+        } else {
+            None
+        };
         for (index, mut socket) in sockets.into_iter().enumerate() {
             let engine = self.clone();
             let ring = rings[index].clone();
@@ -510,13 +640,16 @@ impl Engine {
             let t = std::thread::Builder::new()
                 .name(format!("xengine-rx-{index}"))
                 .spawn(move || {
+                    let mut q = Reorder::default();
                     let result = (|| -> Result<()> {
                         net::pin(engine.config.rx_cpus[index])?;
                         ready.send(Ok(()))?;
-                        let mut q = Reorder::default();
                         let mut stats = Instant::now();
                         let mut prior = (0, 0);
-                        while !engine.stop.load(Ordering::Acquire) {
+                        while !engine.rx_stop.load(Ordering::Acquire)
+                            && !engine.stop.load(Ordering::Acquire)
+                        {
+                            let mut received = false;
                             socket.receive_batch(|wire| {
                                 let (src, dst, data) = udp_payload(wire)?;
                                 let (h, p) = match Header::validate_datagram(data, src, dst) {
@@ -534,6 +667,13 @@ impl Engine {
                                 {
                                     bail!("board/sample-rate identity changed")
                                 };
+                                if expected_protocol.is_some_and(|p| p != h.version) {
+                                    bail!("packet protocol differs from approved contract")
+                                }
+                                if ![4, 5].contains(&h.version) {
+                                    bail!("legacy packet is replay-only")
+                                }
+                                received = true;
                                 engine.counters.packets.fetch_add(1, Ordering::Relaxed);
                                 engine.metrics.accepted_packets.inc();
                                 engine
@@ -553,6 +693,14 @@ impl Engine {
                                 }
                                 Ok(())
                             })?;
+                            if received {
+                                engine.last_rx_ms.store(
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)?
+                                        .as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
                             q.expire(&ring, if rate == 320_000_000 { 4096 } else { 8192 })?;
                             if stats.elapsed() > Duration::from_millis(500) {
                                 engine
@@ -563,6 +711,7 @@ impl Engine {
                         engine.receive_integrity(index, &socket, &mut q, &mut prior, &ring)?;
                         Ok(())
                     })();
+                    engine.reorder_tail.lock()[index] = q.pending_headers();
                     if let Err(e) = result {
                         let _ = ready.try_send(Err(anyhow!(e.to_string())));
                         engine.fault(format!("RX{index}: {e:#}"));
@@ -587,6 +736,10 @@ impl Engine {
                 .context("receiver/GPU ready timeout")??;
         }
         self.running.store(true, Ordering::Release);
+        if self.config.control_mode == "managed" {
+            self.view.write().state = "prepared".into();
+            return Ok(());
+        }
         self.agent(
             "POST",
             "start",
@@ -596,17 +749,161 @@ impl Engine {
         Ok(())
     }
     async fn halt(self: &Arc<Self>) -> Result<()> {
-        self.stop.store(true, Ordering::Release);
-        self.running.store(false, Ordering::Release);
-        self.recorder.stop("operator stopped observation");
-        let stopped = self.agent("POST", "stop", None).await;
-        for t in self.threads.lock().drain(..) {
-            let _ = t.join();
+        self.drain(true).await
+    }
+    async fn drain(self: &Arc<Self>, requested: bool) -> Result<()> {
+        let prior_error = self.view.read().error.clone();
+        let recording_before = self.recorder.status();
+        self.view.write().state = "draining".into();
+        let mut errors = Vec::<String>::new();
+        if self.config.control_mode != "managed" {
+            if let Err(error) = self.agent("POST", "stop", None).await {
+                errors.push(format!("F stop outcome unknown: {error:#}"));
+            }
         }
-        self.view.write().state = "idle".into();
-        self.metrics.engine_state.set(1);
-        tracing::info!(counters=%self.counters.value(),"observation stopped");
-        stopped?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // F flushes its pipeline on stop. Wait for bounded network silence,
+        // freeze producers, then correlate every remaining common spectrum.
+        if requested {
+            loop {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as u64;
+                if now.saturating_sub(self.last_rx_ms.load(Ordering::Relaxed)) >= 500 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    errors.push("input did not become quiet before drain deadline".into());
+                    self.recorder
+                        .stop("drain failed: input did not become quiet");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.rx_stop.store(true, Ordering::Release);
+        let producers: Vec<_> = {
+            let mut handles = self.threads.lock();
+            let n = handles.len().min(16);
+            handles.drain(..n).collect()
+        };
+        let panicked = tokio::task::spawn_blocking(move || {
+            producers
+                .into_iter()
+                .map(|t| usize::from(t.join().is_err()))
+                .sum::<usize>()
+        })
+        .await?;
+        if panicked != 0 {
+            errors.push(format!("{panicked} receiver threads panicked"));
+        }
+        if requested && !self.stop.load(Ordering::Acquire) {
+            loop {
+                // After the producers joined, an empty block means no more
+                // complete spectra exist. The GPU may finish its current batch.
+                let common_tail_exhausted = {
+                    let rings = self.rings.lock();
+                    rings.is_empty() || rings.iter().any(|r| r.len() == 0)
+                };
+                if common_tail_exhausted {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    errors.push("complete spectra remained at consumer drain deadline".into());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        self.stop.store(true, Ordering::Release);
+        let consumers: Vec<_> = self.threads.lock().drain(..).collect();
+        let panicked = tokio::task::spawn_blocking(move || {
+            consumers
+                .into_iter()
+                .map(|t| usize::from(t.join().is_err()))
+                .sum::<usize>()
+        })
+        .await?;
+        if panicked != 0 {
+            errors.push(format!("{panicked} consumer threads panicked"));
+        }
+        let stride = if self.view.read().rate == 160_000_000 {
+            8192
+        } else {
+            4096
+        };
+        let tail = drain::tail(&self.rings.lock(), &self.reorder_tail.lock(), stride);
+        if tail["complete_unprocessed_spectra"].as_u64().unwrap_or(0) != 0 {
+            errors.push(
+                "complete spectra remain unprocessed; tail is not only a flushed suffix".into(),
+            );
+        }
+        if self.reorder_tail.lock().iter().any(|q| !q.is_empty()) {
+            errors.push("reorder queue did not settle before drain".into());
+        }
+        self.running.store(false, Ordering::Release);
+        self.recorder.counters(self.counters.value());
+        self.event(json!({"type":"drain_tail","classification":tail["classification"],
+            "packets":tail["packets"],"incomplete_spectra":tail["incomplete_spectra"],"errors":errors}));
+        if self.recorder.active() {
+            self.recorder.stop(if errors.is_empty() {
+                "operator stopped before requested recording window ended"
+            } else {
+                "drain execution failed before recording completed"
+            });
+        }
+        let writer_deadline = Instant::now() + Duration::from_secs(30);
+        while self.recorder.active() && Instant::now() < writer_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if self.recorder.active() {
+            errors.push("writer did not seal before drain deadline".into());
+        }
+        let recording_after = self.recorder.status();
+        if recording_after["state"] == "failed" && recording_after["sealed"] != true {
+            errors.push("writer failed before sealing its evidence".into());
+        }
+        let last_complete = self
+            .view
+            .read()
+            .grid
+            .map(|_| self.counters.last_sample0.load(Ordering::Relaxed));
+        let owner = self.managed.lock().public();
+        let (sample_rate, last_model) = {
+            let view = self.view.read();
+            (
+                view.rate,
+                view.rows.back().map(|(_, r)| web::identity(r.model)),
+            )
+        };
+        let receipt = json!({"schema":1,"type":"drain_receipt","requested":requested,
+            "observation_id":owner["observation_id"],"owner_generation":owner["owner_generation"],
+            "config_hash":owner["contract"]["config_hash"],"board_id":self.config.board_id,
+            "sample_rate_hz":sample_rate,"prior_stream_error":prior_error,
+            "last_complete_sample0":last_complete.map(|n|n.to_string()),
+            "common_end_sample0_exclusive":last_complete.and_then(|n|n.checked_add(stride)).map(|n|n.to_string()),
+            "last_product_model":last_model,
+            "tail":tail,"recording_before":recording_before,"recording_after":recording_after,
+            "counters":self.counters.value(),"errors":errors,"resources_released":!self.recorder.active()});
+        // Retain rings if persistence fails: never discard the only tail evidence.
+        let summary = match drain::save(&self.config.data_root, &receipt) {
+            Ok(summary) => summary,
+            Err(error) => {
+                self.fault(format!("cannot persist drain receipt: {error:#}"));
+                return Err(error);
+            }
+        };
+        self.view.write().last_drain = summary;
+        self.rings.lock().clear();
+        self.reorder_tail.lock().iter_mut().for_each(Vec::clear);
+        self.view.write().state = if errors.is_empty() { "idle" } else { "faulted" }.into();
+        self.metrics
+            .engine_state
+            .set(if errors.is_empty() { 1 } else { 5 });
+        self.view.write().error = errors.join("; ");
+        if !errors.is_empty() {
+            bail!("{}", errors.join("; "))
+        }
         Ok(())
     }
 }
@@ -614,6 +911,17 @@ struct Hooks(Arc<Engine>);
 #[async_trait]
 impl LifecycleHooks for Hooks {
     async fn start(&self, request: &StartObservationRequest) -> Result<()> {
+        if self.0.config.control_mode == "managed" {
+            bail!("managed mode requires owned /api/managed control; unowned gRPC writes are rejected")
+        }
+        if request.epoch_sample0.is_some()
+            || request.integration_frames != 1
+            || request.frequency_average != 1
+            || ![4096, 8192].contains(&request.sample0_stride_raw)
+            || request.pfb_coefficient_id != "current-pfb8"
+        {
+            bail!("unsupported current integration/frequency/epoch/PFB contract")
+        }
         if request.active_board_ids != vec![u32::from(self.0.config.board_id)]
             || request.input_map.len() != 8
             || request.input_map.iter().enumerate().any(|(n, m)| {
@@ -627,21 +935,40 @@ impl LifecycleHooks for Hooks {
                 "current deployment requires the exact eight-lane board map and no GPU phase table"
             );
         }
+        if request.delay_model_version != "fengine-current"
+            || request.phase_model_version != "fengine-current"
+        {
+            bail!("unsupported delay/phase model: corrections must execute in F-engine")
+        }
+        let hardware = self.0.agent("GET", "correction", None).await?;
+        let expected_stride = match hardware["sample_rate_msps"].as_u64() {
+            Some(320) => 4096,
+            Some(160) => 8192,
+            _ => bail!("unsupported F sample rate"),
+        };
+        if request.sample0_stride_raw != expected_stride {
+            bail!("requested sample stride differs from F hardware")
+        }
         let result = self.0.start().await;
         if let Err(e) = &result {
             self.0.fault(format!("start: {e:#}"));
         }
         result
     }
-    async fn stop(&self, _: &str, _: bool) -> Result<()> {
-        self.0.halt().await
+    async fn stop(&self, _: &str, drain: bool) -> Result<()> {
+        if self.0.config.control_mode == "managed" {
+            bail!("managed mode requires owned /api/managed control")
+        }
+        self.0.drain(drain).await
     }
     fn runtime_status(&self) -> RuntimeStatus {
         let v = self.0.view.read();
         RuntimeStatus {
             engine_state: Some(match v.state.as_str() {
                 "running" => xengine_control::proto::EngineState::Running,
-                "starting" => xengine_control::proto::EngineState::Starting,
+                "starting" | "prepared" | "waiting_valid_data" => {
+                    xengine_control::proto::EngineState::Starting
+                }
                 "faulted" => xengine_control::proto::EngineState::Faulted,
                 _ => xengine_control::proto::EngineState::Idle,
             }),
@@ -792,6 +1119,8 @@ fn processor(
             let mut old = row.take().unwrap();
             if old.sample0_end > h.sample0 {
                 old.sample0_end = h.sample0;
+                old.expected_frames = (old.sample0_end - g.epoch).div_ceil(stride)
+                    - (old.sample0_start - g.epoch).div_ceil(stride);
                 old.flags |= 1;
             }
             e.publish(old);
@@ -800,12 +1129,26 @@ fn processor(
             let mut r = NativeProduct::new(g, bucket, rate, e.config.board_id, id);
             if h.sample0 > g.epoch + (bucket * BUCKET_TICKS).div_ceil(stride) * stride {
                 r.sample0_start = h.sample0;
+                r.expected_frames = (r.sample0_end - g.epoch).div_ceil(stride)
+                    - (r.sample0_start - g.epoch).div_ceil(stride);
                 r.flags |= 1;
             }
             row = Some(r);
         }
         if headers.iter().any(|h| !h.correction_valid()) {
             row.as_mut().unwrap().invalid_frames += 1;
+            row.as_mut().unwrap().invalid_correction_flags |= headers.iter().fold(0, |flags, h| {
+                flags
+                    | if h.correction_flags == 0 {
+                        128
+                    } else if h.version >= 5 && h.sample0 >= h.model_valid_until_sample0 {
+                        h.correction_flags | xengine_protocol::MODEL_EXPIRED
+                    } else if h.version >= 5 && h.sample0 < h.model_reference_sample0 {
+                        h.correction_flags | xengine_protocol::TIME_INVALID
+                    } else {
+                        h.correction_flags
+                    }
+            });
             e.counters.invalid_frames.fetch_add(1, Ordering::Relaxed);
             e.counters.consumed.fetch_add(16, Ordering::Relaxed);
             for r in rings {
@@ -949,24 +1292,41 @@ fn processor(
             .store(h.sample0 + (count as u64 - 1) * stride, Ordering::Relaxed);
     }
     if let Some(mut r) = row {
-        r.sample0_end = expected.unwrap_or(r.sample0_start);
-        r.flags |= 1;
-        e.publish(r);
+        if let Some(g) = grid {
+            let next = expected.unwrap_or(r.sample0_start);
+            drain::finish_row(&mut r, g, next);
+        }
+        e.publish_product(r, true);
     }
     Ok(())
 }
 
 pub async fn run(path: &Path, validate: bool) -> Result<()> {
     let config: Config = serde_yaml::from_slice(&fs::read(path)?)?;
-    if config.rx_cpus.len() != 16
+    if !matches!(config.control_mode.as_str(), "standalone" | "managed")
+        || config.rx_cpus.len() != 16
         || config.gpu_batch == 0
         || config.gpu_batch > 512
         || config.ring_slots < 1024
     {
         bail!("invalid current receive geometry")
     };
+    for address in [&config.grpc, &config.telemetry] {
+        if !address.parse::<std::net::SocketAddr>()?.ip().is_loopback() {
+            bail!("gRPC and telemetry must listen on loopback")
+        }
+    }
+    if config.control_mode == "managed"
+        && !config
+            .listen
+            .parse::<std::net::SocketAddr>()?
+            .ip()
+            .is_loopback()
+    {
+        bail!("managed control must listen on loopback")
+    }
     if validate {
-        println!("valid current v4 eight-input configuration; no capture or hardware writes");
+        println!("valid current v4/v5 eight-input configuration; no capture or hardware writes");
         return Ok(());
     }
     let engine = Engine::new(config.clone())?;
@@ -982,9 +1342,23 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
         engine.metrics.clone(),
     ));
     servers.spawn(web::serve(engine.clone()));
+    let watching = engine.clone();
+    let watchdog = tokio::spawn(async move {
+        loop {
+            let age = watching.view.read().last_update.elapsed();
+            watching
+                .recorder
+                .check_data_timeout(age, Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
     let polling = engine.clone();
     let poller = tokio::spawn(async move {
         loop {
+            if polling.config.control_mode == "managed" {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             match polling.agent("GET", "status", None).await {
                 Ok(source) => {
                     if let Some(hardware) = source.get("correction").filter(|h| h.is_object()) {
@@ -1014,7 +1388,7 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
     poller.abort();
-    engine.stop.store(true, Ordering::Release);
+    watchdog.abort();
     if let Err(e) = &outcome {
         engine.fault(format!("service: {e:#}"));
     }

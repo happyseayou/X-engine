@@ -38,9 +38,20 @@ impl TelemetryHub {
                 input_count: inputs,
                 refresh_hz: 10,
                 window_spectra: 3000,
+                selection_supported: true,
+                ..Default::default()
             })),
             overwritten: Arc::new(AtomicU64::new(0)),
         }
+    }
+    /// Current receiver emits every pair on 100 ms data-time windows. Frame
+    /// counts alternate, so no fixed spectrum count or ignored selection.
+    pub fn configure_data_time(&self, window_ticks: u64, rate_hz: u32) {
+        let mut c = self.config.write();
+        c.window_spectra = 0;
+        c.window_ticks = window_ticks;
+        c.sample0_rate_hz = rate_hz;
+        c.selection_supported = false;
     }
     pub fn publish(&self, mut frame: TelemetryFrame) {
         if self.sender.receiver_count() == 0 {
@@ -81,6 +92,12 @@ impl TelemetryService for TelemetryHub {
         request: Request<SelectionRequest>,
     ) -> std::result::Result<Response<SelectionReply>, Status> {
         let value = request.into_inner();
+        if !self.config.read().selection_supported || !value.input_ids.is_empty() {
+            return Ok(Response::new(SelectionReply {
+                accepted: false,
+                error: "current telemetry emits every input/pair; selection is unsupported".into(),
+            }));
+        }
         if value.baselines.len() > 8 {
             return Ok(Response::new(SelectionReply {
                 accepted: false,

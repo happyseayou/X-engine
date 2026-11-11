@@ -58,6 +58,10 @@ async fn proxy(State(b): State<Arc<Backend>>, request: Request) -> Response {
         .map(|v| v.as_str())
         .unwrap_or("/api/status")
         .to_owned();
+    if path.starts_with("/api/managed/") && method != axum::http::Method::GET {
+        return Response::builder().status(StatusCode::FORBIDDEN).header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(r#"{"error":"managed writes are local Processor Agent operations; use Center-HUB"}"#)).unwrap();
+    }
     let qualification = request.headers().get("X-Xengine-Qualification").cloned();
     let body = match to_bytes(request.into_body(), 2 * 1024 * 1024).await {
         Ok(v) => v,

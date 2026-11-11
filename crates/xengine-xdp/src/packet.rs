@@ -23,7 +23,14 @@ pub struct WireSpec<'a> {
 }
 
 pub fn build_wire_packet(spec: &WireSpec<'_>) -> Result<Vec<u8>, PacketError> {
-    let mut out = vec![0u8; WIRE_PACKET_BYTES];
+    let mut out = vec![
+        0u8;
+        ETHERNET_HEADER
+            + IPV4_HEADER
+            + UDP_HEADER
+            + spec.header.header_bytes()
+            + spec.payload.len()
+    ];
     write_wire_packet(&mut out, spec)?;
     Ok(out)
 }
@@ -32,7 +39,8 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     if spec.payload.len() != xengine_protocol::PAYLOAD_BYTES {
         return Err(PacketError::Payload(spec.payload.len()));
     }
-    if out.len() != WIRE_PACKET_BYTES {
+    let datagram_len = spec.header.header_bytes() + spec.payload.len();
+    if out.len() != ETHERNET_HEADER + IPV4_HEADER + UDP_HEADER + datagram_len {
         return Err(PacketError::WireLength(out.len()));
     }
     out[0..6].copy_from_slice(&spec.destination_mac);
@@ -41,8 +49,7 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     let ip = &mut out[ETHERNET_HEADER..ETHERNET_HEADER + IPV4_HEADER];
     ip[0] = 0x45;
     ip[1] = 0;
-    ip[2..4]
-        .copy_from_slice(&((IPV4_HEADER + UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
+    ip[2..4].copy_from_slice(&((IPV4_HEADER + UDP_HEADER + datagram_len) as u16).to_be_bytes());
     ip[4..6].copy_from_slice(&0u16.to_be_bytes());
     ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     ip[8] = 64;
@@ -56,29 +63,34 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     let udp = &mut out[udp_start..udp_start + UDP_HEADER];
     udp[0..2].copy_from_slice(&spec.source_port.to_be_bytes());
     udp[2..4].copy_from_slice(&spec.destination_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&((UDP_HEADER + UDP_PAYLOAD_BYTES) as u16).to_be_bytes());
+    udp[4..6].copy_from_slice(&((UDP_HEADER + datagram_len) as u16).to_be_bytes());
     // IPv4 UDP checksum deliberately zero, matching the T510 RTL stream.
     udp[6..8].copy_from_slice(&0u16.to_be_bytes());
     let data = udp_start + UDP_HEADER;
-    out[data..data + xengine_protocol::HEADER_BYTES].copy_from_slice(&spec.header.encode());
-    out[data + xengine_protocol::HEADER_BYTES..].copy_from_slice(spec.payload);
+    out[data..data + spec.header.header_bytes()].copy_from_slice(&spec.header.encode());
+    out[data + spec.header.header_bytes()..].copy_from_slice(spec.payload);
     Ok(())
 }
 
 pub fn udp_payload(wire: &[u8]) -> Result<(u16, u16, &[u8]), PacketError> {
-    let (ip, expected_len) = match wire.len() {
-        WIRE_PACKET_BYTES => {
-            if u16::from_be_bytes([wire[12], wire[13]]) != 0x0800 {
-                return Err(PacketError::NotUdpIpv4);
-            }
-            (ETHERNET_HEADER, WIRE_PACKET_BYTES)
+    if wire.len() < IPV4_HEADER + UDP_HEADER {
+        return Err(PacketError::WireLength(wire.len()));
+    }
+    let is_l3 =
+        wire[0] == 0x45 && usize::from(u16::from_be_bytes([wire[2], wire[3]])) == wire.len();
+    let ip = if is_l3 {
+        0
+    } else {
+        if wire.len() < ETHERNET_HEADER + IPV4_HEADER + UDP_HEADER || wire[12..14] != [0x08, 0x00] {
+            return Err(PacketError::NotUdpIpv4);
         }
-        L3_PACKET_BYTES => (0, L3_PACKET_BYTES),
-        _ => {
-            return Err(PacketError::WireLength(wire.len()));
-        }
+        ETHERNET_HEADER
     };
-    if wire.len() != expected_len || wire[ip + 9] != 17 {
+    if wire[ip] >> 4 != 4 || wire[ip + 9] != 17 || wire[ip + 6] & 0x3f != 0 || wire[ip + 7] != 0 {
+        return Err(PacketError::NotUdpIpv4);
+    }
+    let length = u16::from_be_bytes([wire[ip + 2], wire[ip + 3]]) as usize;
+    if length + ip != wire.len() {
         return Err(PacketError::WireLength(wire.len()));
     }
     let ihl = usize::from(wire[ip] & 0x0f) * 4;
@@ -86,6 +98,10 @@ pub fn udp_payload(wire: &[u8]) -> Result<(u16, u16, &[u8]), PacketError> {
         return Err(PacketError::NotUdpIpv4);
     }
     let udp = ip + ihl;
+    let udp_len = u16::from_be_bytes([wire[udp + 4], wire[udp + 5]]) as usize;
+    if udp_len < UDP_HEADER || udp + udp_len != wire.len() {
+        return Err(PacketError::WireLength(wire.len()));
+    }
     let source_port = u16::from_be_bytes([wire[udp], wire[udp + 1]]);
     let destination_port = u16::from_be_bytes([wire[udp + 2], wire[udp + 3]]);
     Ok((source_port, destination_port, &wire[udp + UDP_HEADER..]))

@@ -39,3 +39,52 @@ fn real_current_packets_match_independent_fengine_decoder() {
         assert_eq!(h.fft_shift, 0x0556);
     }
 }
+
+#[test]
+fn v5_preserves_v4_prefix_and_varying_header_offsets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let raw = std::fs::read(root.join("current-v4-block-00.bin")).unwrap();
+    let (mut h, p) = T510SpecHeader::validate_datagram(&raw, 4008, 4308).unwrap();
+    h.version = 5;
+    h.model_reference_sample0 = h.sample0 - 4096;
+    h.model_valid_until_sample0 = h.sample0 + 4096;
+    h.source_epoch = 9007199254741001;
+    h.source_model_id = 42;
+    let encoded = h.encode();
+    assert_eq!(encoded.len(), 192);
+    assert_eq!(&encoded[8..160], &raw[8..160]);
+    let mut packet = encoded;
+    packet.extend_from_slice(p);
+    let (decoded, payload) = T510SpecHeader::validate_datagram(&packet, 4008, 4308).unwrap();
+    assert_eq!(decoded, h);
+    assert_eq!(payload, p);
+    assert!(decoded.correction_valid());
+    h.sample0 = h.model_valid_until_sample0;
+    assert!(!h.correction_valid());
+    h.sample0 -= 1;
+    h.correction_flags = MODEL_EXPIRED;
+    assert!(!h.correction_valid());
+    h.correction_flags = TIME_INVALID;
+    assert!(!h.correction_valid());
+}
+#[test]
+fn legacy_headers_do_not_consume_payload_as_correction_metadata() {
+    for version in [2, 3, 4, 5] {
+        let mut h = T510SpecHeader::new(1, 0, 17);
+        h.version = version;
+        if version < 4 {
+            h.correction_id = 0;
+            h.model_tag = 0;
+            h.effective_sample0 = 0;
+            h.configuration_crc32 = 0;
+        }
+        let mut packet = h.encode();
+        packet.extend(std::iter::repeat_n(0xff, 8192));
+        let (decoded, p) = T510SpecHeader::validate_datagram(&packet, 4008, 4308).unwrap();
+        assert_eq!(p, &vec![0xff; 8192]);
+        assert_eq!(decoded.correction_id, 0);
+        assert_eq!(decoded.source_epoch, 0);
+        assert_eq!(decoded.model_valid_until_sample0, u64::MAX);
+        assert_eq!(decoded.version, version);
+    }
+}

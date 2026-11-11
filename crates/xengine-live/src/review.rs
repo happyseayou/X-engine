@@ -32,7 +32,8 @@ pub fn run(root: &Path) -> Result<Value> {
             bail!("missing metadata integrity entry: {name}")
         }
     }
-    let formal = result["mode"] == "formal";
+    let formal = result["mode"] == "formal" || result["mode"] == "fixed_model";
+    let tracking = result["mode"] == "approved_tracking_plan";
     let settings: Value = serde_json::from_slice(&fs::read(root.join("settings.json"))?)?;
     let epoch = settings["epoch_sample0"]
         .as_str()
@@ -79,6 +80,19 @@ pub fn run(root: &Path) -> Result<Value> {
             bail!("SHA mismatch: {name}")
         }
         let f = hdf5::File::open(&path)?;
+        let file_metadata: Value =
+            serde_json::from_slice(&f.dataset("metadata_json")?.read_raw::<u8>()?)?;
+        let approved: Option<crate::managed::TrackingPlan> = if tracking {
+            Some(serde_json::from_value(
+                file_metadata["approved_plan"].clone(),
+            )?)
+        } else {
+            None
+        };
+        if let Some(p) = &approved {
+            p.validate()?;
+        }
+
         let ds = f.dataset("native/sum_i64")?;
         let shape = ds.shape();
         if shape.len() != 4 || shape[1..] != [4096, 36, 2] {
@@ -102,13 +116,154 @@ pub fn run(root: &Path) -> Result<Value> {
         let effective = read("effective_sample0")?;
         let flags = read("flags")?;
         let invalid = read("invalid_frames")?;
+        let optional = |key: &str, default: u64| -> Result<Vec<u64>> {
+            if f.link_exists(&format!("native/{key}")) {
+                read(key)
+            } else {
+                Ok(vec![default; n])
+            }
+        };
+        let source_epochs = optional("source_epoch", 0)?;
+        let source_models = optional("source_model_id", 0)?;
+        let references = optional("model_reference_sample0", 0)?;
+        let until = optional("model_valid_until_sample0", u64::MAX)?;
+        let invalid_flags = optional("invalid_correction_flags", 0)?;
+        let first_samples = read("first_sample0")?;
+        let last_samples = read("last_sample0")?;
+        if tracking
+            && (!f.link_exists("native/source_epoch")
+                || !f.link_exists("native/invalid_correction_flags"))
+        {
+            bail!("tracking file lacks v5 provenance")
+        }
+        if [
+            &starts,
+            &ends,
+            &models,
+            &tags,
+            &crcs,
+            &effective,
+            &flags,
+            &invalid,
+            &source_epochs,
+            &source_models,
+            &references,
+            &until,
+            &invalid_flags,
+            &first_samples,
+            &last_samples,
+        ]
+        .iter()
+        .any(|v| v.len() != n)
+        {
+            bail!("native identity dimensions")
+        }
+
+        if f.link_exists("native/valid_ranges_u64") {
+            let ds = f.dataset("native/valid_ranges_u64")?;
+            let shape = ds.shape();
+            if shape.len() != 2 || shape[1] != 3 {
+                bail!("valid time range dimensions")
+            }
+            let ranges = ds.read_raw::<u64>()?;
+            let mut total = vec![0u64; n];
+            let mut ends_seen = vec![None; n];
+            let mut first_seen = vec![None; n];
+            for range in ranges.chunks_exact(3) {
+                let i = usize::try_from(range[0])?;
+                if i >= n || range[2] == 0 {
+                    bail!("invalid time range row/count")
+                }
+                let last = range[1]
+                    .checked_add(
+                        (range[2] - 1)
+                            .checked_mul(stride)
+                            .context("valid time overflow")?,
+                    )
+                    .context("valid time overflow")?;
+                if range[1] < starts[i]
+                    || last >= ends[i]
+                    || !range[1].saturating_sub(epoch).is_multiple_of(stride)
+                    || ends_seen[i].is_some_and(|end| range[1] <= end)
+                {
+                    bail!("valid time coverage outside row/grid or overlapping")
+                }
+                first_seen[i].get_or_insert(range[1]);
+                ends_seen[i] = Some(last);
+                total[i] += range[2];
+            }
+            for i in 0..n {
+                if counts[i * cells..(i + 1) * cells]
+                    .iter()
+                    .any(|&count| count != total[i])
+                    || (total[i] > 0
+                        && (first_seen[i] != Some(first_samples[i])
+                            || ends_seen[i] != Some(last_samples[i])))
+                {
+                    bail!("valid times/counts disagree")
+                }
+            }
+        } else if tracking {
+            bail!("tracking replay requires exact valid frame time ranges")
+        }
+
         for t in 0..n {
-            let identity = (models[t], tags[t], crcs[t], effective[t]);
+            let identity = (
+                models[t],
+                tags[t],
+                crcs[t],
+                effective[t],
+                source_epochs[t],
+                source_models[t],
+                references[t],
+                until[t],
+            );
+            if let Some(p) = &approved {
+                let m = xengine_protocol::CorrectionIdentity {
+                    correction_id: models[t],
+                    model_tag: tags[t],
+                    configuration_crc32: crcs[t] as u32,
+                    effective_sample0: effective[t],
+                    source_epoch: source_epochs[t],
+                    source_model_id: source_models[t],
+                    model_reference_sample0: references[t],
+                    model_valid_until_sample0: until[t],
+                };
+                let first = if counts[t * cells] == 0 {
+                    effective[t].max(starts[t])
+                } else {
+                    first_samples[t]
+                };
+                let last = if counts[t * cells] == 0 {
+                    ends[t].saturating_sub(1)
+                } else {
+                    last_samples[t]
+                };
+                if !(if counts[t * cells] == 0 {
+                    p.accepts_pending_samples(m, first, last)
+                } else {
+                    p.accepts_samples(m, first, last)
+                }) || invalid_flags[t] & !(1 | 2 | 4) != 0
+                    || flags[t] & !(1 | 4) != 0
+                {
+                    bail!("unapproved, expired or invalid tracking segment")
+                }
+                let coverage = file_metadata["execution_coverage"]
+                    .as_array()
+                    .context("tracking coverage missing")?;
+                if coverage.len() != n
+                    || coverage[t]["sample0_start"] != starts[t].to_string()
+                    || coverage[t]["sample0_end"] != ends[t].to_string()
+                    || coverage[t]["model"] != crate::web::identity(m)
+                {
+                    bail!("coverage does not match native arrays")
+                }
+            }
             if formal && locked_model.is_some_and(|m| m != identity) {
                 bail!("formal model identity changed")
             }
             locked_model = Some(identity);
-            if formal && end.is_none() && starts[t] != requested_start {
+            if (formal || tracking) && end.is_none() && starts[t] != requested_start {
                 bail!("formal recording skipped its requested start")
             }
             if ends[t] <= starts[t] || end.is_some_and(|e| starts[t] != e) {
@@ -126,6 +281,13 @@ pub fn run(root: &Path) -> Result<Value> {
             {
                 bail!("formal native quality/count mismatch")
             };
+            if tracking
+                && counts[t * cells..(t + 1) * cells]
+                    .iter()
+                    .any(|&v| v != expected.saturating_sub(invalid[t]))
+            {
+                bail!("tracking coverage valid count mismatch")
+            }
             valid_frames += counts[t * cells];
             for (k, &(a, b)) in pairs.iter().enumerate() {
                 let cell = t * cells + selected_bin * 36 + k;
@@ -164,7 +326,10 @@ pub fn run(root: &Path) -> Result<Value> {
             }
         }
         if f.link_exists("one_second") {
-            if n != 10 || models.iter().any(|&v| v != models[0]) {
+            if (!tracking && (n != 10 || models.iter().any(|&v| v != models[0])))
+                || source_epochs.iter().any(|&v| v != source_epochs[0])
+                || ends[n - 1] - starts[0] != 320_000_000
+            {
                 bail!("mixed/incomplete native rows advertised as a second")
             }
             let merged = f.dataset("one_second/sum_i64")?.read_raw::<i64>()?;
@@ -173,15 +338,15 @@ pub fn run(root: &Path) -> Result<Value> {
                 bail!("second dimensions")
             }
             for k in 0..cells {
-                let r = (0..10).map(|t| sums[(t * cells + k) * 2]).sum::<i64>();
-                let im = (0..10).map(|t| sums[(t * cells + k) * 2 + 1]).sum::<i64>();
-                let count = (0..10).map(|t| counts[t * cells + k]).sum::<u64>();
+                let r = (0..n).map(|t| sums[(t * cells + k) * 2]).sum::<i64>();
+                let im = (0..n).map(|t| sums[(t * cells + k) * 2 + 1]).sum::<i64>();
+                let count = (0..n).map(|t| counts[t * cells + k]).sum::<u64>();
                 if merged[k * 2] != r || merged[k * 2 + 1] != im || weights[k] != count {
                     bail!("100 ms -> 1 s integer merge mismatch")
                 }
             }
             seconds += 1;
-        } else if formal {
+        } else if formal || tracking {
             bail!("formal file lacks complete 1 s product")
         }
         native += n as u64;
@@ -199,7 +364,7 @@ pub fn run(root: &Path) -> Result<Value> {
     if files == 0 {
         bail!("no committed scientific products")
     }
-    if formal && end != Some(expected_end) {
+    if (formal || tracking) && end != Some(expected_end) {
         bail!("formal record did not reach requested end")
     }
     Ok(

@@ -1,0 +1,163 @@
+{
+  "contract_version": 1,
+  "mode": "service config control_mode=managed; loopback HTTP 50053 only; public monitor cannot forward managed writes",
+  "paths": {
+    "GET /api/managed/status": "state, valid_data, observation_id, owner_generation, managed contract/operation ledger",
+    "GET /api/experiments/{id}/science-review": "read-only experiment_id, result, science_review and science_review_sha256 of original file bytes; missing files null; does not change X status",
+    "POST /api/managed/prepare": {
+      "observation_id": "obs-id",
+      "owner_generation": "1",
+      "operation_id": "prepare-uuid",
+      "contract": {
+        "contract_version": 1,
+        "config_hash": "sha256-of-immutable-science-settings",
+        "board_id": 1,
+        "sample_rate_hz": 320000000,
+        "center_hz": 200000000,
+        "protocol_version": 5,
+        "core_version": "0x00010039",
+        "input_kind": "simulated_sky_tone",
+        "input_map": [
+          {
+            "global_input": 0,
+            "board_id": 1,
+            "board_input": 0,
+            "antenna": "ant0",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 1,
+            "board_id": 1,
+            "board_input": 1,
+            "antenna": "ant1",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 2,
+            "board_id": 1,
+            "board_input": 2,
+            "antenna": "ant2",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 3,
+            "board_id": 1,
+            "board_input": 3,
+            "antenna": "ant3",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 4,
+            "board_id": 1,
+            "board_input": 4,
+            "antenna": "ant4",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 5,
+            "board_id": 1,
+            "board_input": 5,
+            "antenna": "ant5",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 6,
+            "board_id": 1,
+            "board_input": 6,
+            "antenna": "ant6",
+            "polarization": "unspecified"
+          },
+          {
+            "global_input": 7,
+            "board_id": 1,
+            "board_input": 7,
+            "antenna": "ant7",
+            "polarization": "unspecified"
+          }
+        ],
+        "source": {
+          "comment": "actual Board Agent status/source readback",
+          "core_version": "0x00010039"
+        },
+        "hardware": {
+          "comment": "actual correction readback",
+          "board_id": 1,
+          "sample_rate_msps": 320
+        },
+        "time": {
+          "comment": "sample0/TAI or explicit simulated anchor"
+        },
+        "metadata": {
+          "comment": "array/targets, reference, calibration, independent oracle hashes"
+        },
+        "tracking_plan": {
+          "plan_id": "hash-of-approved-plan",
+          "plan_tag": "11",
+          "configuration_crc32": 123,
+          "origin_sample0": null,
+          "segments": [
+            {
+              "segment_id": "1",
+              "model_reference_sample0": "0",
+              "valid_until_sample0": "640000000",
+              "source_epoch": "1",
+              "source_model_id": "1"
+            }
+          ]
+        }
+      }
+    },
+    "POST /api/managed/stop": {
+      "envelope": "same three identity fields",
+      "drain": true
+    },
+    "POST /api/managed/hardware": {
+      "envelope": "same three identity fields",
+      "source": "actual status/source object",
+      "hardware": "actual correction object"
+    },
+    "POST /api/managed/plan": {
+      "envelope": "same three identity fields",
+      "plan": "same plan schema; immutable prefix, bind origin once then append future segments"
+    },
+    "POST /api/managed/record/start": {
+      "envelope": "same three identity fields",
+      "mode": "interactive | fixed_model | approved_tracking_plan",
+      "duration_seconds": 2,
+      "selection": {
+        "reference": 0,
+        "target": 1,
+        "bins": [
+          256
+        ]
+      }
+    },
+    "POST /api/managed/record/stop": {
+      "envelope": "same three identity fields"
+    },
+    "POST /api/managed/baseline": {
+      "envelope": "same three identity fields",
+      "selection": {
+        "bin": 256
+      }
+    }
+  },
+  "constraints": [
+    "Unknown envelope/contract fields rejected. Additional scientific metadata belongs in contract.metadata.",
+    "Core38/SPEC4 accepted only fixed; core39/SPEC5 required for tracking.",
+    "prepare prepares receivers/GPU but never calls F API. Hub must start F after prepare.",
+    "stop assumes Hub stopped F; waits 500ms quiet up to 10s, consumes the common complete tail, seals writer. Incomplete suffix is archived without zero fill and permits resource release. Unprocessed complete spectra, unsettled reorder, timeout or writer failure remain errors.",
+    "start is intentionally absent; incoming valid data advances prepared to running.",
+    "Direct legacy HTTP and unowned gRPC writes reject in managed mode. Read APIs remain available.",
+    "owner_generation and operation_id required for every mutation. Pending interrupted operation cannot silently replay.",
+    "record modes are strict. Approved tracking allows explicitly flagged HISTORY_SHORT/TRANSITION samples excluded with counts, never expiry/time-invalid/fault/saturation.",
+    "v5 source_epoch reset never merges into one second; source_model_id may change under approved plan.",
+    "Origin null keeps data unapproved, prevents formal tracking recording; /plan binds returned hardware origin.",
+    "All readback writes and result files keep original source/observed model provenance; metadata contract is not inferred from network packet alone.",
+    "After a process interruption, persisted prepared or pending state requires the original owner to stop F then stop/drain X before a new prepare; no automatic restart.",
+    "An independent 250ms watchdog fails and seals active recordings after 3s without new complete products, with a startup grace; missing expiry packets cannot leave a recording waiting forever.",
+    "Tracking comparison does not use a static phase/delay formula: Hub must calculate its independent oracle at data time.",
+    "The current operation ledger is bounded to 4096 operations. Capacity exhaustion stops non-stop writes (owner stop/drain remains available) and requires controlled archival, never silent evidence eviction.",
+    "Successful stop returns recording and drain summary (immutable receipt path/SHA256/tail classification/common end); status.last_drain exposes the same summary. Scientific recording outcome is separate from owner/resource release."
+  ]
+}

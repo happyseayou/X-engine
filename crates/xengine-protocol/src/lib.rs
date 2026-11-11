@@ -1,13 +1,25 @@
-//! Current T510 SPEC v4. Axis words are little endian; the 160-byte header
-//! contains the existing synchronization aperture and fixed-correction provenance.
+//! Current T510 SPEC v5, with historical v2-v4 decoding. AXIS words are little
+//! endian; the 192-byte header adds model validity and source identity after
+//! the unchanged v4 synchronization/correction layout.
 //! Internal relative time is valid for a single board; it is never labelled TAI.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAGIC: u32 = 0x5435_3130;
-pub const VERSION: u16 = 4;
-pub const HEADER_BYTES: usize = 160;
+pub const VERSION: u16 = 5;
+pub const HEADER_BYTES: usize = 192;
+pub const CORRECTION_VALID: u32 = 1;
+pub const MODEL_EXPIRED: u32 = 32;
+pub const TIME_INVALID: u32 = 64;
+pub fn header_bytes(version: u16) -> Option<usize> {
+    match version {
+        2 | 3 => Some(128),
+        4 => Some(160),
+        5 => Some(192),
+        _ => None,
+    }
+}
 pub const PAYLOAD_BYTES: usize = 8192;
 pub const UDP_PAYLOAD_BYTES: usize = HEADER_BYTES + PAYLOAD_BYTES;
 pub const CHANNELS_PER_BLOCK: u16 = 256;
@@ -143,6 +155,10 @@ pub struct T510SpecHeader {
     pub effective_sample0: u64,
     pub configuration_crc32: u32,
     pub correction_flags: u32,
+    pub model_reference_sample0: u64,
+    pub model_valid_until_sample0: u64,
+    pub source_epoch: u64,
+    pub source_model_id: u64,
 }
 
 impl T510SpecHeader {
@@ -200,16 +216,39 @@ impl T510SpecHeader {
             sync_observation_tag: 1,
             sync_metadata: (1u64 << 32) | 1,
             sync_status: (1u64 << 32) | u64::from(REQUIRED_STAGE32_SYNC),
-            correction_id: 0, model_tag: 0, effective_sample0: 0,
-            configuration_crc32: 0, correction_flags: 1,
+            correction_id: 0,
+            model_tag: 0,
+            effective_sample0: 0,
+            configuration_crc32: 0,
+            correction_flags: 1,
+            model_reference_sample0: 0,
+            model_valid_until_sample0: u64::MAX,
+            source_epoch: 0,
+            source_model_id: 0,
         })
     }
 
     pub fn correction_identity(&self) -> CorrectionIdentity {
-        CorrectionIdentity { correction_id: self.correction_id, model_tag: self.model_tag,
-            effective_sample0: self.effective_sample0, configuration_crc32: self.configuration_crc32 }
+        CorrectionIdentity {
+            correction_id: self.correction_id,
+            model_tag: self.model_tag,
+            effective_sample0: self.effective_sample0,
+            configuration_crc32: self.configuration_crc32,
+            model_reference_sample0: self.model_reference_sample0,
+            model_valid_until_sample0: self.model_valid_until_sample0,
+            source_epoch: self.source_epoch,
+            source_model_id: self.source_model_id,
+        }
     }
-    pub fn correction_valid(&self) -> bool { self.correction_flags == 1 }
+    pub fn correction_valid(&self) -> bool {
+        self.correction_flags == CORRECTION_VALID
+            && (self.version < 5
+                || (self.sample0 >= self.model_reference_sample0
+                    && self.sample0 < self.model_valid_until_sample0))
+    }
+    pub fn header_bytes(&self) -> usize {
+        header_bytes(self.version).expect("validated version")
+    }
 
     pub fn source_port(&self) -> u16 {
         SOURCE_BASE_PORT.saturating_add(self.block_index)
@@ -250,9 +289,9 @@ impl T510SpecHeader {
         }
     }
 
-    pub fn encode(&self) -> [u8; HEADER_BYTES] {
+    pub fn encode(&self) -> Vec<u8> {
         let words = [
-            (u64::from(MAGIC) << 32) | (u64::from(self.version) << 16) | HEADER_BYTES as u64,
+            (u64::from(MAGIC) << 32) | (u64::from(self.version) << 16) | self.header_bytes() as u64,
             (u64::from(self.board_id) << 48)
                 | (u64::from(STREAM_SPEC) << 32)
                 | (u64::from(self.epoch_mode) << 16)
@@ -281,34 +320,38 @@ impl T510SpecHeader {
             self.sync_observation_tag,
             self.sync_metadata,
             self.sync_status,
-            self.correction_id, self.model_tag, self.effective_sample0,
+            self.correction_id,
+            self.model_tag,
+            self.effective_sample0,
             (u64::from(self.configuration_crc32) << 32) | u64::from(self.correction_flags),
+            self.model_reference_sample0,
+            self.model_valid_until_sample0,
+            self.source_epoch,
+            self.source_model_id,
         ];
-        let mut out = [0u8; HEADER_BYTES];
-        for (index, word) in words.into_iter().enumerate() {
+        let mut out = vec![0u8; self.header_bytes()];
+        for (index, word) in words.into_iter().take(self.header_bytes() / 8).enumerate() {
             out[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
         }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        if bytes.len() < HEADER_BYTES {
+        if bytes.len() < 8 {
             return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
-        let mut words = [0u64; 20];
-        for (index, chunk) in bytes[..HEADER_BYTES].chunks_exact(8).enumerate() {
-            words[index] = u64::from_le_bytes(chunk.try_into().expect("eight-byte word"));
+        let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        check((first >> 32) as u32, MAGIC, "magic")?;
+        let version = ((first >> 16) & 0xffff) as u16;
+        let size = header_bytes(version).ok_or(ProtocolError::Version(version))?;
+        check((first & 0xffff) as u16, size as u16, "header_bytes")?;
+        if bytes.len() < size {
+            return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
-        check((words[0] >> 32) as u32, MAGIC, "magic")?;
-        let version = ((words[0] >> 16) & 0xffff) as u16;
-        if version != VERSION {
-            return Err(ProtocolError::Version(version));
+        let mut words = [0u64; 24];
+        for (index, chunk) in bytes[..size].chunks_exact(8).enumerate() {
+            words[index] = u64::from_le_bytes(chunk.try_into().unwrap());
         }
-        check(
-            (words[0] & 0xffff) as u16,
-            HEADER_BYTES as u16,
-            "header_bytes",
-        )?;
         check(
             ((words[1] >> 32) & 0xffff) as u16,
             STREAM_SPEC,
@@ -360,13 +403,17 @@ impl T510SpecHeader {
         let status = (words[10] & 0xffff_ffff) as u32;
         let pfb_taps = (words[10] >> 48) as u16;
         let spec_sample_rate_hz = (words[11] >> 32) as u32;
-        let required_product_status = stage32_product_status_flags(spec_sample_rate_hz)
-            .ok_or(ProtocolError::SampleRate(spec_sample_rate_hz))?;
+        let required_product_status = if version >= 4 {
+            stage32_product_status_flags(spec_sample_rate_hz)
+                .ok_or(ProtocolError::SampleRate(spec_sample_rate_hz))?
+        } else {
+            status & CONTRACT_STATUS_FLAGS
+        };
         if status & SPEC_FFT_ONLY_FLAG != 0
             || status & SPEC_PFB_ACTIVE_FLAG == 0
             || status & (SPEC_PFB_OVERFLOW_FLAG | SPEC_PFB_DATA_HALT_FLAG) != 0
             || status & CONTRACT_STATUS_FLAGS != required_product_status
-            || pfb_taps != PFB_TAPS
+            || (version >= 4 && pfb_taps != PFB_TAPS)
         {
             return Err(ProtocolError::Stage32Status(status));
         }
@@ -384,11 +431,20 @@ impl T510SpecHeader {
         let mts_result_id = (words[15] >> 32) as u32;
         let signal_chain_tag = (words[14] >> 32) as u32;
         let epoch_mode = ((words[1] >> 16) & 0xffff) as u16;
-        if epoch_mode > 2 { return Err(ProtocolError::Stage32Identity); }
-        if epoch_mode == 2 && (words[2] == 0 || words[12] == 0 || mts_result_id == 0 || signal_chain_tag == 0) {
+        if epoch_mode > 2 {
             return Err(ProtocolError::Stage32Identity);
         }
-        if sync & SYNC_ERROR != 0 || (epoch_mode == 2 && sync & REQUIRED_STAGE32_SYNC != REQUIRED_STAGE32_SYNC) {
+        if version >= 3
+            && epoch_mode == 2
+            && (words[2] == 0 || words[12] == 0 || mts_result_id == 0 || signal_chain_tag == 0)
+        {
+            return Err(ProtocolError::Stage32Identity);
+        }
+        if sync & SYNC_ERROR != 0
+            || (version >= 3
+                && epoch_mode == 2
+                && sync & REQUIRED_STAGE32_SYNC != REQUIRED_STAGE32_SYNC)
+        {
             return Err(ProtocolError::Stage32SyncStatus(sync));
         }
         Ok(Self {
@@ -422,8 +478,15 @@ impl T510SpecHeader {
             sync_observation_tag: words[13],
             sync_metadata: words[14],
             sync_status: words[15],
-            correction_id: words[16], model_tag: words[17], effective_sample0: words[18],
-            configuration_crc32: (words[19] >> 32) as u32, correction_flags: words[19] as u32,
+            correction_id: words[16],
+            model_tag: words[17],
+            effective_sample0: words[18],
+            configuration_crc32: (words[19] >> 32) as u32,
+            correction_flags: if version >= 4 { words[19] as u32 } else { 1 },
+            model_reference_sample0: words[20],
+            model_valid_until_sample0: if version >= 5 { words[21] } else { u64::MAX },
+            source_epoch: words[22],
+            source_model_id: words[23],
         })
     }
 
@@ -449,7 +512,8 @@ impl T510SpecHeader {
         destination_base_port: u16,
     ) -> Result<(Self, &[u8]), ProtocolError> {
         let header = Self::decode(datagram)?;
-        let expected_len = HEADER_BYTES
+        let expected_len = header
+            .header_bytes()
             .checked_add(header.payload_bytes as usize)
             .ok_or(ProtocolError::PayloadShape)?;
         if datagram.len() != expected_len {
@@ -476,16 +540,42 @@ impl T510SpecHeader {
                 expected: expected_destination,
             });
         }
-        Ok((header, &datagram[HEADER_BYTES..]))
+        Ok((header, &datagram[header.header_bytes()..]))
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CorrectionIdentity {
     pub correction_id: u64,
     pub model_tag: u64,
     pub effective_sample0: u64,
     pub configuration_crc32: u32,
+    #[serde(default)]
+    pub model_reference_sample0: u64,
+    #[serde(default = "unbounded")]
+    pub model_valid_until_sample0: u64,
+    #[serde(default)]
+    pub source_epoch: u64,
+    #[serde(default)]
+    pub source_model_id: u64,
+}
+
+fn unbounded() -> u64 {
+    u64::MAX
+}
+impl Default for CorrectionIdentity {
+    fn default() -> Self {
+        Self {
+            correction_id: 0,
+            model_tag: 0,
+            effective_sample0: 0,
+            configuration_crc32: 0,
+            model_reference_sample0: 0,
+            model_valid_until_sample0: u64::MAX,
+            source_epoch: 0,
+            source_model_id: 0,
+        }
+    }
 }
 
 pub type Stage1Header = T510SpecHeader;
@@ -555,19 +645,36 @@ mod tests {
 
     #[test]
     fn v4_internal_epoch_and_correction_provenance() {
-        let mut h=T510SpecHeader::new(1,7,9);
-        h.epoch_mode=1; h.unix_sec=0; h.sync_generation=0; h.sync_metadata=0; h.sync_status=0;
-        h.correction_id=u64::MAX-3; h.model_tag=9007199254740999;
-        h.effective_sample0=123456789; h.configuration_crc32=0xaabbccdd;
-        let d=T510SpecHeader::decode(&h.encode()).unwrap();
-        assert_eq!(d,h); assert!(d.correction_valid());
-        h.correction_flags=3; assert!(!T510SpecHeader::decode(&h.encode()).unwrap().correction_valid());
+        let mut h = T510SpecHeader::new(1, 7, 9);
+        h.epoch_mode = 1;
+        h.unix_sec = 0;
+        h.sync_generation = 0;
+        h.sync_metadata = 0;
+        h.sync_status = 0;
+        h.correction_id = u64::MAX - 3;
+        h.model_tag = 9007199254740999;
+        h.effective_sample0 = 123456789;
+        h.configuration_crc32 = 0xaabbccdd;
+        let d = T510SpecHeader::decode(&h.encode()).unwrap();
+        assert_eq!(d, h);
+        assert!(d.correction_valid());
+        h.correction_flags = 3;
+        assert!(!T510SpecHeader::decode(&h.encode())
+            .unwrap()
+            .correction_valid());
     }
 
     #[test]
     fn rejects_legacy_header_instead_of_reading_payload_as_metadata() {
-        let mut raw=T510SpecHeader::new(1,0,0).encode(); raw[2]=3;
-        assert!(matches!(T510SpecHeader::decode(&raw),Err(ProtocolError::Version(3))));
+        let mut raw = T510SpecHeader::new(1, 0, 0).encode();
+        raw[2] = 3;
+        assert!(matches!(
+            T510SpecHeader::decode(&raw),
+            Err(ProtocolError::Constant {
+                field: "header_bytes",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -579,7 +686,7 @@ mod tests {
         let bytes = header.encode();
         let word =
             |index: usize| u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
-        assert_eq!(word(0), 0x5435_3130_0004_00a0);
+        assert_eq!(word(0), 0x5435_3130_0005_00c0);
         assert_eq!(word(7), 0x0100_0001_0008_0000);
         assert_eq!(word(9), 0xf101_1000_000f_0010);
         assert_eq!(word(11) >> 32, u64::from(SPEC_SAMPLE_RATE_160_HZ));

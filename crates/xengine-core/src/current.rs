@@ -72,8 +72,13 @@ pub struct NativeProduct {
     pub sum: Vec<i64>,
     pub n_valid: Vec<u64>,
     pub invalid_frames: u64,
+    #[serde(default)]
+    pub invalid_correction_flags: u32,
     pub expected_frames: u64,
     pub flags: u32,
+    /// Exact accepted frame times: [first sample0, count], stepped by the rate's FFT stride.
+    #[serde(default)]
+    pub valid_ranges: Vec<[u64; 2]>,
 }
 impl NativeProduct {
     pub fn new(grid: Grid, id: u64, rate: u32, board: u16, model: CorrectionIdentity) -> Self {
@@ -89,8 +94,10 @@ impl NativeProduct {
             sum: vec![0; CELLS * 2],
             n_valid: vec![0; CELLS],
             invalid_frames: 0,
+            invalid_correction_flags: 0,
             expected_frames: grid.expected(id),
             flags: 0,
+            valid_ranges: Vec::new(),
         }
     }
     pub fn add_gpu(
@@ -103,6 +110,20 @@ impl NativeProduct {
         if values.len() != self.sum.len() || counts.len() != self.n_valid.len() {
             return Err("GPU output shape mismatch".into());
         }
+        let stride = if self.rate_hz == 160_000_000 {
+            8192
+        } else {
+            4096
+        };
+        if last < first || !(last - first).is_multiple_of(stride) {
+            return Err("GPU batch time grid mismatch".into());
+        }
+        let frames = (last - first) / stride + 1;
+        if counts.iter().any(|&n| n != frames) {
+            return Err("current SPEC requires all-input valid batch counts".into());
+        }
+        let was_empty = self.valid_ranges.is_empty();
+        append_range(&mut self.valid_ranges, [first, frames], stride)?;
         for (a, &v) in self.sum.iter_mut().zip(values) {
             if !v.is_finite() || v.fract() != 0. || v.abs() > ((1u64 << 53) as f64) {
                 return Err("GPU returned a non-exact integer".into());
@@ -112,7 +133,7 @@ impl NativeProduct {
         for (a, &n) in self.n_valid.iter_mut().zip(counts) {
             *a = a.checked_add(n).ok_or("valid count overflow")?
         }
-        if self.first_sample0 == 0 {
+        if was_empty {
             self.first_sample0 = first
         }
         self.last_sample0 = last;
@@ -161,6 +182,28 @@ impl NativeProduct {
     }
 }
 
+fn append_range(ranges: &mut Vec<[u64; 2]>, range: [u64; 2], stride: u64) -> Result<(), String> {
+    if range[1] == 0 {
+        return Err("empty valid time range".into());
+    }
+    if let Some(prior) = ranges.last_mut() {
+        let end = prior[0]
+            .checked_add(prior[1].checked_mul(stride).ok_or("time range overflow")?)
+            .ok_or("time range overflow")?;
+        if range[0] < end {
+            return Err("overlapping valid time ranges".into());
+        }
+        if range[0] == end {
+            prior[1] = prior[1]
+                .checked_add(range[1])
+                .ok_or("valid range count overflow")?;
+            return Ok(());
+        }
+    }
+    ranges.push(range);
+    Ok(())
+}
+
 pub fn merge(rows: &[NativeProduct]) -> Result<NativeProduct, String> {
     let mut r = rows.first().ok_or("no products to merge")?.clone();
     for x in &rows[1..] {
@@ -178,8 +221,21 @@ pub fn merge(rows: &[NativeProduct]) -> Result<NativeProduct, String> {
             *a = a.checked_add(*b).ok_or("valid count overflow")?
         }
         r.sample0_end = x.sample0_end;
-        r.last_sample0 = x.last_sample0;
+        if !x.valid_ranges.is_empty() {
+            if r.valid_ranges.is_empty() {
+                r.first_sample0 = x.first_sample0;
+            }
+            r.last_sample0 = x.last_sample0;
+        }
+        for &range in &x.valid_ranges {
+            append_range(
+                &mut r.valid_ranges,
+                range,
+                if r.rate_hz == 160_000_000 { 8192 } else { 4096 },
+            )?;
+        }
         r.invalid_frames += x.invalid_frames;
+        r.invalid_correction_flags |= x.invalid_correction_flags;
         r.expected_frames += x.expected_frames;
         r.flags |= x.flags;
     }
@@ -238,6 +294,20 @@ mod tests {
         assert_eq!(m.n_valid[0], 39063);
         rows[1].model.correction_id = 1;
         assert!(merge(&rows).is_err());
+    }
+    #[test]
+    fn valid_ranges_preserve_zero_origin_and_excluded_interior_frames() {
+        let g = Grid::new(0, 320_000_000).unwrap();
+        let mut r = NativeProduct::new(g, 0, 320_000_000, 1, CorrectionIdentity::default());
+        let values = vec![0.; CELLS * 2];
+        let counts = vec![1; CELLS];
+        for sample in [0, 4096, 12288] {
+            r.add_gpu(&values, &counts, sample, sample).unwrap();
+        }
+        assert_eq!(r.valid_ranges, vec![[0, 2], [12288, 1]]);
+        assert_eq!(r.first_sample0, 0);
+        assert_eq!(r.last_sample0, 12288);
+        assert!(r.add_gpu(&values, &counts, 4096, 4096).is_err());
     }
     #[test]
     fn signed_bins_and_both_rate_delay_conventions() {
