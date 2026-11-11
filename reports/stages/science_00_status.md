@@ -8,4 +8,4 @@
 
 规则与接口见docs/science-integration.md。原37b五步完整性复核PASS不等同本轮资格，证据保留于F仓库reports/evidence/science-integration/previous-integrity-queue.json。
 
-受管X与Hub／F-core38固定闭环完整队列7/7自动PASS（F仓库build/science-software-20261111T081918Z/state.json及fixed-bridge-summary.json）：三次独立校准、基线、CH1 +90°／+1ns／归零均真实采集、封存与复读。最大相位误差0.428°、功率变化0.099dB、SNR≥51.98dB、相干幅度≥0.999992、稳定有效比例100%。本次范围仅320／220MHz固定接口与符号；待core39构建及双采样率连续单音资格与人工签核。旧900秒记录不计入本轮，无旧接收器回退。
+受管X与Hub／F-core38固定闭环完整队列7/7自动PASS（F仓库build/science-software-20261111T081918Z/state.json及fixed-bridge-summary.json）：三次独立校准、基线、CH1 +90°／+1ns／归零均真实采集、封存与复读。最大相位误差0.428°、功率变化0.099dB、SNR≥51.98dB、相干幅度≥0.999992、稳定有效比例100%。本次范围仅320／220MHz固定接口与符号；core39原GUI队列停于插值乘法多用1个DSP，位宽修正已通过15,744复样本检查，待完整构建重跑、双速率连续单音资格与人工签核。旧900秒记录不计入本轮，无旧接收器回退。
