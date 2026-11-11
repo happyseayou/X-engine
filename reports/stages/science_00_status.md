@@ -8,4 +8,4 @@
 
 规则与接口见docs/science-integration.md。原37b五步完整性复核PASS不等同本轮资格，证据保留于F仓库reports/evidence/science-integration/previous-integrity-queue.json。
 
-原队列因Hub旧接收机遗留RUNNING期望而拒绝科学占用，按规则停新X服务；旧t510-time-rx未恢复。Hub终态STOP收敛与显式移交修复已通过针对性检查，待完整队列重跑。当前受管X已安装、保持停止，面板及Processor Agent可诊断；旧900秒记录不计作本轮资格。X代码候选f5efe24。
+显式Hub移交及受管X启动已通过；最新完整队列FAILED于F配置RFDC state-6，尚未取得科学数据。Hub已补保持时钟模板；X补充未prepare且空闲时的幂等STOP，使前置配置失败能正常封存并释放Hub占用。端点测试覆盖缓存重复、prepared／运行中异主、旧owner拒绝，通过；仍不启停F。当前失败停新X、无旧接收器回退；旧900秒记录不计作本轮资格。

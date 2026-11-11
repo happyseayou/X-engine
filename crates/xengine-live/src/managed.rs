@@ -286,7 +286,11 @@ impl State {
         {
             bail!("owner fence rejected stale or conflicting observation")
         }
-        if action != "prepare"
+        // A failed Hub configuration can precede prepare. An idle, unprepared
+        // engine has nothing to drain; permit its non-stale stop without taking
+        // ownership. Active or prepared observations keep the strict owner fence.
+        let idle_stop = action == "stop" && !active && !self.prepared;
+        if action != "prepare" && !idle_stop
             && (owner != self.owner_generation || req.observation_id != self.observation_id)
         {
             bail!("operation does not own the observation")

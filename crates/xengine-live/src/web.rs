@@ -1198,6 +1198,34 @@ mod managed_tests {
         .unwrap()
     }
     #[tokio::test]
+    async fn idle_stop_before_prepare_is_idempotent_and_cannot_stop_another_owner() {
+        let e = engine();
+        let request = req("stop-before-prepare");
+        let a = managed_action(State(e.clone()), UrlPath("stop".into()), Json(request.clone()))
+            .await.unwrap().0;
+        assert_eq!(a["accepted"], true);
+        assert!(e.managed.lock().observation_id.is_empty());
+        let b = managed_action(State(e.clone()), UrlPath("stop".into()), Json(request))
+            .await.unwrap().0;
+        assert_eq!(a, b);
+        {
+            let mut state = e.managed.lock();
+            state.observation_id = "other".into();
+            state.owner_generation = 6;
+            state.prepared = true;
+        }
+        assert!(managed_action(State(e.clone()), UrlPath("stop".into()), Json(req("foreign-stop")))
+            .await.is_err());
+        e.managed.lock().prepared = false;
+        e.running.store(true, Ordering::Release);
+        assert!(managed_action(State(e.clone()), UrlPath("stop".into()), Json(req("active-foreign-stop")))
+            .await.is_err());
+        e.running.store(false, Ordering::Release);
+        let mut stale = req("stale-idle-stop");
+        stale.owner_generation = "5".into();
+        assert!(managed_action(State(e), UrlPath("stop".into()), Json(stale)).await.is_err());
+    }
+    #[tokio::test]
     async fn managed_endpoints_reject_unowned_legacy_writes_and_cache_operations() {
         let e = engine();
         assert!(lease(&e, &HeaderMap::new()).is_err());
