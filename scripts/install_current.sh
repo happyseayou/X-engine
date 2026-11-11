@@ -7,7 +7,8 @@ p=pathlib.Path(sys.argv[1]);m=json.loads((p/'release.json').read_text())
 assert m['gpu_gate']['status']=='PASS'
 for n,h in m['files'].items():assert hashlib.sha256((p/n).read_bytes()).hexdigest()==h,n
 PY
-sudo -n systemctl stop xengine.service 2>/dev/null || true
+# First stop the existing receiver; no second reader may run at handoff.
+sudo -n systemctl stop xengine.service
 python3 - "$package/configs/current.yaml" <<'PYTHON'
 import pathlib,sys,json,urllib.request,urllib.error,time
 url=next(v.split(': ',1)[1].strip() for v in pathlib.Path(sys.argv[1]).read_text().splitlines() if v.startswith('board_agent_url:'))
@@ -24,7 +25,7 @@ else:raise SystemExit('Agent busy during controlled handover; handover stopped w
 print('F source stopped through existing Agent API')
 PYTHON
 sudo -n systemctl stop t510-time-rx.service
-sudo -n systemctl stop xengine.service xengine-monitor.service 2>/dev/null || true
+sudo -n systemctl stop xengine.service xengine-monitor.service
 sudo -n mkdir -p /opt/xengine
 sudo -n rm -rf -- /opt/xengine/.current.next
 sudo -n cp -a "$package" /opt/xengine/.current.next

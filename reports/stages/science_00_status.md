@@ -1,11 +1,9 @@
-# 科学集成候选状态
+# 单音科学观测执行：当前状态
 
-2026-11-06：X受管执行、SPEC v5、批准计划录制与F标准解析器已实现；尚未部署，不改已通过的Stage37b硬件资格结论。
+2026-11-11：候选已收敛为单音受管合同，拒绝宽带源；支持core38/v4固定桥接及core39/v5批准连续计划。旧候选保存为6208f8f，37b历史与人工缺口保留。
 
-已覆盖：owner/操作幂等与中断对账、真实prepare/排空及独立尾部收据、停流录制超时、不可变origin及追加计划、源身份基线、100 ms分段/1 s整数合并、HDF5逐帧有效区间/复读、受管只读面板及独立复核摘要。动态理论不冒用固定相位公式。
+保留36项×4096bin整数相关、有效区间、分段合并、源身份、停止排空和独立复读。新增tone waveform合同核对，安装包纳入current-managed配置及实际启动模式。正式新科学资格仍待新固件；源频点／幅度／接线／epoch及校准绑定，不用单音通过冒充宽带资格。
 
-离线门禁：X 63项Rust短测与14项浏览器场景通过，current可执行入口编译检查通过；F Python 3项、Rust 82项解析/接收短测通过。证据见 [离线日志](../../build/science-work/offline-crates.log)、[停止/尾部短测](../../build/science-work/drain-tests.log)、[编译检查](../../build/science-work/current-binary-check.log)、[浏览器](../../build/science-work/panel-test.json)、[F解析器](../../build/science-work/f-parser-tests.log)。接口及限制见 [说明](../../docs/science-integration.md) 和 [合同](../../docs/managed-contract.json)。
+本机Rust短测与编译通过。待完整冻结软件队列、SPARK GPU门禁与受管交接、core38 Hub固定闭环；随后双采样率连续单音自动资格和人工复现。当前部署服务尚未交接，不启动第二份接收器，无自动回退。
 
-待办：root统一三组件联调/新固件构建部署；SPARK GPU与真实链路资格、宽带几何延迟及时间映射、长时连续计划与人工复现。模拟器和离线mock不替代上述验收。
-
-原37b完整性复核：root已核对5步PASS，900秒真实接收独立错误计数增量全零、HDF5复读PASS；人工复现pending，旧306混合计数根因仍未知。[原队列终态复核](/home/astrolab/demo-ant/reports/evidence/science-integration/previous-integrity-queue.json)。此结果不等同新v5/连续跟踪资格。
+规则与接口见docs/science-integration.md。原37b五步完整性复核PASS不等同本轮资格，证据保留于F仓库reports/evidence/science-integration/previous-integrity-queue.json。

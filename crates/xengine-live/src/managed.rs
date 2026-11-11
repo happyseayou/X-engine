@@ -71,6 +71,20 @@ impl Contract {
         {
             bail!("contract core/board/rate disagrees with actual F readback")
         }
+        if let Some(cfg)=self.metadata.pointer("/science_model/request") {
+            if cfg.get("source_kind").and_then(Value::as_str).is_some_and(|k|k!="tone") ||
+                cfg.get("bandwidth_hz").and_then(Value::as_u64).unwrap_or(0)!=0 {
+                bail!("current managed science supports tone only")
+            }
+            if let Some(source)=self.source.get("science_source") {
+                if source.get("waveform_id").is_some_and(|v|v.as_u64()!=Some(0x544f4e31)) {
+                    bail!("unqualified source waveform identity")
+                }
+                if source.get("marker_active").and_then(Value::as_bool)==Some(true) {
+                    bail!("prepare observation before enabling calibration marker")
+                }
+            }
+        }
         if let Some(plan) = &self.tracking_plan {
             if self.protocol_version != 5 {
                 bail!("approved tracking requires SPEC v5")
@@ -335,6 +349,14 @@ mod tests {
             json!({"observation_id":"o","owner_generation":"1","operation_id":"a"}),
         )
         .unwrap()
+    }
+    #[test]
+    fn broadband_science_contract_is_rejected() {
+        let mut v:Value=serde_json::from_str(include_str!("../../../docs/managed-contract.json")).unwrap();
+        let c=&mut v["paths"]["POST /api/managed/prepare"]["contract"];
+        c["metadata"]=json!({"science_model":{"request":{"source_kind":"common_broadband","bandwidth_hz":80000000}}});
+        let contract:Contract=serde_json::from_value(c.clone()).unwrap();
+        assert!(contract.validate(contract.board_id).is_err());
     }
     #[test]
     fn stale_owner_and_idempotent_operations() {
