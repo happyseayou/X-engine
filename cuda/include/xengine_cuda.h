@@ -40,6 +40,14 @@ typedef struct {
     const uint8_t *base;
     uint64_t first, slots, slot_bytes, payload_offset;
 } xengine_spec_ring;
+typedef struct { uint32_t board, lane; } xengine_ring_input;
+// Rings and validity are in [owned frequency block, board] order. A batch
+// has one execution/validity context per ring and consecutive spectrum slots.
+int xengine_cuda_correlate_node_rings(void *context, const xengine_spec_ring *rings,
+    const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,
+    uint32_t spectra, uint32_t staged, uint32_t accumulate, char *error, size_t capacity);
+int xengine_cuda_node_products(void *context, const int64_t **sum, const uint64_t **count, char *error, size_t capacity);
+int xengine_cuda_memory_capabilities(int device, uint32_t *flags, char *error, size_t capacity);
 int xengine_cuda_host_map(void *pointer, size_t bytes, void **device, char *error, size_t capacity);
 int xengine_cuda_correlate_rings(void *context, const xengine_spec_ring *rings,
     uint32_t spectra, double *sum, uint64_t *count, char *error, size_t capacity);
@@ -49,6 +57,8 @@ int xengine_cuda_correlate_i64(void *context, const int16_t *iq, const uint8_t *
 
 int xengine_cuda_host_register(void *pointer, size_t bytes, char *error, size_t error_capacity);
 void xengine_cuda_host_unregister(void *pointer);
+
+int xengine_cuda_device_identity(int device, char *name, size_t name_capacity, char *pci, size_t pci_capacity, uint8_t *uuid, char *error, size_t error_capacity);
 
 int xengine_cuda_memory_info(
     int device,

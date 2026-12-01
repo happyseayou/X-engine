@@ -82,7 +82,7 @@ async fn proxy(State(b): State<Arc<Backend>>, request: Request) -> Response {
         .map(|v| v.as_str())
         .unwrap_or("/api/status")
         .to_owned();
-    if path.starts_with("/api/managed/") && method != axum::http::Method::GET {
+    if method != axum::http::Method::GET {
         return Response::builder().status(StatusCode::FORBIDDEN).header(header::CONTENT_TYPE,"application/json")
             .body(Body::from(r#"{"error":"managed writes are local Processor Agent operations; use Center-HUB"}"#)).unwrap();
     }
@@ -280,11 +280,7 @@ mod tests {
         for (path, method, expected) in [
             ("/api/status", "GET", StatusCode::OK),
             ("/api/live", "GET", StatusCode::SERVICE_UNAVAILABLE),
-            (
-                "/api/observation/start",
-                "POST",
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
+            ("/api/observation/start", "POST", StatusCode::FORBIDDEN),
             ("/api/managed/prepare", "POST", StatusCode::FORBIDDEN),
         ] {
             let request = Request::builder()

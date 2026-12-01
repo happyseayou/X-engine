@@ -75,6 +75,8 @@ pub struct Assembler {
     high: u64,
     reorder_frames: u64,
     pub counters: Counters,
+    semantic: Option<Vec<crate::approvals::Approval>>,
+    packet_approvals: Option<crate::approvals::PacketApprovals>,
 }
 impl Assembler {
     pub fn new(
@@ -116,6 +118,8 @@ impl Assembler {
             high: start,
             reorder_frames,
             counters: Counters::default(),
+            semantic: None,
+            packet_approvals: None,
         };
         this.approve(contexts)?;
         ensure!(
@@ -210,6 +214,93 @@ impl Assembler {
     }
     pub fn push(&mut self, datagram: &[u8], source_port: u16, destination_port: u16) -> Result<()> {
         let (h, payload) = Header::validate_datagram(datagram, source_port, destination_port)?;
+        self.push_decoded(h, payload)
+    }
+    pub fn new_semantic(
+        contract: Contract,
+        approvals: Vec<crate::approvals::Approval>,
+        reorder_frames: u64,
+    ) -> Result<Self> {
+        let packet_approvals = crate::approvals::PacketApprovals::new(&contract, &approvals)?;
+        // Build the shared assembler directly without manufacturing a header.
+        contract.validate()?;
+        ensure!(
+            (1..=4096).contains(&reorder_frames),
+            "bounded reorder depth"
+        );
+        let origin = decimal(
+            contract.science["spectrum_origin_sample0"]
+                .as_str()
+                .context("bound spectrum grid required")?,
+        )?;
+        let stride = if contract.sample_rate_hz == 320_000_000 {
+            4096
+        } else {
+            8192
+        };
+        let blocks = contract
+            .bins()
+            .chunks(256)
+            .map(|b| (b[0] / 256) as u16)
+            .collect();
+        let start = decimal(&contract.start_sample0)?;
+        Ok(Self {
+            contract,
+            contexts: vec![],
+            bindings: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            blocks,
+            stride,
+            origin,
+            closed_before: start,
+            high: start,
+            reorder_frames,
+            counters: Counters::default(),
+            semantic: Some(approvals),
+            packet_approvals: Some(packet_approvals),
+        })
+    }
+    pub fn update_approvals(&mut self, next: Vec<crate::approvals::Approval>) -> Result<()> {
+        crate::approvals::validate_all(&self.contract, &next)?;
+        let old = self.semantic.as_mut().context("not a semantic assembler")?;
+        let mut staged = old.clone();
+        for a in next {
+            staged
+                .iter_mut()
+                .find(|x| x.board_id == a.board_id)
+                .context("unknown approval")?
+                .extend(a, &self.contract)?;
+        }
+        let packet_approvals = crate::approvals::PacketApprovals::new(&self.contract, &staged)?;
+        *old = staged;
+        self.packet_approvals = Some(packet_approvals);
+        Ok(())
+    }
+    pub fn push_routed(
+        &mut self,
+        datagram: &[u8],
+        source_ip: std::net::Ipv4Addr,
+        source_port: u16,
+        destination_ip: std::net::Ipv4Addr,
+        destination_port: u16,
+    ) -> Result<()> {
+        let (h, payload) = Header::decode_datagram(datagram)?;
+        ensure!(
+            self.contract
+                .routes
+                .iter()
+                .any(|r| r.node_id == self.contract.node_id
+                    && r.board_id == h.board_id
+                    && r.block_index == h.block_index
+                    && r.source_ip == source_ip
+                    && r.destination_ip == destination_ip
+                    && r.source_port == source_port
+                    && r.destination_port == destination_port),
+            "packet endpoint disagrees with approved route"
+        );
+        self.push_decoded(h, payload)
+    }
+    fn push_decoded(&mut self, h: Header, payload: &[u8]) -> Result<()> {
         ensure!(
             self.blocks.contains(&h.block_index),
             "packet outside node frequency assignment"
@@ -227,12 +318,16 @@ impl Assembler {
             self.counters.late += 1;
             return Ok(());
         }
-        ensure!(
-            self.contexts
-                .iter()
-                .any(|c| c.matches(&h, t).unwrap_or(false)),
-            "unknown board execution context"
-        );
+        if let Some(approvals) = &self.packet_approvals {
+            approvals.validate_packet(&h)?;
+        } else {
+            ensure!(
+                self.contexts
+                    .iter()
+                    .any(|c| c.matches(&h, t).unwrap_or(false)),
+                "unknown board execution context"
+            );
+        }
         // Caller must consume ready frames before allowing an unbounded producer.
         ensure!(
             self.pending.contains_key(&t) || self.pending.len() < self.reorder_frames as usize + 2,
@@ -350,7 +445,7 @@ pub fn correlate_exact(
     inputs: usize,
 ) -> Result<(Vec<i64>, Vec<u64>)> {
     ensure!(
-        (2..=256).contains(&inputs) && channels > 0 && spectra > 0,
+        (1..=256).contains(&inputs) && channels > 0 && spectra > 0,
         "correlator dimensions"
     );
     ensure!(

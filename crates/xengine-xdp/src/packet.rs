@@ -107,6 +107,30 @@ pub fn udp_payload(wire: &[u8]) -> Result<(u16, u16, &[u8]), PacketError> {
     Ok((source_port, destination_port, &wire[udp + UDP_HEADER..]))
 }
 
+pub struct UdpPacket<'a> {
+    pub source_ip: Ipv4Addr,
+    pub destination_ip: Ipv4Addr,
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub payload: &'a [u8],
+}
+pub fn udp_packet(wire: &[u8]) -> Result<UdpPacket<'_>, PacketError> {
+    let (source_port, destination_port, payload) = udp_payload(wire)?;
+    let ip = if wire[0] == 0x45 && usize::from(u16::from_be_bytes([wire[2], wire[3]])) == wire.len()
+    {
+        0
+    } else {
+        14
+    };
+    Ok(UdpPacket {
+        source_ip: Ipv4Addr::new(wire[ip + 12], wire[ip + 13], wire[ip + 14], wire[ip + 15]),
+        destination_ip: Ipv4Addr::new(wire[ip + 16], wire[ip + 17], wire[ip + 18], wire[ip + 19]),
+        source_port,
+        destination_port,
+        payload,
+    })
+}
+
 fn ipv4_checksum(header: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in header.chunks_exact(2) {

@@ -1,5 +1,6 @@
 # Hub is the only F-engine owner. Do not run beside the standalone receiver.
 control_mode: managed
+data_origin: hardware
 interface: enp1s0f0np0
 board_agent_url: http://192.168.100.117:8010
 board_id: 1
@@ -14,3 +15,5 @@ gpu_batch: 512
 rx_cpus: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 gpu_cpu: 18
 gpu_device: 0
+gpu_memory_mode: auto
+writer_cpu: 19

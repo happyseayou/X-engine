@@ -120,6 +120,84 @@ pub struct PacketMmapRx {
 unsafe impl Send for PacketMmapRx {}
 
 impl PacketMmapRx {
+    /// Deterministic SPSC ownership per (board, frequency block), independent
+    /// of UDP port numbering. Keeps all RX CPUs useful for many-board shards.
+    pub fn set_route_fanout(&self, routes: &[(u16, u16)], workers: usize) -> Result<()> {
+        if routes.is_empty() || routes.len() > 512 || workers == 0 {
+            bail!("invalid route fanout");
+        }
+        let mut fanout = fanout_by_routes(routes, workers);
+        let program = libc::sock_fprog {
+            len: fanout.len() as u16,
+            filter: fanout.as_mut_ptr(),
+        };
+        set_packet_opt(self.fd.as_raw_fd(), PACKET_FANOUT_DATA, &program)
+    }
+    /// Exact destination-port set and frequency-block fanout. Port numbers are
+    /// routing configuration; they never encode a scientific block identity.
+    pub fn open_selected(
+        interface: &str,
+        options: PacketMmapOptions,
+        ports: &[u16],
+        blocks: &[u16],
+        group: u16,
+        workers: usize,
+    ) -> Result<Self> {
+        if ports.is_empty()
+            || ports.contains(&0)
+            || blocks.is_empty()
+            || blocks.iter().any(|b| *b >= 16)
+            || workers == 0
+        {
+            bail!("invalid selected receive routes")
+        }
+        let options = options.validate()?;
+        let fd = packet_socket()?;
+        set_packet_int(fd.as_raw_fd(), PACKET_VERSION, TPACKET_V3)?;
+        set_packet_int(fd.as_raw_fd(), PACKET_IGNORE_OUTGOING, 1)?;
+        let mut filter = udp_port_set(ports);
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_ATTACH_FILTER,
+                (&program as *const libc::sock_fprog).cast(),
+                size_of::<libc::sock_fprog>() as socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("attach endpoint set filter");
+        }
+        set_packet_opt(fd.as_raw_fd(), PACKET_RX_RING, &options.rx_request())?;
+        let mmap_ptr = map_ring(fd.as_raw_fd(), options.ring_bytes)?;
+        // Own the mapping before any subsequent fallible setup. Closing only
+        // the FD does not unmap a ring after bind/fanout setup fails.
+        let socket = Self {
+            fd,
+            mmap_ptr,
+            options,
+            current_block: 0,
+        };
+        bind_interface(socket.fd.as_raw_fd(), interface)?;
+        set_packet_opt(
+            socket.fd.as_raw_fd(),
+            PACKET_FANOUT,
+            &(u32::from(group) | (u32::from(PACKET_FANOUT_CBPF) << 16)),
+        )?;
+        // Fanout runs on the network-header view (IPv4), unlike socket filters
+        // on SOCK_RAW Ethernet. block_index low byte: IP20+UDP8+word9*8+2.
+        let mut fanout = fanout_by_blocks(blocks, workers);
+        let program = libc::sock_fprog {
+            len: fanout.len() as u16,
+            filter: fanout.as_mut_ptr(),
+        };
+        set_packet_opt(socket.fd.as_raw_fd(), PACKET_FANOUT_DATA, &program)?;
+        Ok(socket)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         interface: &str,
@@ -612,6 +690,54 @@ fn udp_port_range(port_base: u16, port_count: usize) -> [libc::sock_filter; 9] {
     ]
 }
 
+fn fanout_by_blocks(blocks: &[u16], workers: usize) -> Vec<libc::sock_filter> {
+    let mut p = vec![stmt(BPF_LD | BPF_B | BPF_ABS, 102)];
+    for (i, b) in blocks.iter().enumerate() {
+        p.push(jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(*b), 0, 1));
+        p.push(stmt(BPF_RET | BPF_K, (i % workers) as u32));
+    }
+    p.push(stmt(BPF_RET | BPF_K, 0));
+    p
+}
+fn fanout_by_routes(routes: &[(u16, u16)], workers: usize) -> Vec<libc::sock_filter> {
+    let mut p = Vec::new();
+    for (i, &(board, block)) in routes.iter().enumerate() {
+        // Fanout sees IPv4: 20-byte IP + 8-byte UDP + SPEC word1[63:48].
+        // SPEC is little-endian while classic BPF halfword loads are network order.
+        p.push(stmt(BPF_LD | BPF_H | BPF_ABS, 42));
+        p.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            u32::from(board.swap_bytes()),
+            0,
+            3,
+        ));
+        p.push(stmt(BPF_LD | BPF_B | BPF_ABS, 102));
+        p.push(jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(block), 0, 1));
+        p.push(stmt(BPF_RET | BPF_K, (i % workers) as u32));
+    }
+    p.push(stmt(BPF_RET | BPF_K, 0));
+    p
+}
+
+fn udp_port_set(ports: &[u16]) -> Vec<libc::sock_filter> {
+    let mut p = vec![
+        stmt(BPF_LD | BPF_H | BPF_ABS, 12),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 1, 0),
+        stmt(BPF_RET | BPF_K, 0),
+        stmt(BPF_LD | BPF_B | BPF_ABS, 23),
+        jump(BPF_JMP | BPF_JEQ | BPF_K, 17, 1, 0),
+        stmt(BPF_RET | BPF_K, 0),
+        stmt(BPF_LD | BPF_H | BPF_ABS, 36),
+    ];
+    let unique: std::collections::BTreeSet<_> = ports.iter().copied().collect();
+    for port in unique {
+        p.push(jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(port), 0, 1));
+        p.push(stmt(BPF_RET | BPF_K, 0xffff));
+    }
+    p.push(stmt(BPF_RET | BPF_K, 0));
+    p
+}
+
 fn stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
         code,
@@ -656,6 +782,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn board_block_fanout_preserves_spsc_ownership_for_full_port_profiles() {
+        for (boards, blocks) in [(1, 16), (4, 4), (8, 2), (16, 1)] {
+            let routes = (0..blocks)
+                .flat_map(|b| {
+                    (0..boards).map(move |board| (0x102 + board as u16, (b * 7 % 16) as u16))
+                })
+                .collect::<Vec<_>>();
+            let program = fanout_by_routes(&routes, 16);
+            let mut workers = std::collections::BTreeSet::new();
+            for (i, &(board, block)) in routes.iter().enumerate() {
+                let h = xengine_protocol::T510SpecHeader::new_with_sample_rate(
+                    board,
+                    block,
+                    17,
+                    320_000_000,
+                )
+                .unwrap();
+                let mut network = vec![0u8; 28];
+                network.extend(h.encode());
+                let worker = interpret(&program, &network);
+                assert_eq!(worker, i as u32 % 16);
+                workers.insert(worker);
+            }
+            assert_eq!(workers.len(), 16);
+        }
+    }
+
+    #[test]
     fn validates_stage3_ring_geometry() {
         PacketMmapOptions {
             ring_bytes: 128 * 1024 * 1024,
@@ -676,5 +830,80 @@ mod tests {
         let fanout = fanout_by_port(4308, 8);
         assert_eq!(fanout[1].k, 4308);
         assert_eq!(fanout[2].k, 8);
+    }
+    fn interpret(program: &[libc::sock_filter], bytes: &[u8]) -> u32 {
+        let (mut pc, mut a) = (0, 0);
+        loop {
+            let p = &program[pc];
+            pc += 1;
+            match p.code {
+                x if x == BPF_LD | BPF_H | BPF_ABS => {
+                    let i = p.k as usize;
+                    if i + 1 >= bytes.len() {
+                        return 0;
+                    }
+                    a = u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                }
+                x if x == BPF_LD | BPF_B | BPF_ABS => {
+                    let i = p.k as usize;
+                    if i >= bytes.len() {
+                        return 0;
+                    }
+                    a = u32::from(bytes[i]);
+                }
+                x if x == BPF_JMP | BPF_JEQ | BPF_K => {
+                    pc += usize::from(if a == p.k { p.jt } else { p.jf })
+                }
+                x if x == BPF_RET | BPF_K => return p.k,
+                _ => panic!("unexpected BPF opcode"),
+            }
+        }
+    }
+    #[test]
+    fn arbitrary_port_set_and_block_fanout_use_actual_wire_views() {
+        use crate::packet::{build_wire_packet, udp_packet, WireSpec};
+        let filter = udp_port_set(&[15000, 50001, 15000]);
+        let fanout = fanout_by_blocks(&[3, 15], 2);
+        for board in [1, 23] {
+            for block in [3, 15] {
+                let mut header = xengine_protocol::T510SpecHeader::new(board, block, 0);
+                header.version = 6;
+                let wire = build_wire_packet(&WireSpec {
+                    source_mac: [2; 6],
+                    destination_mac: [4; 6],
+                    source_ip: "10.0.0.1".parse().unwrap(),
+                    destination_ip: "10.0.0.2".parse().unwrap(),
+                    source_port: 12001 + 31 * block,
+                    destination_port: 15000,
+                    header,
+                    payload: &[0; xengine_protocol::PAYLOAD_BYTES],
+                })
+                .unwrap();
+                assert_eq!(interpret(&filter, &wire), 0xffff);
+                assert_eq!(
+                    interpret(&fanout, &wire[14..]),
+                    if block == 3 { 0 } else { 1 }
+                );
+                for bytes in [&wire[..], &wire[14..]] {
+                    let p = udp_packet(bytes).unwrap();
+                    assert_eq!(p.source_port, 12001 + 31 * block);
+                    assert_eq!(p.destination_port, 15000);
+                    assert_eq!(
+                        p.source_ip,
+                        "10.0.0.1".parse::<std::net::Ipv4Addr>().unwrap()
+                    );
+                    assert_eq!(
+                        xengine_protocol::T510SpecHeader::decode_datagram(p.payload)
+                            .unwrap()
+                            .0
+                            .board_id,
+                        board
+                    );
+                }
+                let mut rejected = wire;
+                rejected[36..38].copy_from_slice(&4308u16.to_be_bytes());
+                assert_eq!(interpret(&filter, &rejected), 0);
+            }
+        }
     }
 }

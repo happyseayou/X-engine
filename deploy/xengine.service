@@ -1,5 +1,5 @@
 [Unit]
-Description=Current eight-input GPU X-engine
+Description=Current Hub-managed v3 GPU X-engine node
 After=network-online.target
 Wants=network-online.target
 Conflicts=t510-time-rx.service
@@ -13,7 +13,7 @@ StateDirectoryMode=0750
 RuntimeDirectory=xengine
 RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/xengine/current
-ExecStart=/opt/xengine/current/bin/xengine --current-config /opt/xengine/current/configs/current.yaml
+ExecStart=/opt/xengine/current/bin/xengine --current-config /opt/xengine/current/configs/current-managed.yaml
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 NoNewPrivileges=true

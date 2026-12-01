@@ -204,6 +204,103 @@ __global__ void cmac_exact8_kernel(const int16_t* iq,const uint8_t* valid,
     if(channel<channels){size_t k=(size_t)channel*P+product;out[k*2]=(double)re;out[k*2+1]=(double)im;counts[k]=n;}
 }
 
+// Extend the proven mapped-ring tiled correlation to arbitrary input maps and
+// frequency ownership. Only compact descriptors cross to CUDA; IQ stays in the
+// preallocated RX rings. Each launch covers every owned channel and baseline.
+template<uint32_t N, uint32_t C, uint32_t THREADS>
+__global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
+    const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,
+    uint32_t spectra, uint32_t channels, uint32_t dynamic_inputs,
+    int64_t *out, uint64_t *counts, bool accumulate) {
+    constexpr uint32_t T=32;
+    const uint32_t n=N ? N : dynamic_inputs;
+    const uint32_t pairs=n*(n+1)/2;
+    const uint32_t channel0=blockIdx.x*C;
+    const uint32_t product=blockIdx.y*THREADS+threadIdx.x;
+    const uint32_t local=C==1 ? 0 : product/pairs;
+    const uint32_t pair=C==1 ? product : product%pairs;
+    const uint32_t channel=channel0+local;
+    const bool active=local<C && pair<pairs && channel<channels;
+    uint32_t a=0,b=0;
+    if(active)baseline_pair(pair,n,a,b);
+    bool pair_valid=false;
+    if(active)pair_valid=valid[(channel/256)*boards+inputs[a].board]
+                         &&valid[(channel/256)*boards+inputs[b].board];
+    extern __shared__ int16_t tile[];
+    int64_t re=0,im=0;
+    for(uint32_t first=0;first<spectra;first+=T){
+        const uint32_t nt=min(T,spectra-first);
+        for(uint32_t q=threadIdx.x;q<nt*C*n;q+=blockDim.x){
+            const uint32_t t=q/(C*n),rem=q%(C*n),ch=channel0+rem/n,input=rem%n;
+            const auto mapping=inputs[input];
+            const uint32_t route=(ch/256)*boards+mapping.board;
+            int16_t re0=0,im0=0;
+            if(ch<channels && valid[route]){
+                const auto r=rings[route];
+                uint64_t slot=r.first+first+t;if(slot>=r.slots)slot-=r.slots;
+                const auto *payload=reinterpret_cast<const int16_t *>(r.base+slot*r.slot_bytes+r.payload_offset);
+                const uint32_t offset=(ch%256)*16+mapping.lane*2;
+                re0=payload[offset];im0=payload[offset+1];
+            }
+            tile[q*2]=re0;tile[q*2+1]=im0;
+        }
+        __syncthreads();
+        if(active && pair_valid)for(uint32_t t=0;t<nt;t++){
+            const auto *v=tile+(t*C+local)*n*2;
+            const int64_t ar=v[a*2],ai=v[a*2+1],br=v[b*2],bi=v[b*2+1];
+            re+=ar*br+ai*bi;im+=ai*br-ar*bi;
+        }
+        __syncthreads();
+    }
+    if(active){const size_t cell=(size_t)channel*pairs+pair;
+        if(accumulate){out[cell*2]+=re;out[cell*2+1]+=im;counts[cell]+=pair_valid?spectra:0;}
+        else{out[cell*2]=re;out[cell*2+1]=im;counts[cell]=pair_valid?spectra:0;}}
+}
+
+// Larger arrays tile both baseline axes. Loading only the two 16-input tiles
+// avoids reloading every input for each 256-baseline group.
+template<uint32_t N>
+__global__ void cmac_node_matrix_kernel(const xengine_spec_ring *rings,
+    const uint8_t *valid,uint32_t boards,const xengine_ring_input *inputs,
+    uint32_t spectra,int64_t *out,uint64_t *counts,bool accumulate) {
+    constexpr uint32_t A=16,T=64,NT=(N+A-1)/A;
+    uint32_t ta,tb;baseline_pair(blockIdx.y,NT,ta,tb);
+    const uint32_t ia=ta*A+threadIdx.x/A,ib=tb*A+threadIdx.x%A;
+    const uint32_t channel=blockIdx.x,block=channel/256;
+    const bool active=ia<N && ib<N && ia<=ib;
+    const bool good=active && valid[block*boards+inputs[ia].board] && valid[block*boards+inputs[ib].board];
+    __shared__ int16_t tile[T][2*A][2];
+    int64_t re=0,im=0;
+    for(uint32_t first=0;first<spectra;first+=T){
+        const uint32_t nt=min(T,spectra-first);
+        const uint32_t width=ta==tb?A:2*A;
+        for(uint32_t q=threadIdx.x;q<nt*width;q+=blockDim.x){
+            const uint32_t t=q/width,j=q%width,input=(j<A?ta:tb)*A+j%A;
+            int16_t x=0,y=0;
+            if(input<N){
+                const auto map=inputs[input];const uint32_t route=block*boards+map.board;
+                if(valid[route]){
+                    const auto r=rings[route];uint64_t slot=r.first+first+t;if(slot>=r.slots)slot-=r.slots;
+                    const auto *p=reinterpret_cast<const int16_t *>(r.base+slot*r.slot_bytes+r.payload_offset);
+                    const uint32_t offset=(channel%256)*16+map.lane*2;x=p[offset];y=p[offset+1];
+                }
+            }
+            tile[t][j][0]=x;tile[t][j][1]=y;
+        }
+        __syncthreads();
+        if(good)for(uint32_t t=0;t<nt;t++){
+            const int64_t ar=tile[t][threadIdx.x/A][0],ai=tile[t][threadIdx.x/A][1];
+            const int64_t br=tile[t][(ta==tb?0:A)+threadIdx.x%A][0],bi=tile[t][(ta==tb?0:A)+threadIdx.x%A][1];
+            re+=ar*br+ai*bi;im+=ai*br-ar*bi;
+        }
+        __syncthreads();
+    }
+    if(active){const uint32_t pair=ia*N-ia*(ia-1)/2+ib-ia;
+        const size_t cell=(size_t)channel*(N*(N+1)/2)+pair;
+        if(accumulate){out[cell*2]+=re;out[cell*2+1]+=im;counts[cell]+=good?spectra:0;}
+        else{out[cell*2]=re;out[cell*2+1]=im;counts[cell]=good?spectra:0;}}
+}
+
 struct Context {
     uint32_t max_spectra;
     uint32_t channels;
@@ -214,6 +311,14 @@ struct Context {
     float *phasors = nullptr;
     double *visibility = nullptr;
     uint64_t *counts = nullptr;
+    xengine_spec_ring *node_rings = nullptr;
+    uint8_t *node_valid = nullptr;
+    xengine_ring_input *node_inputs = nullptr;
+    uint8_t *node_staging = nullptr;
+    size_t node_staging_bytes = 0;
+    uint32_t node_spectra = 0, node_staged = 0;
+    int64_t *node_sum_host = nullptr, *node_sum_device = nullptr;
+    uint64_t *node_count_host = nullptr, *node_count_device = nullptr;
     cudaStream_t stream = nullptr;
 };
 
@@ -230,6 +335,12 @@ void release(Context *ctx) {
     cudaFree(ctx->phasors);
     cudaFree(ctx->visibility);
     cudaFree(ctx->counts);
+    cudaFree(ctx->node_rings);
+    cudaFree(ctx->node_valid);
+    cudaFree(ctx->node_inputs);
+    cudaFree(ctx->node_staging);
+    cudaFreeHost(ctx->node_sum_host);
+    cudaFreeHost(ctx->node_count_host);
     if (ctx->stream) cudaStreamDestroy(ctx->stream);
     delete ctx;
 }
@@ -252,6 +363,9 @@ extern "C" void *xengine_cuda_create(uint32_t max_spectra, uint32_t channels, ui
     CREATE_TRY(cudaMalloc(&ctx->phasors, (size_t)channels * inputs * 2 * sizeof(float)));
     CREATE_TRY(cudaMalloc(&ctx->visibility, ctx->cells * 2 * sizeof(double)));
     CREATE_TRY(cudaMalloc(&ctx->counts, ctx->cells * sizeof(uint64_t)));
+    CREATE_TRY(cudaMalloc(&ctx->node_rings, 16 * 32 * sizeof(xengine_spec_ring)));
+    CREATE_TRY(cudaMalloc(&ctx->node_valid, 16 * 32));
+    CREATE_TRY(cudaMalloc(&ctx->node_inputs, inputs * sizeof(xengine_ring_input)));
 #undef CREATE_TRY
     return ctx;
 }
@@ -331,6 +445,106 @@ extern "C" int xengine_cuda_host_map(void *pointer,size_t bytes,void **device,ch
     if(rc!=cudaSuccess){cudaHostUnregister(pointer);return fail(rc,error,capacity,"cudaHostGetDevicePointer");}
     return 0;
 }
+extern "C" int xengine_cuda_correlate_node_rings(void *opaque,
+    const xengine_spec_ring *rings,const uint8_t *valid,uint32_t boards,
+    const xengine_ring_input *inputs,uint32_t spectra,uint32_t staged,uint32_t accumulate,
+    char *error,size_t capacity) {
+    auto *ctx=static_cast<Context *>(opaque);
+    if(!ctx||!rings||!valid||!inputs||!spectra||spectra>ctx->max_spectra||staged>1
+       ||!boards||boards>32||!ctx->inputs||ctx->inputs>256
+       ||ctx->channels%256||ctx->channels>4096)return -1;
+    // 100 ms contains at most 7813 spectra. The conservative 8192 bound
+    // makes every IQ16 accumulation fit exactly inside signed 64 bits.
+    if(accumulate>1 || (accumulate && (!ctx->node_spectra || ctx->node_staged!=staged))
+       || spectra+(accumulate?ctx->node_spectra:0)>8192)return -1;
+    const uint32_t routes=ctx->channels/256*boards;
+    for(uint32_t i=0;i<ctx->inputs;i++)if(inputs[i].board>=boards||inputs[i].lane>=8)return -1;
+    for(uint32_t r=0;r<routes;r++)if(valid[r]>1 || (valid[r] &&
+        (!rings[r].base||rings[r].slots<spectra||rings[r].first>=rings[r].slots||rings[r].payload_offset+8192>rings[r].slot_bytes)))return -1;
+    cudaError_t rc;
+#define NODE_TRY(call) do {rc=(call);if(rc!=cudaSuccess)return fail(rc,error,capacity,#call);} while(0)
+    if(!ctx->node_sum_host){
+        NODE_TRY(cudaHostAlloc(&ctx->node_sum_host,ctx->cells*2*sizeof(int64_t),cudaHostAllocPortable|cudaHostAllocMapped));
+        NODE_TRY(cudaHostGetDevicePointer(&ctx->node_sum_device,ctx->node_sum_host,0));
+    }
+    if(!ctx->node_count_host){
+        NODE_TRY(cudaHostAlloc(&ctx->node_count_host,ctx->cells*sizeof(uint64_t),cudaHostAllocPortable|cudaHostAllocMapped));
+        NODE_TRY(cudaHostGetDevicePointer(&ctx->node_count_device,ctx->node_count_host,0));
+    }
+    xengine_spec_ring staged_rings[16*32];
+    if(staged){
+        constexpr size_t pitch=8192+128;
+        const size_t needed=(size_t)routes*ctx->max_spectra*pitch;
+        if(ctx->node_staging_bytes<needed){
+            NODE_TRY(cudaStreamSynchronize(ctx->stream));
+            NODE_TRY(cudaFree(ctx->node_staging));ctx->node_staging=nullptr;ctx->node_staging_bytes=0;
+            NODE_TRY(cudaMalloc(&ctx->node_staging,needed));ctx->node_staging_bytes=needed;
+        }
+        for(uint32_t i=0;i<routes;i++){
+            auto *dst=ctx->node_staging+(size_t)i*ctx->max_spectra*pitch;
+            staged_rings[i]={dst,0,ctx->max_spectra,pitch,0};
+            if(!valid[i])continue;
+            const auto r=rings[i];
+            const uint64_t first=r.first%r.slots;
+            const size_t leading=min((uint64_t)spectra,r.slots-first);
+            // Gather strided payloads using DMA, including wrapped rings. CPU
+            // never transposes IQ. Source rings stay pinned until synchronization.
+            NODE_TRY(cudaMemcpy2DAsync(dst,pitch,r.base+first*r.slot_bytes+r.payload_offset,
+                r.slot_bytes,8192,leading,cudaMemcpyHostToDevice,ctx->stream));
+            if(leading<spectra)NODE_TRY(cudaMemcpy2DAsync(dst+leading*pitch,pitch,
+                r.base+r.payload_offset,r.slot_bytes,8192,spectra-leading,cudaMemcpyHostToDevice,ctx->stream));
+        }
+        rings=staged_rings;
+    }
+    NODE_TRY(cudaMemcpyAsync(ctx->node_rings,rings,routes*sizeof(*rings),cudaMemcpyHostToDevice,ctx->stream));
+    NODE_TRY(cudaMemcpyAsync(ctx->node_valid,valid,routes,cudaMemcpyHostToDevice,ctx->stream));
+    NODE_TRY(cudaMemcpyAsync(ctx->node_inputs,inputs,ctx->inputs*sizeof(*inputs),cudaMemcpyHostToDevice,ctx->stream));
+    const uint32_t pairs=ctx->inputs*(ctx->inputs+1)/2;
+    auto *out=staged?reinterpret_cast<int64_t *>(ctx->visibility):ctx->node_sum_device;
+    auto *counts=staged?ctx->counts:ctx->node_count_device;
+    if(ctx->inputs==8){
+        cmac_node_rings_kernel<8,4,144><<<ctx->channels/4,144,32*4*8*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,8,out,counts,accumulate!=0);
+    }else if(ctx->inputs==32){
+        cmac_node_rings_kernel<32,1,544><<<ctx->channels,544,32*32*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,32,out,counts,accumulate!=0);
+    }else if(ctx->inputs==64){
+        cmac_node_matrix_kernel<64><<<dim3(ctx->channels,10),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+    }else if(ctx->inputs==128){
+        cmac_node_matrix_kernel<128><<<dim3(ctx->channels,36),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+    }else if(ctx->inputs==256){
+        cmac_node_matrix_kernel<256><<<dim3(ctx->channels,136),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+    }else{
+        const dim3 grid(ctx->channels,(pairs+255)/256);
+        cmac_node_rings_kernel<0,1,256><<<grid,256,32*ctx->inputs*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,ctx->inputs,out,counts,accumulate!=0);
+    }
+    NODE_TRY(cudaGetLastError());
+    NODE_TRY(cudaStreamSynchronize(ctx->stream));
+#undef NODE_TRY
+    ctx->node_spectra=spectra+(accumulate?ctx->node_spectra:0);ctx->node_staged=staged;
+    return 0;
+}
+extern "C" int xengine_cuda_node_products(void *opaque,const int64_t **sum,const uint64_t **count,char *error,size_t capacity){
+    auto *ctx=static_cast<Context *>(opaque);
+    if(!ctx||!sum||!count||!ctx->node_sum_host||!ctx->node_count_host)return -1;
+    if(ctx->node_staged){
+        cudaError_t rc=cudaMemcpyAsync(ctx->node_sum_host,ctx->visibility,ctx->cells*2*sizeof(int64_t),cudaMemcpyDeviceToHost,ctx->stream);
+        if(rc!=cudaSuccess)return fail(rc,error,capacity,"node sum readback");
+        rc=cudaMemcpyAsync(ctx->node_count_host,ctx->counts,ctx->cells*sizeof(uint64_t),cudaMemcpyDeviceToHost,ctx->stream);
+        if(rc!=cudaSuccess)return fail(rc,error,capacity,"node count readback");
+        rc=cudaStreamSynchronize(ctx->stream);
+        if(rc!=cudaSuccess)return fail(rc,error,capacity,"node product synchronization");
+    }
+    *sum=ctx->node_sum_host;*count=ctx->node_count_host;return 0;
+}
+extern "C" int xengine_cuda_memory_capabilities(int device,uint32_t *flags,char *error,size_t capacity){
+    if(!flags)return -1;
+    cudaDeviceProp prop{};
+    cudaError_t rc=cudaGetDeviceProperties(&prop,device);
+    if(rc!=cudaSuccess)return fail(rc,error,capacity,"memory capabilities");
+    *flags=(prop.integrated?1u:0u)|(prop.canMapHostMemory?2u:0u)
+        |(prop.pageableMemoryAccess?4u:0u)|(prop.pageableMemoryAccessUsesHostPageTables?8u:0u)
+        |(prop.hostNativeAtomicSupported?16u:0u);
+    return 0;
+}
 extern "C" int xengine_cuda_correlate_rings(void *opaque,const xengine_spec_ring *rings,
     uint32_t spectra,double *sum,uint64_t *count,char *error,size_t capacity) {
     Context *ctx=static_cast<Context *>(opaque);
@@ -358,6 +572,20 @@ extern "C" int xengine_cuda_host_register(void *pointer, size_t bytes,
 
 extern "C" void xengine_cuda_host_unregister(void *pointer) {
     if (pointer) cudaHostUnregister(pointer);
+}
+
+extern "C" int xengine_cuda_device_identity(int device, char *name, size_t name_capacity,
+    char *pci, size_t pci_capacity, uint8_t *uuid, char *error, size_t error_capacity) {
+    cudaError_t rc = cudaSetDevice(device);
+    if (rc != cudaSuccess) return fail(rc,error,error_capacity,"cudaSetDevice");
+    cudaDeviceProp prop{};
+    rc = cudaGetDeviceProperties(&prop,device);
+    if (rc != cudaSuccess) return fail(rc,error,error_capacity,"cudaGetDeviceProperties");
+    std::snprintf(name,name_capacity,"%s",prop.name);
+    rc = cudaDeviceGetPCIBusId(pci,static_cast<int>(pci_capacity),device);
+    if (rc != cudaSuccess) return fail(rc,error,error_capacity,"cudaDeviceGetPCIBusId");
+    for(int i=0;i<16;++i) uuid[i]=static_cast<uint8_t>(prop.uuid.bytes[i]);
+    return 0;
 }
 
 extern "C" int xengine_cuda_memory_info(int device, size_t *free_bytes,

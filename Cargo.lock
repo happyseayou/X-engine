@@ -2679,9 +2679,11 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "xengine-config",
  "xengine-control",
  "xengine-core",
  "xengine-gpu",
+ "xengine-output",
  "xengine-protocol",
  "xengine-xdp",
 ]

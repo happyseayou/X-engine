@@ -1191,6 +1191,8 @@ mod http_tests {
             .unwrap()
         });
         let engine = Engine::new(Config {
+            // This legacy reader test does not launch the current runtime.
+            control_mode: "standalone".into(),
             board_agent_url: board_url,
             data_root: std::env::temp_dir()
                 .join(format!("xengine-web-test-{}", std::process::id())),

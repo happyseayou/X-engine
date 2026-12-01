@@ -1,0 +1,186 @@
+# Current managed v3 node API
+
+Current is a Hub-controlled node process, started by Processor Agent through
+`xengine.service`. One process owns one CUDA device. It never sends requests to
+Board Agent. The HTTP API binds loopback; the separate monitor proxies GET only.
+Legacy control writes are retired. Deployment uses `scripts/install_current.sh`
+after the current package passes its native qualification gates.
+
+Every mutation carries `observation_id`, decimal-string `owner_generation`, and
+unique `operation_id`. A durable intent precedes each effect. Responses are
+`{operation_id, request_sha256, state, result}`. States are DONE, FAILED, UNKNOWN,
+NOT_FOUND. The request hash is SHA256 of canonical serde_json serialization of
+`{operation:<suffix>,body:<original-body>}`. An identical operation ID returns its
+original receipt; a changed body is rejected. Pending intents after restart are
+UNKNOWN and never replayed. Original-owner stop reconciles the local receiver;
+startup never resumes acquisition. Requests are bounded at 32 MiB.
+
+| Method /api/managed/v3/… | Additional body or result |
+| --- | --- |
+| POST prepare | `contract`, `approvals`, optional `evidence` |
+| POST approve | complete historical approval prefix plus append; optional `evidence` |
+| GET probing | `ready,stride,probe_sha256,evidence[]` |
+| POST bind_grid | decimal `origin_sample0`, exact `probe_sha256` |
+| POST record/start | `recording_id,duration_seconds,dump_ms,start_sample0,metadata` |
+| POST record/stop | seal accepted complete base products; receiver continues |
+| POST stop | stop RX, drain accepted packets, seal writer; preserve partial-base tail diagnosis |
+| GET status | `state,running,writer_active,recording,origin_sample0,latest_sample0,missing_boards` |
+| GET live | query `reference,target,bins` (at most 8 raw bins); latest 100 ms product |
+| GET operations/{id} | durable receipt; UNKNOWN is never permission to replay |
+
+States are IDLE, PROBING, RECEIVING, DRAINING, FAULT. Only IDLE with running=false
+and writer_active=false is proof of idle. A process restart with an owned receiver
+enters FAULT/reconciliation. Each writer records a separate `recording_id`.
+
+## Frozen topology and semantic approval
+
+`xengine_config::node::Contract` is authoritative: version 3; node/instance/owner;
+1..256 selected ADC inputs; 1..32 boards; 1..16 distinct selected blocks; selected
+block assignments across nodes; all 16 explicit endpoint routes per board.
+Routes match board ID, block index, source IP/port and destination IP/port exactly.
+Ports need not be consecutive; different boards/blocks may share a destination
+port. All selected instances of one frequency block reach one node. Unselected
+outputs remain enabled on F but never enter this node's assembler. Every input
+maps a unique antenna/polarization to one board ADC. Node IDs are safe file IDs.
+
+`data_origin` is hardware, simulator or replay, independent of `time_kind`
+(relative, simulated, tai). The live service rejects replay, requires SPEC6/core3a,
+and matches contract origin against its local configured origin. Current real
+multi-board and measured TAI operation are closed until independent common-time
+qualification exists; a caller-supplied boolean cannot qualify hardware. Simulator
+relative common grids are permitted and remain marked simulator.
+
+`science` must carry `interface`, numeric `gpu_device`, `receiver_session_id` and
+Hub scientific provenance. The local interface and GPU must match configuration.
+The actual CUDA name, UUID, PCI address and selected index are read in the compute
+thread and saved as `science.compute`; offline CPU evidence explicitly differs.
+
+RX workers use the first `min(boards * owned_blocks, rx_cpus.len())` configured CPUs; the
+compute worker uses `gpu_cpu`. Before opening the NIC, placement must be unique,
+disjoint and allowed by the host. Each worker applies `sched_setaffinity`, reads
+back the actual singleton mask, and repeats the readback once per second. Any
+failure or changed mask faults the receiver. `status.thread_affinity.threads`
+maps `compute` and `rx-N` to `{tid,requested_cpu,actual_cpus,verified_at_unix_ms}`;
+IDs and timestamps are decimal strings. These are last successful kernel
+readbacks, not a claim that stopped threads are alive. Each recording stores a
+snapshot inside `science.compute.thread_affinity`. Default SPARK placement is
+RX CPUs 2..17 and compute CPU 18. All worker startup failures stop and join the
+workers already created before returning a failed prepare receipt.
+
+Each board approval contains receiver session/time mapping/anchor, time quality,
+configuration CRC32, scale ID/mode/FFT shift, receiver segments and optional source
+epoch/intervals. Every 64-bit identity/time is a decimal string. Segments specify
+revision ID, segment ID and local `[reference_sample0,valid_until_sample0)`.
+Source intervals independently specify model ID and local validity. Approval
+extensions cannot change identity or rewrite historical prefixes. Actual model
+effective time is observed and bounded by the approved interval.
+
+PROBING records no scientific arrays. Startup packets not satisfying prior
+approval and validity are counted as rejected, never used to create an approval.
+Every board and owned selected block must provide two valid consecutive spectrum
+times. Evidence freezes as `{board_id,block_index,first_sample0,second_sample0,
+first_common_sample0,second_common_sample0,execution_identity}`. Hub compares all
+nodes and explicitly binds a common congruent origin using each node's frozen
+hash. Safe-route packets older than the bound origin are late diagnostics; future
+unapproved identities fault. The 100 ms grid is relative to this bound origin.
+
+## Continuous computation and recording
+
+One GPU computation produces exact i64 sums/u64 counts at 100 ms. Live reads and
+all recordings share those products. A separate bounded queue carries products
+to one writer; overflow or disk failure faults the receiver, never drops science.
+100/500/1000 ms recordings merge exact sums/counts and valid-time provenance.
+Multiple recordings reuse the live receiver and GPU allocation. A future record
+start must be on the origin-relative base grid. No second continuous one-second
+array is written. Events save approval constraints/evidence, binding evidence and
+record start. Hub metadata snapshots and later approval evidence remain inside
+the HDF5 file; approved-before-hardware evidence is not a hardware receipt.
+
+Missing packets invalidate only affected baselines. Any recording coverage loss
+latches FAIL while healthy baselines continue to its original deadline. A board
+with no selected-packet progress for one second relative to the healthy common
+watermark enters `missing_boards` and is quarantined for the receiver session;
+returning packets are diagnostic only. One missing block alone does not quarantine
+a board. No new recording starts on a degraded receiver. No advancing products
+for three seconds, compute failure, transport queue failure or writer failure
+faults the node so Hub can stop the complete observation. Closed frames are never
+backfilled. Wall clock never supplies missing data-time samples.
+
+The bounded assembly reorder window is 4096 spectra: 52.4288 ms at 320 MS/s,
+104.8576 ms at 160 MS/s. It covers independent TPACKET_V3 batch delivery (1 MiB
+blocks, 25 ms retirement timeout). This changes assembly latency, not validity
+rules: late packets cannot repair a closed frame, kernel drops and queue overflow
+still fault, and missing products remain flagged.
+
+## Validation boundary
+
+Short offline tests cover 1 board/1 node (including one autocorrelation input),
+1 board/4 nodes, 4 boards/1 node and 4 boards/32 inputs/4 nodes; arbitrary routes,
+shared ports, source epochs, explicit probing/binding, missing baselines, repeated
+recordings and UNKNOWN receipts. BPF instructions are checked against Ethernet
+and IPv4 packet views without opening a NIC. CPU oracle tests are not CUDA or
+100GbE qualification. Production throughput, NIC/fanout behavior, CUDA deployment
+and disk-fault/soak qualification require separate evidence before qualification
+claims are made. An explicitly attended run retains its original observation
+identity and controller through completion.
+
+## Node throughput and GPU memory backends
+
+The current receiver uses one preallocated SPSC ring per owned (board, frequency
+block). Kernel fanout uses that pair, independently of port numbers, so a 64-input
+512-channel shard still uses sixteen receive workers. Normal arrival allocates
+no payload vectors. CPU processing validates headers and common data time; CUDA
+reads the selected physical input lanes directly, without CPU IQ transposition.
+A 512-spectrum compute batch never crosses a model/validity or 100 ms boundary.
+The 100 ms integration stays integer on the GPU. Only completed base products
+reach the CPU, where saved packet contexts independently verify counts/flags.
+Duplicate live packets fault explicitly. Missing packets retain partial baseline
+coverage; an unknown identity or changed time grid cannot become valid science.
+Valid runs also retain `packet_correction_flags` in contract board order. These
+are actual SPEC flags, separate from reduced input flags and effective counts.
+The sealed file's strict zero-flag acquisition result is preserved. An external
+science review may explicitly select `predicted_coarse_transitions_v1`: it must
+independently reconstruct every permitted eight-frame PFB transition from the
+approved integer delay coefficients, compare all frequency blocks and original
+packet flags, and use only valid samples. Missing packets, unknown flags, extra
+or suppressed windows fail that policy. This never rewrites a historical file
+or transfers a calibration across receiver/source identities.
+
+`gpu_memory_mode` selects a data backend, with identical managed API and files:
+
+- `mapped`: SPARK/UMA. GPU reads mapped, preallocated receive buffers and writes
+  persistent mapped result buffers. Synchronization precedes ring reuse and CPU
+  result reads. This still includes the kernel-packet-buffer to user-ring copy;
+  it does not claim GPUDirect RDMA or a zero-copy NIC path.
+- `staged`: discrete GPU. Pinned host rings transfer payload batches with 2D DMA,
+  including wrap, into reusable device buffers. Integrated results transfer to
+  persistent pinned host buffers once per base interval.
+- `auto`: CUDA device readback selects mapped memory for integrated or host-page-
+  table devices, staged otherwise. Status and recording provenance save the
+  selected mode, capability flags and actual GPU identity.
+
+Build with `XENGINE_CURRENT_CONFIG=configs/current-spark.yaml` or
+`XENGINE_CURRENT_CONFIG=configs/current-discrete.yaml` followed by
+`scripts/build_current.sh`. Each package installs as the single current component;
+CUDA compilation targets the build host's GPU by default; set
+`XENGINE_CUDA_ARCHITECTURES` explicitly when compiling for another CUDA target.
+there is no second receiver or automatic fallback. `writer_cpu` (default 19) is
+validated separately from RX 2..17 and compute 18 before capture, then read back
+in the writer. Change placement to fit the target host before qualification.
+
+At 320 MS/s, full-port profiles are 8x4096, 32x1024, 64x512 and 128x256. They have
+16 board/frequency streams and 1,250,000 SPEC datagrams/s. Correlation work grows
+with `channels * inputs * (inputs + 1) / 2`, so equal ingress does not imply equal
+compute demand. Format support through 256 inputs is not a throughput guarantee.
+The existing routing quantum remains 256 channels per UDP endpoint.
+
+Build gates include exact GPU/CPU checks for both memory backends and full-path
+SPEC decode, reorder, ring reuse, CPU validation, GPU integration and HDF5 output.
+The required full-path margin is 1.2x for 1x4096, 8x4096, 32x1024 and 64x512;
+128x256 is measured explicitly as a capacity boundary. Each result identifies its
+backend and hardware. Synthetic multi-board gates do not qualify real common
+clock alignment or the physical 100G NIC. The current real multi-board time gate
+remains enforced until independent synchronization evidence is implemented.
+
+Memory design references: [NVIDIA SPARK CUDA porting guide](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/porting/cuda.html)
+and [CUDA unified/system memory](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html).

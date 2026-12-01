@@ -11,6 +11,7 @@ use std::{
 use xengine_config::node::{decimal, Contract};
 
 pub const SCHEMA: &str = "xengine.node-observation.v1";
+#[derive(Clone, Debug)]
 pub struct Row {
     pub start: u64,
     pub end: u64,
@@ -29,6 +30,7 @@ pub struct Writer {
     rows: usize,
     end: u64,
     root: Sha256,
+    acquisition_failed: bool,
 }
 fn dataset<T: H5Type>(f: &hdf5::File, name: &str, tail: &[usize]) -> Result<()> {
     let mut shape = vec![hdf5::Extent::from(0..)];
@@ -271,10 +273,12 @@ impl Writer {
             rows: 0,
             end,
             root: root_hash,
+            acquisition_failed: false,
         })
     }
     pub fn append(&mut self, r: &Row) -> Result<()> {
         validate_row(&self.contract, r, self.end)?;
+        self.acquisition_failed |= r.flags.iter().any(|f| *f != 0);
         let hash = hash_row(r)?;
         let bytes = serde_json::to_vec(&r.provenance)?;
         let offset = append(&self.file, "provenance/bytes", &bytes, bytes.len())?;
@@ -325,7 +329,7 @@ impl Writer {
             && self.end == decimal(&self.contract.end_sample0)?
             && reason == "completed";
         let events = self.file.dataset("events/bytes")?.read_raw::<u8>()?;
-        let result = json!({"scope":"node","complete":complete,"reason":reason,"rows":self.rows,"end_sample0":self.end.to_string(),"cluster_complete":null,"science_qualification":"not_assessed"});
+        let result = json!({"scope":"node","complete":complete,"reason":reason,"rows":self.rows,"end_sample0":self.end.to_string(),"cluster_complete":null,"acquisition_result":if self.acquisition_failed {"FAIL"} else if complete {"PASS"}else{"ABORTED"},"science_qualification":"not_assessed"});
         let bytes = serde_json::to_vec(&result)?;
         append(&self.file, "observation/result", &bytes, bytes.len())?;
         let mut h = self.root;
@@ -533,7 +537,7 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
         "baseline map mismatch"
     );
     Ok(
-        json!({"status":"PASS","observation_id":c.observation_id,"node_id":c.node_id,"complete":value["complete"],"rows":rows,"bins":c.bins().len(),"pairs":c.pairs().len(),"scope":"node","cluster_complete":null}),
+        json!({"status":"PASS","observation_id":c.observation_id,"node_id":c.node_id,"complete":value["complete"],"rows":rows,"bins":c.bins().len(),"pairs":c.pairs().len(),"scope":"node","cluster_complete":null,"acquisition_result":value["acquisition_result"]}),
     )
 }
 
@@ -562,6 +566,18 @@ pub fn review_set(paths: &[PathBuf]) -> Result<Value> {
         .collect();
         value.as_object_mut().unwrap().remove("node_id");
         value.as_object_mut().unwrap().remove("instance_id");
+        if let Some(science) = value["science"].as_object_mut() {
+            science.remove("interface");
+            science.remove("gpu_device");
+            science.remove("compute");
+            if let Some(binding) = science
+                .get_mut("grid_binding")
+                .and_then(Value::as_object_mut)
+            {
+                binding.remove("probe");
+                binding.remove("probe_sha256");
+            }
+        }
         if let Some(ref previous) = identity {
             ensure!(
                 previous == &value,
@@ -575,6 +591,6 @@ pub fn review_set(paths: &[PathBuf]) -> Result<Value> {
     let missing: Vec<_> = expected.into_iter().filter(|n| !seen.contains(n)).collect();
     let complete = missing.is_empty() && reports.iter().all(|r| r["complete"] == true);
     Ok(
-        json!({"status":if complete{"COMPLETE"}else{"INCOMPLETE"},"scope":"archive_coverage","science_qualification":"not_assessed","missing_nodes":missing,"nodes":reports}),
+        json!({"status":if complete{"COMPLETE"}else{"INCOMPLETE"},"scope":"archive_coverage","science_qualification":"not_assessed","missing_nodes":missing,"acquisition_result":if reports.iter().any(|r|r["acquisition_result"]=="FAIL"){"FAIL"}else if complete&&reports.iter().all(|r|r["acquisition_result"]=="PASS"){"PASS"}else{"INCOMPLETE"},"nodes":reports}),
     )
 }

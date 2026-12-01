@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["cuda"]
+cuda = ["xengine-gpu/cuda", "xengine-live/cuda"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -20,9 +24,9 @@ tracing-subscriber.workspace = true
 xengine-config = { path = "../../crates/xengine-config" }
 xengine-control = { path = "../../crates/xengine-control" }
 xengine-core = { path = "../../crates/xengine-core" }
-xengine-gpu = { path = "../../crates/xengine-gpu" }
+xengine-gpu = { path = "../../crates/xengine-gpu", default-features = false }
 xengine-mpi = { path = "../../crates/xengine-mpi" }
 xengine-protocol = { path = "../../crates/xengine-protocol" }
 xengine-xdp = { path = "../../crates/xengine-xdp" }
-xengine-live = { path = "../../crates/xengine-live" }
+xengine-live = { path = "../../crates/xengine-live", default-features = false }
 xengine-output = { path = "../../crates/xengine-output" }

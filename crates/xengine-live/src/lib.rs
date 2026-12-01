@@ -3,6 +3,7 @@ mod drain;
 mod integrity;
 mod managed;
 mod net;
+mod node_v3;
 mod record;
 mod record_store;
 mod review;
@@ -57,6 +58,7 @@ fn validate_live_protocol(version: u16, approved: Option<u16>) -> Result<()> {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub control_mode: String,
+    pub data_origin: String,
     pub interface: String,
     pub board_agent_url: String,
     pub board_id: u16,
@@ -71,11 +73,14 @@ pub struct Config {
     pub rx_cpus: Vec<usize>,
     pub gpu_cpu: usize,
     pub gpu_device: i32,
+    pub gpu_memory_mode: String,
+    pub writer_cpu: usize,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            control_mode: "standalone".into(),
+            control_mode: "managed".into(),
+            data_origin: "hardware".into(),
             interface: "enp1s0f0np0".into(),
             board_agent_url: "http://192.168.100.117:8010".into(),
             board_id: 1,
@@ -90,6 +95,8 @@ impl Default for Config {
             rx_cpus: (2..18).collect(),
             gpu_cpu: 18,
             gpu_device: 0,
+            gpu_memory_mode: "auto".into(),
+            writer_cpu: 19,
         }
     }
 }
@@ -1155,7 +1162,11 @@ fn processor(
                 flags
                     | if h.correction_flags == 0 {
                         128
-                    } else if h.version >= 6 && !h.independent.valid(h.sample0,h.source_epoch,h.source_model_id) {
+                    } else if h.version >= 6
+                        && !h
+                            .independent
+                            .valid(h.sample0, h.source_epoch, h.source_model_id)
+                    {
                         h.correction_flags | xengine_protocol::TIME_INVALID
                     } else if h.version >= 5 && h.sample0 >= h.model_valid_until_sample0 {
                         h.correction_flags | xengine_protocol::MODEL_EXPIRED
@@ -1317,7 +1328,38 @@ fn processor(
     Ok(())
 }
 
+/// Parse the Hub wire body using production contract/approval types, without
+/// starting a receiver or treating offline evidence as hardware qualification.
+pub fn validate_node_preparation(path: &Path) -> Result<()> {
+    let value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let c: xengine_config::node::Contract = serde_json::from_value(value["contract"].clone())?;
+    let approvals: Vec<xengine_core::approvals::Approval> =
+        serde_json::from_value(value["approvals"].clone())?;
+    c.validate_live()?;
+    xengine_core::approvals::validate_all(&c, &approvals)?;
+    anyhow::ensure!(
+        c.science["interface"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+            && c.science["gpu_device"].as_u64().is_some()
+            && c.science["receiver_session_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+        "node placement and receiver identity required"
+    );
+    println!(
+        "{}",
+        json!({"status":"PASS","scope":"offline_prepare_contract","node_id":c.node_id,"observation_id":c.observation_id,"boards":c.boards.len(),"inputs":c.inputs.len(),"routes":c.routes.len(),"selected_blocks":c.selected_blocks,"owned_bins":c.bins().len(),"approvals":approvals.len(),"data_origin":c.data_origin,"time_kind":c.time_kind,"capture_started":false,"gpu_verified":false})
+    );
+    Ok(())
+}
+
 pub async fn run(path: &Path, validate: bool) -> Result<()> {
+    node_v3::run(path, validate).await
+}
+
+#[allow(dead_code)]
+async fn legacy_run(path: &Path, validate: bool) -> Result<()> {
     let config: Config = serde_yaml::from_slice(&fs::read(path)?)?;
     if !matches!(config.control_mode.as_str(), "standalone" | "managed")
         || config.rx_cpus.len() != 16
@@ -1426,6 +1468,11 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
 
 /// Full-band GPU gate, independent of network and hardware control.
 pub fn gpu_check() -> Result<()> {
+    node_v3::gpu_check()
+}
+
+#[allow(dead_code)]
+fn legacy_gpu_check() -> Result<()> {
     xengine_gpu::memory_info(0)?;
     let n = 512;
     let mut gpu = GpuCorrelator::new(n, 4096, 8)?;
@@ -1574,7 +1621,9 @@ mod integrity_tests {
         validate_live_protocol(header.version, Some(6)).unwrap();
         assert!(header.correction_valid());
         let ring = Ring::new(2).unwrap();
-        Reorder::default().push(header, payload, &ring, 4096).unwrap();
+        Reorder::default()
+            .push(header, payload, &ring, 4096)
+            .unwrap();
         let received = ring.header(0).unwrap();
         assert_eq!(received, header);
         assert_eq!(received.independent.receive_session_id, (1 << 63) + 99);

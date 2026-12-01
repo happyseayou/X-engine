@@ -216,6 +216,15 @@ impl Reorder {
     pub fn pending_headers(&self) -> Vec<Header> {
         self.pending.values().map(|(h, _)| *h).collect()
     }
+    /// RX has stopped. Publish the bounded out-of-order tail exactly once;
+    /// missing sample ranges remain visible in header time and gap counters.
+    pub fn finish(&mut self, ring: &Ring, stride: u64) -> Result<()> {
+        while !self.pending.is_empty() {
+            self.since = Instant::now() - std::time::Duration::from_millis(11);
+            self.expire(ring, stride)?;
+        }
+        Ok(())
+    }
     pub fn take_gap_span(&mut self) -> Option<(SequenceGap, SequenceGap)> {
         self.gap_first.take().zip(self.gap_last.take())
     }

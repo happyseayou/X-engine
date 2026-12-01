@@ -30,3 +30,6 @@ xengine-protocol = { path = "../xengine-protocol" }
 xengine-gpu = { path = "../xengine-gpu", default-features = false }
 xengine-xdp = { path = "../xengine-xdp" }
 xengine-control = { path = "../xengine-control" }
+
+xengine-config = { path = "../xengine-config" }
+xengine-output = { path = "../xengine-output" }

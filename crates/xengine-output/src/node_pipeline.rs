@@ -12,6 +12,13 @@ use xengine_core::node::{Frame, INVALID, MISSING};
 use xengine_protocol::{CorrectionIdentity, T510SpecHeader};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputScale {
+    pub scale_id: u32,
+    pub scale_mode: u16,
+    pub fft_shift: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidRun {
     pub first_sample0: String,
     pub spectra: u64,
@@ -20,6 +27,14 @@ pub struct ValidRun {
     pub flags: Vec<u32>,
     /// In contract board order, with each board's own identity and local times.
     pub contexts: Vec<Option<CorrectionIdentity>>,
+    /// Actual packet output scales in the same board order. An empty vector is
+    /// accepted only when reading older files, never filled from an approval.
+    #[serde(default)]
+    pub output_scales: Vec<Option<OutputScale>>,
+    /// Original SPEC correction flags in board order. Empty only in historical
+    /// files; a quality policy must never infer these from the reduced masks.
+    #[serde(default)]
+    pub packet_correction_flags: Vec<Option<u32>>,
 }
 
 pub fn spectra_between(origin: u64, start: u64, end: u64, stride: u64) -> u64 {
@@ -38,7 +53,8 @@ pub fn spectra_between(origin: u64, start: u64, end: u64, stride: u64) -> u64 {
 /// validity mask for another block therefore never contaminates this count.
 pub struct Recorder {
     contract: Contract,
-    writer: Writer,
+    writer: Option<Writer>,
+    emitted: Vec<Row>,
     bins: Vec<u32>,
     pairs: Vec<[u32; 2]>,
     row: Row,
@@ -49,9 +65,16 @@ pub struct Recorder {
     stride: u64,
     last: Option<u64>,
     closed: bool,
+    mapped_pending: bool,
 }
 impl Recorder {
     pub fn new(root: &Path, contract: Contract, batch_capacity: usize) -> Result<Self> {
+        Self::create(Some(root), contract, batch_capacity)
+    }
+    pub fn live(contract: Contract, batch_capacity: usize) -> Result<Self> {
+        Self::create(None, contract, batch_capacity)
+    }
+    fn create(root: Option<&Path>, contract: Contract, batch_capacity: usize) -> Result<Self> {
         contract.validate()?;
         ensure!(
             (1..=512).contains(&batch_capacity),
@@ -68,7 +91,9 @@ impl Recorder {
         let bins = contract.bins();
         let pairs = contract.pairs();
         let cells = bins.len() * pairs.len();
-        let writer = Writer::create(root, contract.clone())?;
+        let writer = root
+            .map(|root| Writer::create(root, contract.clone()))
+            .transpose()?;
         let stride = if contract.sample_rate_hz == 320_000_000 {
             4096
         } else {
@@ -77,6 +102,7 @@ impl Recorder {
         Ok(Self {
             contract,
             writer,
+            emitted: Vec::new(),
             bins,
             pairs,
             row: Row {
@@ -95,10 +121,119 @@ impl Recorder {
             stride,
             last: None,
             closed: false,
+            mapped_pending: false,
         })
     }
     pub fn event(&mut self, value: &serde_json::Value) -> Result<()> {
-        self.writer.event(value)
+        if let Some(writer) = &mut self.writer {
+            writer.event(value)?;
+        }
+        Ok(())
+    }
+    /// Bound a direct mapped batch to one integration interval. The live
+    /// adapter supplies metadata and GPU sums without constructing CPU IQ frames.
+    pub fn mapped_batch_limit(&mut self, first: u64, maximum: usize) -> Result<usize> {
+        ensure!(
+            self.batch.is_empty() && !self.closed,
+            "mixed/closed integration path"
+        );
+        ensure!(
+            first >= self.row.start
+                && first < decimal(&self.contract.end_sample0)?
+                && first % self.stride == self.origin % self.stride
+                && self.last.is_none_or(|t| first > t),
+            "mapped batch outside monotonic spectrum grid"
+        );
+        while first >= self.row.end {
+            self.commit()?;
+        }
+        Ok(maximum.min(spectra_between(self.origin, first, self.row.end, self.stride) as usize))
+    }
+    /// Exact sums and constant-context valid runs from mapped GPU consumption.
+    /// Coverage is independently recomputed by commit(), as for replay output.
+    pub fn ingest_mapped_metadata(
+        &mut self,
+        first: u64,
+        spectra: usize,
+        runs: Vec<ValidRun>,
+    ) -> Result<()> {
+        ensure!(
+            spectra > 0 && self.mapped_batch_limit(first, spectra)? == spectra,
+            "mapped batch crosses integration boundary"
+        );
+        ensure!(
+            runs.len() == self.bins.len() / 256,
+            "mapped result dimensions"
+        );
+        for (bi, run) in runs.into_iter().enumerate() {
+            ensure!(
+                u32::from(run.block) == self.bins[bi * 256] / 256
+                    && decimal(&run.first_sample0)? == first
+                    && run.spectra == spectra as u64
+                    && run.valid_inputs.len() == self.contract.inputs.len()
+                    && run.flags.len() == self.contract.inputs.len()
+                    && run.contexts.len() == self.contract.boards.len()
+                    && run.output_scales.len() == self.contract.boards.len(),
+                "mapped provenance shape"
+            );
+            if run.flags.iter().any(|f| *f != 0) {
+                let flags = self
+                    .pairs
+                    .iter()
+                    .map(|&[a, b]| run.flags[a as usize] | run.flags[b as usize])
+                    .collect::<Vec<_>>();
+                for row in self.row.flags
+                    [bi * 256 * self.pairs.len()..(bi + 1) * 256 * self.pairs.len()]
+                    .chunks_exact_mut(self.pairs.len())
+                {
+                    for (dst, src) in row.iter_mut().zip(&flags) {
+                        *dst |= *src;
+                    }
+                }
+            }
+            let saved = self.runs.entry(run.block).or_default();
+            if let Some(last) = saved.last_mut().filter(|last| {
+                decimal(&last.first_sample0).unwrap() + last.spectra * self.stride == first
+                    && last.valid_inputs == run.valid_inputs
+                    && last.flags == run.flags
+                    && last.contexts == run.contexts
+                    && last.output_scales == run.output_scales
+                    && last.packet_correction_flags == run.packet_correction_flags
+            }) {
+                last.spectra += run.spectra;
+            } else {
+                saved.push(run);
+            }
+        }
+        self.mapped_pending = true;
+        self.last = Some(
+            first
+                .checked_add((spectra as u64 - 1) * self.stride)
+                .context("mapped time overflow")?,
+        );
+        Ok(())
+    }
+    pub fn mapped_interval_end(&self) -> u64 {
+        self.row.end
+    }
+    pub fn set_mapped_products(&mut self, sum: &[i64], count: &[u64]) -> Result<()> {
+        ensure!(
+            self.mapped_pending
+                && sum.len() == self.row.sum.len()
+                && count.len() == self.row.count.len(),
+            "mapped integrated product shape/state"
+        );
+        self.row.sum.copy_from_slice(sum);
+        self.row.count.copy_from_slice(count);
+        self.mapped_pending = false;
+        Ok(())
+    }
+    pub fn advance_mapped(&mut self, cutoff: u64) -> Result<()> {
+        ensure!(self.batch.is_empty(), "mixed mapped/CPU integration path");
+        while !self.closed && self.row.end <= cutoff {
+            self.commit()?;
+        }
+        Ok(())
     }
     pub fn ingest<F>(&mut self, frames: Vec<Frame>, compute: &mut F) -> Result<()>
     where
@@ -175,29 +310,46 @@ impl Recorder {
                     .checked_add(count[k])
                     .context("count overflow")?;
             }
+            // Input quality flags OR across time. Reduce them before expanding
+            // to channels/pairs; doing that expansion for every spectrum costs
+            // billions of identical OR operations per second at full bandwidth.
+            let mut input_flags = vec![0u32; n];
             for frame in &self.batch {
                 let block = &frame.blocks[bi];
-                for (p, &[a, b]) in self.pairs.iter().enumerate() {
-                    let flags = block.flags[a as usize] | block.flags[b as usize];
-                    for ch in 0..256 {
-                        self.row.flags[bi * block_cells + ch * self.pairs.len() + p] |= flags;
-                    }
+                for (combined, flags) in input_flags.iter_mut().zip(&block.flags) {
+                    *combined |= flags;
                 }
-                let contexts = block
+                let headers = block
                     .contexts
                     .iter()
-                    .map(|h| {
-                        h.as_ref()
-                            .map(|h| T510SpecHeader::decode(h).map(|h| h.correction_identity()))
-                            .transpose()
-                    })
+                    .map(|h| h.as_ref().map(|h| T510SpecHeader::decode(h)).transpose())
                     .collect::<std::result::Result<Vec<_>, _>>()?;
+                let contexts: Vec<_> = headers
+                    .iter()
+                    .map(|h| h.as_ref().map(T510SpecHeader::correction_identity))
+                    .collect();
+                let output_scales: Vec<_> = headers
+                    .iter()
+                    .map(|h| {
+                        h.as_ref().map(|h| OutputScale {
+                            scale_id: h.scale_id,
+                            scale_mode: h.scale_mode,
+                            fft_shift: h.fft_shift,
+                        })
+                    })
+                    .collect();
                 let runs = self.runs.entry(block.block).or_default();
+                let packet_correction_flags: Vec<_> = headers
+                    .iter()
+                    .map(|h| h.as_ref().map(|h| h.correction_flags))
+                    .collect();
                 if let Some(last) = runs.last_mut().filter(|r| {
                     decimal(&r.first_sample0).unwrap() + r.spectra * self.stride == frame.sample0
                         && r.valid_inputs == block.valid
                         && r.flags == block.flags
                         && r.contexts == contexts
+                        && r.output_scales == output_scales
+                        && r.packet_correction_flags == packet_correction_flags
                 }) {
                     last.spectra += 1;
                 } else {
@@ -208,7 +360,17 @@ impl Recorder {
                         valid_inputs: block.valid.clone(),
                         flags: block.flags.clone(),
                         contexts,
+                        output_scales,
+                        packet_correction_flags,
                     });
+                }
+            }
+            for (p, &[a, b]) in self.pairs.iter().enumerate() {
+                let flags = input_flags[a as usize] | input_flags[b as usize];
+                if flags != 0 {
+                    for ch in 0..256 {
+                        self.row.flags[bi * block_cells + ch * self.pairs.len() + p] |= flags;
+                    }
                 }
             }
         }
@@ -216,6 +378,10 @@ impl Recorder {
         Ok(())
     }
     fn commit(&mut self) -> Result<()> {
+        ensure!(
+            !self.mapped_pending,
+            "mapped GPU integration must finish before commit"
+        );
         let expected = spectra_between(self.origin, self.row.start, self.row.end, self.stride);
         for (bi, bins) in self.bins.chunks(256).enumerate() {
             let represented: u64 = self
@@ -235,7 +401,15 @@ impl Recorder {
         self.row.provenance = json!({"schema":"xengine.valid-runs.v1","spectrum_origin_sample0":self.origin.to_string(),
             "stride":self.stride,"expected_spectra":expected,"valid_runs":self.runs.values().flatten().collect::<Vec<_>>()});
         validate_coverage(&self.contract, &self.row)?;
-        self.writer.append(&self.row)?;
+        if let Some(writer) = &mut self.writer {
+            writer.append(&self.row)?;
+        } else {
+            ensure!(
+                self.emitted.len() < 128,
+                "live product queue exhausted; consumer must drain"
+            );
+            self.emitted.push(self.row.clone());
+        }
         self.row.start = self.row.end;
         let end = decimal(&self.contract.end_sample0)?;
         if self.row.start == end {
@@ -255,6 +429,19 @@ impl Recorder {
         self.runs.clear();
         Ok(())
     }
+    pub fn take_products(&mut self) -> Vec<Row> {
+        std::mem::take(&mut self.emitted)
+    }
+    pub fn advance<F>(&mut self, cutoff: u64, compute: &mut F) -> Result<()>
+    where
+        F: FnMut(&[i16], &[u8], usize) -> Result<(Vec<i64>, Vec<u64>)>,
+    {
+        self.flush(compute)?;
+        while !self.closed && self.row.end <= cutoff {
+            self.commit()?;
+        }
+        Ok(())
+    }
     /// Draining is decided by the receiver/control adapter. No inference from
     /// wall-clock arrival time, and no missing IQ is fabricated at the tail.
     pub fn finish<F>(mut self, cutoff: u64, reason: &str, compute: &mut F) -> Result<PathBuf>
@@ -272,7 +459,9 @@ impl Recorder {
             self.row.end = self.row.end.min(cutoff);
             self.commit()?;
         }
-        self.writer.seal(reason)
+        self.writer
+            .context("live integrator has no file")?
+            .seal(reason)
     }
 }
 
@@ -329,6 +518,26 @@ pub fn validate_coverage(c: &Contract, row: &Row) -> Result<()> {
                 && run.flags.len() == c.inputs.len()
                 && run.contexts.len() == c.boards.len(),
             "run dimensions/ownership"
+        );
+        ensure!(
+            run.packet_correction_flags.is_empty()
+                || (run.packet_correction_flags.len() == c.boards.len()
+                    && run
+                        .packet_correction_flags
+                        .iter()
+                        .zip(&run.contexts)
+                        .all(|(flags, context)| flags.is_some() == context.is_some())),
+            "actual packet flag dimensions/presence differ from board contexts"
+        );
+        ensure!(
+            run.output_scales.is_empty()
+                || (run.output_scales.len() == c.boards.len()
+                    && run
+                        .output_scales
+                        .iter()
+                        .zip(&run.contexts)
+                        .all(|(scale, context)| scale.is_some() == context.is_some())),
+            "actual output scale dimensions/presence differ from board contexts"
         );
         ensure!(
             ends.get(&run.block)

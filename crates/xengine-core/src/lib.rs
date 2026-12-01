@@ -1,8 +1,8 @@
 pub mod assembler;
 pub mod correlator;
-pub mod pipeline;
 pub mod current;
 pub mod node;
+pub mod pipeline;
 
 use serde::{Deserialize, Serialize};
 
@@ -64,3 +64,5 @@ impl VisibilityChunk {
         Ok(())
     }
 }
+
+pub mod approvals;

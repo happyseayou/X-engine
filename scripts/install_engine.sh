@@ -15,13 +15,21 @@ test "$(systemctl show t510-time-rx.service --property=ActiveState --value)" = i
 test "$(sha256sum "$binary" | cut -d ' ' -f 1)" = "$expected"
 python3 - "$gpu" "$current" <<'PY'
 import hashlib,json,pathlib,sys
-assert json.loads(pathlib.Path(sys.argv[1]).read_text())['status']=='PASS'
+gate=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert gate['status']=='PASS' and gate['schema']=='xengine.node-gpu-gate.v1'
 p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
-assert m['control_mode']=='managed' and m['protocol_version']==5
+assert m['control_mode']=='managed' and m['protocol_version']==6 and m['managed_contract_version']==3
+assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
 for name,sha in m['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==sha,name
 PY
 mkdir -p "$evidence"
 test ! -e "$evidence/install-complete.json"
+"$binary" --current-config "$current/configs/current-managed.yaml" --validate-config > "$evidence/config-validation.json"
+python3 - "$evidence/config-validation.json" "$current/release.json" <<'PYTHON'
+import json,pathlib,sys
+v,m=[json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]]
+assert v['component_contracts_sha256']==m['component_contracts_sha256'] and v['contract_version']==3
+PYTHON
 cp "$current/release.json" "$evidence/release-before.json"
 sha256sum "$current/bin/xengine-monitor" > "$evidence/monitor-before.sha256"
 published=0
@@ -42,16 +50,15 @@ p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
 assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
 path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
 m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
- 'sha256':sha,'scope':'science-control-and-evidence','baseline_schema':'xengine.fixed_baseline.v1',
+ 'sha256':sha,'scope':'managed-v3-node','science_schema':'xengine.node-observation.v1',
  'completed_operations_by_id':True,
  'managed_operation_storage':'immutable_disk_receipts',
- 'managed_operation_hot_limit':128,
- 'managed_operation_legacy_migration':True,
+ 'managed_operation_legacy_migration':False,
  'json_f64_roundtrip':True,
  'recording_plan_scope':'active_writer_only; managed observation history remains immutable',
  'writer_lifetime':'until_file_sealing_finishes',
- 'recording_dump_ms':[100,500],'recording_max_seconds':28800,
- 'tracking_plan_max_segments':16384,'status_tracking_window':128,
+ 'recording_dump_ms':[100,500,1000],'recording_max_seconds':86400,
+ 'tracking_plan_max_segments':16384,
  'gpu_gate':json.loads(pathlib.Path(sys.argv[3]).read_text())}
 temporary=p/'.release.next';temporary.write_text(json.dumps(m,indent=2)+'\n');temporary.replace(path)
 PY

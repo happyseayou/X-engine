@@ -3,6 +3,34 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+fn all_blocks() -> Vec<u16> {
+    (0..16).collect()
+}
+fn hardware() -> String {
+    "hardware".into()
+}
+fn base_dump() -> u32 {
+    100
+}
+fn zero() -> String {
+    "0".into()
+}
+fn maximum() -> String {
+    u64::MAX.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub board_id: u16,
+    pub block_index: u16,
+    pub source_ip: std::net::Ipv4Addr,
+    pub source_port: u16,
+    pub destination_ip: std::net::Ipv4Addr,
+    pub destination_port: u16,
+    pub node_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -41,10 +69,19 @@ pub struct Contract {
     pub sample_rate_hz: u32,
     pub center_hz: f64,
     pub fft_length: u32,
+    #[serde(default = "base_dump")]
     pub dump_ms: u32,
+    #[serde(default = "zero")]
     pub start_sample0: String,
+    #[serde(default = "maximum")]
     pub end_sample0: String,
     pub time_kind: String,
+    #[serde(default = "hardware")]
+    pub data_origin: String,
+    #[serde(default = "all_blocks")]
+    pub selected_blocks: Vec<u16>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
     pub inputs: Vec<Input>,
     pub boards: Vec<Board>,
     pub assignments: Vec<Assignment>,
@@ -117,24 +154,31 @@ impl Contract {
             );
             if self.boards.len() > 1 {
                 ensure!(
-                    b.time_qualified && self.time_kind != "relative",
+                    (self.data_origin == "simulator")
+                        || (b.time_qualified && self.time_kind != "relative"),
                     "cross-board correlation requires qualified common time"
                 );
             }
         }
-        ensure!((2..=256).contains(&self.inputs.len()), "input count");
+        ensure!((1..=256).contains(&self.inputs.len()), "input count");
         let mut physical = BTreeSet::new();
+        let mut logical = BTreeSet::new();
         for (n, i) in self.inputs.iter().enumerate() {
             ensure!(
                 i.id == n as u32
                     && boards.contains(&i.board_id)
                     && i.board_input < 8
-                    && !i.antenna.is_empty(),
+                    && !i.antenna.is_empty()
+                    && !i.polarization.is_empty(),
                 "invalid input map"
             );
             ensure!(
                 physical.insert((i.board_id, i.board_input)),
                 "duplicate physical input"
+            );
+            ensure!(
+                logical.insert((&i.antenna, &i.polarization)),
+                "duplicate antenna/polarization input"
             );
         }
         ensure!(
@@ -158,10 +202,75 @@ impl Contract {
             }
         }
         ensure!(
-            blocks.len() == 16 && nodes.contains(&self.node_id),
+            !blocks.is_empty() && nodes.contains(&self.node_id),
             "incomplete frequency assignment or unknown node"
         );
         ensure!(self.science.is_object(), "missing science provenance");
+        ensure!(
+            ["hardware", "simulator", "replay"].contains(&self.data_origin.as_str()),
+            "unknown data origin"
+        );
+        let selected: BTreeSet<_> = self.selected_blocks.iter().copied().collect();
+        ensure!(
+            !selected.is_empty()
+                && selected.len() == self.selected_blocks.len()
+                && selected.iter().all(|b| *b < 16),
+            "selected_blocks requires 1..16 unique blocks"
+        );
+        ensure!(
+            blocks == selected,
+            "assignments must cover exactly selected_blocks"
+        );
+        if !self.routes.is_empty() {
+            let mut keys = BTreeSet::new();
+            for r in &self.routes {
+                ensure!(
+                    boards.contains(&r.board_id)
+                        && r.block_index < 16
+                        && r.source_port > 0
+                        && r.destination_port > 0
+                        && identifier(&r.node_id),
+                    "invalid endpoint route"
+                );
+                ensure!(
+                    keys.insert((r.board_id, r.block_index)),
+                    "duplicate board endpoint"
+                );
+                if selected.contains(&r.block_index) {
+                    ensure!(
+                        self.assignments
+                            .iter()
+                            .any(|a| a.node_id == r.node_id && a.blocks.contains(&r.block_index)),
+                        "same frequency block must converge on assigned node"
+                    );
+                }
+            }
+            ensure!(
+                keys.len() == self.boards.len() * 16,
+                "all sixteen outputs of every board require explicit routes"
+            );
+        }
+        Ok(())
+    }
+    /// Live hardware must never turn a user supplied boolean into clock qualification.
+    pub fn validate_live(&self) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            !self.routes.is_empty(),
+            "live receiver requires exact endpoint routes"
+        );
+        ensure!(
+            self.boards
+                .iter()
+                .all(|b| b.protocol_version == 6 && b.core_version == "0x0001003a"),
+            "current accepts core3a/SPEC6 only"
+        );
+        ensure!(self.data_origin != "replay", "replay is offline only");
+        if self.data_origin == "hardware" && (self.boards.len() > 1 || self.time_kind == "tai") {
+            // No hardware multi-board qualification authority exists in this release.
+            // Keep this closed until the explicit qualification verifier is implemented.
+            anyhow::bail!("HARDWARE_COMMON_TIME_UNQUALIFIED: multi-board hardware requires independently qualified common time; simulator labels cannot qualify hardware");
+        }
         Ok(())
     }
     pub fn pairs(&self) -> Vec<[u32; 2]> {

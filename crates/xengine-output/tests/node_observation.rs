@@ -14,9 +14,175 @@ fn directory() -> PathBuf {
     std::fs::create_dir(&p).unwrap();
     p
 }
+
+#[test]
+fn mapped_integrations_preserve_missing_invalid_and_valid_time_provenance() {
+    use xengine_core::node::{correlate_exact, Block, Frame, INVALID, MISSING};
+    use xengine_output::node_pipeline::{OutputScale, Recorder, ValidRun};
+    use xengine_protocol::{IndependentIdentity, T510SpecHeader};
+    for rate in [160_000_000, 320_000_000] {
+        let stride = if rate == 320_000_000 { 4096 } else { 8192 };
+        let mut c = contract(0);
+        c.sample_rate_hz = rate;
+        c.dump_ms = 100;
+        c.end_sample0 = (3416 + 3 * stride).to_string();
+        c.science["spectrum_origin_sample0"] = json!("3416");
+        let n = c.inputs.len();
+        let pairs = c.pairs();
+        let bins = c.bins();
+        let cells = bins.len() * pairs.len();
+        let mut direct = Recorder::live(c.clone(), 512).unwrap();
+        let mut replay = Recorder::live(c.clone(), 512).unwrap();
+        let mut sum = vec![0i64; cells * 2];
+        let mut count = vec![0u64; cells];
+        for t in 0..3 {
+            let first = 3416 + t * stride;
+            let mut blocks = Vec::new();
+            let mut runs = Vec::new();
+            for (bi, chunk) in bins.chunks(256).enumerate() {
+                let block = (chunk[0] / 256) as u16;
+                let headers = c
+                    .boards
+                    .iter()
+                    .map(|board| {
+                        if bi == 0 && board.board_id == 3 && t == 1 {
+                            return None;
+                        }
+                        let mut h =
+                            T510SpecHeader::new_with_sample_rate(board.board_id, block, t, rate)
+                                .unwrap();
+                        h.version = 6;
+                        h.sample0 = first + u64::from(board.board_id) * 4096;
+                        h.correction_id = 100 + u64::from(board.board_id);
+                        h.independent = IndependentIdentity {
+                            receive_session_id: 20 + u64::from(board.board_id),
+                            time_mapping_id: 30 + u64::from(board.board_id),
+                            time_anchor_sample0: 3416 + u64::from(board.board_id) * 4096,
+                            independent_quality: 2u64 << 32,
+                            ..Default::default()
+                        };
+                        if board.board_id == 1 && t == 2 {
+                            h.correction_flags = 2;
+                        }
+                        Some(h)
+                    })
+                    .collect::<Vec<_>>();
+                let valid = c
+                    .inputs
+                    .iter()
+                    .map(|i| {
+                        u8::from(headers[i.board_id as usize].is_some_and(|h| h.correction_valid()))
+                    })
+                    .collect::<Vec<_>>();
+                let flags = c
+                    .inputs
+                    .iter()
+                    .map(|i| match headers[i.board_id as usize] {
+                        None => MISSING,
+                        Some(h) if !h.correction_valid() => INVALID,
+                        _ => 0,
+                    })
+                    .collect::<Vec<_>>();
+                let iq = (0..256)
+                    .flat_map(|_| {
+                        (0..n).flat_map(|i| {
+                            [
+                                (i as i16 + 1) * 173,
+                                if i == 0 { i16::MIN } else { -(i as i16) * 41 },
+                            ]
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let result = correlate_exact(&iq, &valid, 1, 256, n).unwrap();
+                let offset = bi * 256 * pairs.len();
+                for (dst, v) in sum[offset * 2..(offset + 256 * pairs.len()) * 2]
+                    .iter_mut()
+                    .zip(result.0)
+                {
+                    *dst += v;
+                }
+                for (dst, v) in count[offset..offset + 256 * pairs.len()]
+                    .iter_mut()
+                    .zip(result.1)
+                {
+                    *dst += v;
+                }
+                runs.push(ValidRun {
+                    first_sample0: first.to_string(),
+                    spectra: 1,
+                    block,
+                    valid_inputs: valid.clone(),
+                    flags: flags.clone(),
+                    packet_correction_flags: headers
+                        .iter()
+                        .map(|h| h.map(|h| h.correction_flags))
+                        .collect(),
+                    contexts: headers
+                        .iter()
+                        .map(|h| h.map(|h| h.correction_identity()))
+                        .collect(),
+                    output_scales: headers
+                        .iter()
+                        .map(|h| {
+                            h.map(|h| OutputScale {
+                                scale_id: h.scale_id,
+                                scale_mode: h.scale_mode,
+                                fft_shift: h.fft_shift,
+                            })
+                        })
+                        .collect(),
+                });
+                blocks.push(Block {
+                    block,
+                    iq,
+                    valid,
+                    flags,
+                    contexts: headers.iter().map(|h| h.map(|h| h.encode())).collect(),
+                });
+            }
+            direct.ingest_mapped_metadata(first, 1, runs).unwrap();
+            replay
+                .ingest(
+                    vec![Frame {
+                        sample0: first,
+                        blocks,
+                    }],
+                    &mut |iq, mask, nframes| correlate_exact(iq, mask, nframes, 256, n),
+                )
+                .unwrap();
+        }
+        let end = decimal(&c.end_sample0).unwrap();
+        // Publishing provenance without the completed GPU array is forbidden.
+        assert!(direct.advance_mapped(end).is_err());
+        direct.set_mapped_products(&sum, &count).unwrap();
+        direct.advance_mapped(end).unwrap();
+        replay
+            .advance(end, &mut |iq, mask, nframes| {
+                correlate_exact(iq, mask, nframes, 256, n)
+            })
+            .unwrap();
+        let a = direct.take_products().remove(0);
+        let b = replay.take_products().remove(0);
+        assert_eq!(a.sum, b.sum);
+        assert_eq!(a.count, b.count);
+        assert_eq!(a.flags, b.flags);
+        assert_eq!(a.provenance, b.provenance);
+        assert!(a.flags.iter().any(|f| *f & MISSING != 0));
+        assert!(a.flags.iter().any(|f| *f & INVALID != 0));
+        assert_eq!(a.count[0], 3);
+        let mut bad = count.clone();
+        bad[0] += 1;
+        let mut wrong = Recorder::live(c, 512).unwrap();
+        // Shape/state alone cannot manufacture a completed mapped integration.
+        assert!(wrong.set_mapped_products(&sum, &bad).is_err());
+    }
+}
 fn contract(node: usize) -> Contract {
     Contract {
         contract_version: 3,
+        data_origin: "simulator".into(),
+        selected_blocks: (0..16).collect(),
+        routes: vec![],
         observation_id: "obs-test".into(),
         node_id: format!("spark-{node}"),
         instance_id: format!("proc-{node}"),
@@ -123,6 +289,7 @@ fn reject_overlap_unqualified_time_and_inconsistent_products() {
     assert!(c.validate().is_err());
     c = contract(0);
     c.boards[1].time_qualified = false;
+    c.data_origin = "hardware".into();
     assert!(c.validate().is_err());
     c = contract(0);
     let mut w = Writer::create(&root, c.clone()).unwrap();
@@ -374,4 +541,90 @@ fn selected_dump_grid_has_no_extra_one_second_copy_at_either_rate() {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+}
+
+#[test]
+fn actual_output_scales_are_sealed_per_board_and_split_valid_runs() {
+    use xengine_core::node::{correlate_exact, Block, Frame, MISSING};
+    use xengine_output::node_pipeline::{Recorder, ValidRun};
+    use xengine_protocol::T510SpecHeader;
+    let root = directory();
+    let mut c = contract(0);
+    c.boards.truncate(2);
+    c.inputs.truncate(2);
+    c.inputs[1].board_id = 1;
+    c.inputs[1].board_input = 0;
+    c.selected_blocks = vec![0];
+    c.assignments = vec![Assignment {
+        node_id: c.node_id.clone(),
+        blocks: vec![0],
+    }];
+    c.dump_ms = 100;
+    c.end_sample0 = (3416 + 4 * 4096).to_string();
+    c.science["spectrum_origin_sample0"] = json!("3416");
+    let mut recorder = Recorder::new(&root, c.clone(), 4).unwrap();
+    let frames = (0..4)
+        .map(|n| {
+            let mut left = T510SpecHeader::new_with_sample_rate(0, 0, 0, c.sample_rate_hz).unwrap();
+            left.scale_id = if n < 2 { 7 } else { 8 };
+            left.scale_mode = 1;
+            left.fft_shift = 4095;
+            let mut right = left;
+            right.board_id = 1;
+            right.scale_id = 19;
+            right.scale_mode = 2;
+            right.fft_shift = 1023;
+            Frame {
+                sample0: 3416 + n * 4096,
+                blocks: vec![Block {
+                    block: 0,
+                    iq: vec![1; 256 * 2 * 2],
+                    valid: vec![1, u8::from(n != 3)],
+                    flags: vec![0, if n == 3 { MISSING } else { 0 }],
+                    contexts: vec![Some(left.encode()), (n != 3).then(|| right.encode())],
+                }],
+            }
+        })
+        .collect();
+    let mut cpu = |iq: &[i16], mask: &[u8], n| correlate_exact(iq, mask, n, 256, 2);
+    recorder.ingest(frames, &mut cpu).unwrap();
+    let path = recorder
+        .finish(decimal(&c.end_sample0).unwrap(), "completed", &mut cpu)
+        .unwrap();
+    assert_eq!(review(&path).unwrap()["acquisition_result"], "FAIL");
+    let file = hdf5::File::open(&path).unwrap();
+    let provenance: serde_json::Value = serde_json::from_slice(
+        &file
+            .dataset("provenance/bytes")
+            .unwrap()
+            .read_raw::<u8>()
+            .unwrap(),
+    )
+    .unwrap();
+    let runs = provenance["valid_runs"].as_array().unwrap();
+    assert_eq!(
+        runs.len(),
+        3,
+        "scale change must split otherwise identical identities"
+    );
+    assert_eq!(runs[0]["spectra"], 2);
+    assert_eq!(runs[0]["contexts"], runs[1]["contexts"]);
+    assert_eq!(
+        runs[0]["output_scales"],
+        json!([
+            {"scale_id":7,"scale_mode":1,"fft_shift":4095},
+            {"scale_id":19,"scale_mode":2,"fft_shift":1023},
+        ])
+    );
+    assert_eq!(runs[1]["output_scales"][0]["scale_id"], 8);
+    assert!(runs[2]["output_scales"][1].is_null());
+    // Legacy content remains readable without inventing missing execution data.
+    let mut old = runs[0].clone();
+    old.as_object_mut().unwrap().remove("output_scales");
+    assert!(serde_json::from_value::<ValidRun>(old)
+        .unwrap()
+        .output_scales
+        .is_empty());
+    drop(file);
+    std::fs::remove_dir_all(root).unwrap();
 }

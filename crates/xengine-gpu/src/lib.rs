@@ -18,9 +18,41 @@ pub fn correlation_count(inputs: usize) -> usize {
 mod ffi {
     use std::ffi::{c_char, c_void};
     extern "C" {
-        pub fn xengine_cuda_correlate_i64(context: *mut c_void, iq: *const i16,
-            valid: *const u8, spectra: u32, sum: *mut i64, count: *mut u64,
-            error: *mut c_char, capacity: usize) -> i32;
+        pub fn xengine_cuda_correlate_node_rings(
+            context: *mut c_void,
+            rings: *const super::SpecRingView,
+            valid: *const u8,
+            boards: u32,
+            inputs: *const super::RingInput,
+            spectra: u32,
+            staged: u32,
+            accumulate: u32,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
+        pub fn xengine_cuda_node_products(
+            context: *mut c_void,
+            sum: *mut *const i64,
+            count: *mut *const u64,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
+        pub fn xengine_cuda_memory_capabilities(
+            device: i32,
+            flags: *mut u32,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
+        pub fn xengine_cuda_correlate_i64(
+            context: *mut c_void,
+            iq: *const i16,
+            valid: *const u8,
+            spectra: u32,
+            sum: *mut i64,
+            count: *mut u64,
+            error: *mut c_char,
+            capacity: usize,
+        ) -> i32;
         pub fn xengine_cuda_correlate(
             iq: *const i16,
             input_valid: *const u8,
@@ -76,6 +108,16 @@ mod ffi {
             error_capacity: usize,
         ) -> i32;
         pub fn xengine_cuda_host_unregister(pointer: *mut c_void);
+        pub fn xengine_cuda_device_identity(
+            device: i32,
+            name: *mut c_char,
+            name_capacity: usize,
+            pci: *mut c_char,
+            pci_capacity: usize,
+            uuid: *mut u8,
+            error: *mut c_char,
+            error_capacity: usize,
+        ) -> i32;
         pub fn xengine_cuda_memory_info(
             device: i32,
             free_bytes: *mut usize,
@@ -137,6 +179,9 @@ pub struct MappedHostRegion {
     host: *mut std::ffi::c_void,
 }
 impl MappedHostRegion {
+    pub fn host_address(&self) -> *const u8 {
+        self.host.cast()
+    }
     /// # Safety
     /// Allocation must remain alive until drop; no GPU use may outlive it.
     pub unsafe fn new(host: *mut u8, bytes: usize) -> Result<Self, GpuError> {
@@ -186,6 +231,92 @@ pub struct SpecRingView {
     pub slot_bytes: u64,
     pub payload_offset: u64,
 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RingInput {
+    pub board: u32,
+    pub lane: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingMemory {
+    Mapped,
+    Staged,
+}
+impl RingMemory {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::Staged => "staged",
+        }
+    }
+    pub fn select(requested: &str, flags: u32) -> Result<Self, GpuError> {
+        if flags & 2 == 0 {
+            return Err(GpuError::Shape(
+                "host registration/mapping unavailable".into(),
+            ));
+        }
+        match requested {
+            "auto" => Ok(if flags & 1 != 0 || flags & 8 != 0 {
+                Self::Mapped
+            } else {
+                Self::Staged
+            }),
+            "mapped" => Ok(Self::Mapped),
+            "staged" => Ok(Self::Staged),
+            _ => Err(GpuError::Shape(
+                "memory mode must be auto, mapped or staged".into(),
+            )),
+        }
+    }
+}
+pub fn memory_capabilities(device: i32) -> Result<u32, GpuError> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut flags = 0;
+        let mut error = [0u8; 512];
+        let code = unsafe {
+            ffi::xengine_cuda_memory_capabilities(
+                device,
+                &mut flags,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(GpuError::Cuda {
+                code,
+                message: error_message(&error),
+            });
+        }
+        Ok(flags)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        Err(GpuError::Disabled)
+    }
+}
+
+#[cfg(test)]
+mod ring_memory_tests {
+    use super::*;
+    #[test]
+    fn memory_mode_uses_device_capabilities_and_explicit_configuration() {
+        assert_eq!(RingMemory::select("auto", 2).unwrap(), RingMemory::Staged);
+        assert_eq!(RingMemory::select("auto", 3).unwrap(), RingMemory::Mapped);
+        assert_eq!(
+            RingMemory::select("auto", 2 | 8).unwrap(),
+            RingMemory::Mapped
+        );
+        assert_eq!(
+            RingMemory::select("staged", 31).unwrap(),
+            RingMemory::Staged
+        );
+        assert_eq!(RingMemory::select("mapped", 2).unwrap(), RingMemory::Mapped);
+        assert!(RingMemory::select("unknown", 31).is_err());
+        assert!(RingMemory::select("auto", 0).is_err());
+    }
+}
 pub struct GpuCorrelator {
     max_spectra: usize,
     channels: usize,
@@ -199,29 +330,173 @@ pub struct GpuCorrelator {
 unsafe impl Send for GpuCorrelator {}
 
 impl GpuCorrelator {
+    /// Correlate all node-owned blocks directly from mapped SPEC payloads.
+    /// Rings/validity use [frequency block, contract board] order. Input mapping
+    /// is arbitrary; output follows the contract's channel/upper-triangle order.
+    ///
+    /// # Safety
+    /// Every valid ring must contain `spectra` consecutive initialized slots.
+    /// Its mapped allocation must live and remain unmodified until return.
+    pub unsafe fn accumulate_node_rings(
+        &mut self,
+        rings: &[SpecRingView],
+        valid: &[u8],
+        boards: usize,
+        inputs: &[RingInput],
+        spectra: usize,
+        memory: RingMemory,
+        reset: bool,
+    ) -> Result<(), GpuError> {
+        if !(1..=32).contains(&boards)
+            || !(1..=256).contains(&self.inputs)
+            || self.channels == 0
+            || self.channels > 4096
+            || self.channels % 256 != 0
+            || spectra == 0
+            || spectra > self.max_spectra
+            || rings.len() != self.channels / 256 * boards
+            || valid.len() != rings.len()
+            || inputs.len() != self.inputs
+            || inputs
+                .iter()
+                .any(|i| i.board as usize >= boards || i.lane >= 8)
+            || rings.iter().zip(valid).any(|(r, &v)| {
+                v > 1
+                    || (v != 0
+                        && (r.base.is_null()
+                            || r.first >= r.slots
+                            || r.slots < spectra as u64
+                            || r.payload_offset
+                                .checked_add(8192)
+                                .is_none_or(|n| n > r.slot_bytes)))
+            })
+        {
+            return Err(GpuError::Shape("mapped node ring geometry".into()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut error = [0u8; 512];
+            let code = ffi::xengine_cuda_correlate_node_rings(
+                self.context.as_ptr(),
+                rings.as_ptr(),
+                valid.as_ptr(),
+                boards as u32,
+                inputs.as_ptr(),
+                spectra as u32,
+                u32::from(memory == RingMemory::Staged),
+                u32::from(!reset),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            );
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (memory, reset);
+            Err(GpuError::Disabled)
+        }
+    }
+    pub unsafe fn correlate_node_rings(
+        &mut self,
+        rings: &[SpecRingView],
+        valid: &[u8],
+        boards: usize,
+        inputs: &[RingInput],
+        spectra: usize,
+        memory: RingMemory,
+    ) -> Result<(&[i64], &[u64]), GpuError> {
+        self.accumulate_node_rings(rings, valid, boards, inputs, spectra, memory, true)?;
+        self.node_products()
+    }
+    /// Borrow persistent results until the next mutable use of this correlator.
+    /// Staged devices transfer only when this is called, normally once per 100 ms.
+    pub fn node_products(&mut self) -> Result<(&[i64], &[u64]), GpuError> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut sum = std::ptr::null();
+            let mut count = std::ptr::null();
+            let mut error = [0u8; 512];
+            let code = unsafe {
+                ffi::xengine_cuda_node_products(
+                    self.context.as_ptr(),
+                    &mut sum,
+                    &mut count,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            let cells = self.channels * correlation_count(self.inputs);
+            Ok(unsafe {
+                (
+                    std::slice::from_raw_parts(sum, cells * 2),
+                    std::slice::from_raw_parts(count, cells),
+                )
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(GpuError::Disabled)
+        }
+    }
     /// Exact node products for any input map, with per-block validity. The
     /// output is integer throughout CUDA, transfer, accumulation and storage.
-    pub fn correlate_i64(&mut self, iq: &[i16], valid: &[u8], spectra: usize)
-        -> Result<(Vec<i64>, Vec<u64>), GpuError> {
+    pub fn correlate_i64(
+        &mut self,
+        iq: &[i16],
+        valid: &[u8],
+        spectra: usize,
+    ) -> Result<(Vec<i64>, Vec<u64>), GpuError> {
         validate_shapes(iq, valid, None, spectra, self.channels, self.inputs)?;
         if spectra > self.max_spectra || spectra > u32::MAX as usize {
             return Err(GpuError::Shape("integer batch exceeds capacity".into()));
         }
         #[cfg(feature = "cuda")]
         {
-            let cells=self.channels*correlation_count(self.inputs);
-            let mut sum=vec![0i64;cells*2];let mut count=vec![0u64;cells];let mut error=[0u8;512];
-            let code=unsafe {ffi::xengine_cuda_correlate_i64(self.context.as_ptr(),iq.as_ptr(),valid.as_ptr(),spectra as u32,sum.as_mut_ptr(),count.as_mut_ptr(),error.as_mut_ptr().cast(),error.len())};
-            if code!=0 {return Err(GpuError::Cuda{code,message:error_message(&error)});}
-            Ok((sum,count))
+            let cells = self.channels * correlation_count(self.inputs);
+            let mut sum = vec![0i64; cells * 2];
+            let mut count = vec![0u64; cells];
+            let mut error = [0u8; 512];
+            let code = unsafe {
+                ffi::xengine_cuda_correlate_i64(
+                    self.context.as_ptr(),
+                    iq.as_ptr(),
+                    valid.as_ptr(),
+                    spectra as u32,
+                    sum.as_mut_ptr(),
+                    count.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if code != 0 {
+                return Err(GpuError::Cuda {
+                    code,
+                    message: error_message(&error),
+                });
+            }
+            Ok((sum, count))
         }
         #[cfg(not(feature = "cuda"))]
-        {Err(GpuError::Disabled)}
+        {
+            Err(GpuError::Disabled)
+        }
     }
     pub fn new(max_spectra: usize, channels: usize, inputs: usize) -> Result<Self, GpuError> {
-        if max_spectra == 0 || channels == 0 || !(2..=256).contains(&inputs) {
+        if max_spectra == 0 || channels == 0 || !(1..=256).contains(&inputs) {
             return Err(GpuError::Shape(
-                "persistent dimensions require spectra/channels > 0 and 2..=256 inputs".into(),
+                "persistent dimensions require spectra/channels > 0 and 1..=256 inputs".into(),
             ));
         }
         #[cfg(feature = "cuda")]
@@ -418,6 +693,50 @@ pub fn estimated_device_bytes(max_spectra: usize, channels: usize, inputs: usize
         .checked_add(cells.checked_mul(8)?)
 }
 
+#[derive(Debug)]
+pub struct DeviceIdentity {
+    pub name: String,
+    pub pci_bus_id: String,
+    pub uuid: [u8; 16],
+}
+pub fn device_identity(device: i32) -> Result<DeviceIdentity, GpuError> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut name = [0u8; 256];
+        let mut pci = [0u8; 32];
+        let mut uuid = [0u8; 16];
+        let mut error = [0u8; 512];
+        let code = unsafe {
+            ffi::xengine_cuda_device_identity(
+                device,
+                name.as_mut_ptr().cast(),
+                name.len(),
+                pci.as_mut_ptr().cast(),
+                pci.len(),
+                uuid.as_mut_ptr(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(GpuError::Cuda {
+                code,
+                message: error_message(&error),
+            });
+        }
+        Ok(DeviceIdentity {
+            name: error_message(&name),
+            pci_bus_id: error_message(&pci),
+            uuid,
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        Err(GpuError::Disabled)
+    }
+}
+
 pub fn memory_info(device: i32) -> Result<(usize, usize), GpuError> {
     #[cfg(feature = "cuda")]
     {
@@ -545,17 +864,25 @@ mod tests {
 
     #[test]
     fn node_i64_matches_independent_oracle_for_32_inputs_and_full_scale() {
-        let (times,channels,inputs)=(17,256,32);
-        let mut iq=vec![0i16;times*channels*inputs*2];
-        for (i,value) in iq.iter_mut().enumerate() {*value=match i%7 {0=>i16::MIN,1=>i16::MAX,_=>(i as u16).wrapping_mul(53) as i16};}
-        let valid:Vec<_>=(0..times*inputs).map(|i|u8::from(i%11!=0)).collect();
-        let reference=xengine_core::node::correlate_exact(&iq,&valid,times,channels,inputs).unwrap();
-        let mut gpu=GpuCorrelator::new(times,channels,inputs).unwrap();
-        assert_eq!(gpu.correlate_i64(&iq,&valid,times).unwrap(),reference);
+        let (times, channels, inputs) = (17, 256, 32);
+        let mut iq = vec![0i16; times * channels * inputs * 2];
+        for (i, value) in iq.iter_mut().enumerate() {
+            *value = match i % 7 {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                _ => (i as u16).wrapping_mul(53) as i16,
+            };
+        }
+        let valid: Vec<_> = (0..times * inputs).map(|i| u8::from(i % 11 != 0)).collect();
+        let reference =
+            xengine_core::node::correlate_exact(&iq, &valid, times, channels, inputs).unwrap();
+        let mut gpu = GpuCorrelator::new(times, channels, inputs).unwrap();
+        assert_eq!(gpu.correlate_i64(&iq, &valid, times).unwrap(), reference);
         // The reused allocation must not carry any sum/count into the next batch.
-        let empty=vec![0u8;times*inputs];
-        let (sum,count)=gpu.correlate_i64(&iq,&empty,times).unwrap();
-        assert!(sum.iter().all(|&n|n==0));assert!(count.iter().all(|&n|n==0));
+        let empty = vec![0u8; times * inputs];
+        let (sum, count) = gpu.correlate_i64(&iq, &empty, times).unwrap();
+        assert!(sum.iter().all(|&n| n == 0));
+        assert!(count.iter().all(|&n| n == 0));
     }
 
     #[test]
