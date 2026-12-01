@@ -14,7 +14,7 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({"error":e.to_string()})))
 }
 pub fn identity(m: xengine_protocol::CorrectionIdentity) -> Value {
-    json!({"correction_id":m.correction_id.to_string(),"model_tag":m.model_tag.to_string(),"effective_sample0":m.effective_sample0.to_string(),"configuration_crc32":m.configuration_crc32,"model_reference_sample0":m.model_reference_sample0.to_string(),"model_valid_until_sample0":m.model_valid_until_sample0.to_string(),"source_epoch":m.source_epoch.to_string(),"source_model_id":m.source_model_id.to_string()})
+    json!({"correction_id":m.correction_id.to_string(),"model_tag":m.model_tag.to_string(),"effective_sample0":m.effective_sample0.to_string(),"configuration_crc32":m.configuration_crc32,"model_reference_sample0":m.model_reference_sample0.to_string(),"model_valid_until_sample0":m.model_valid_until_sample0.to_string(),"source_epoch":m.source_epoch.to_string(),"source_model_id":m.source_model_id.to_string(),"independent":{"receive_session_id":m.independent.receive_session_id.to_string(),"time_mapping_id":m.independent.time_mapping_id.to_string(),"time_anchor_sample0":m.independent.time_anchor_sample0.to_string(),"time_anchor_tai_seconds":m.independent.time_anchor_tai_seconds.to_string(),"time_anchor_tai_fraction_ns":m.independent.time_anchor_tai_fraction_ns.to_string(),"source_reference_sample0":m.independent.source_reference_sample0.to_string(),"source_valid_until_sample0":m.independent.source_valid_until_sample0.to_string(),"independent_quality":m.independent.independent_quality.to_string()}})
 }
 fn number(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
@@ -23,6 +23,7 @@ fn router(e: Arc<Engine>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/managed/status", get(managed_status))
+        .route("/api/managed/operations/{id}", get(managed_operation_result))
         .route("/api/managed/{*operation}", post(managed_action))
         .route("/api/config", get(config))
         .route("/api/live", get(live))
@@ -48,6 +49,7 @@ fn router(e: Arc<Engine>) -> Router {
         .route("/api/comparison.csv", get(current_comparison))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
+        .layer(axum::extract::DefaultBodyLimit::max(8*1024*1024))
         .with_state(e)
 }
 fn browser_ids(mut value: Value) -> Value {
@@ -115,7 +117,7 @@ pub async fn serve(e: Arc<Engine>) -> Result<()> {
 }
 async fn config(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(
-        json!({"inputs":8,"bins":4096,"pairs":pair_list(),"sample0_rate_hz":320000000,"visibility_definition":"Xi*conj(Xj)","display_phase":"target*conj(reference)","board_id":e.config.board_id,"agent_url":e.config.board_agent_url,"control_mode":e.config.control_mode}),
+        json!({"inputs":8,"bins":4096,"pairs":pair_list(),"sample0_rate_hz":320000000,"recording_dump_ms":[100,500],"recording_max_seconds":28800,"statistics_ms":100,"tracking_plan_max_segments":16384,"visibility_definition":"Xi*conj(Xj)","display_phase":"target*conj(reference)","board_id":e.config.board_id,"agent_url":e.config.board_agent_url,"control_mode":e.config.control_mode}),
     )
 }
 async fn status(State(e): State<Arc<Engine>>) -> Json<Value> {
@@ -300,6 +302,21 @@ fn point(r: &NativeProduct, bin: usize, reference: usize, target: usize) -> Valu
 fn matrix(r: &NativeProduct, bin: usize) -> Value {
     let pairs = pair_list();
     json!({"bin":bin,"pairs":pairs,"real":pairs.iter().map(|&(a,b)|r.mean(bin,a,b).map(|v|v.0)).collect::<Vec<_>>(),"imag":pairs.iter().map(|&(a,b)|r.mean(bin,a,b).map(|v|v.1)).collect::<Vec<_>>(),"n_valid":(0..36).map(|p|r.n_valid[bin*36+p]).collect::<Vec<_>>(),"power":(0..8).map(|a|r.power(bin,a)).collect::<Vec<_>>(),"snr_db":(0..8).map(|a|r.snr(bin,a)).collect::<Vec<_>>(),"coherence":pairs.iter().map(|&(a,b)|r.coherence(bin,a,b)).collect::<Vec<_>>()})
+}
+// A fixed-step reference is a measured product, not a display offset. Preserve
+// exact sums and times so an offline reviewer can reproduce all 28 changes.
+fn baseline_snapshot(r: &NativeProduct, hardware: &Value, source: &Value, bins: &[usize]) -> Value {
+    json!({"schema":"xengine.fixed_baseline.v1","model":identity(r.model),
+        "hardware":hardware,"source_identity":source,"rate_hz":r.rate_hz,"board_id":r.board_id,
+        "sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string(),
+        "first_sample0":r.first_sample0.to_string(),"last_sample0":r.last_sample0.to_string(),
+        "flags":r.flags,"invalid_frames":r.invalid_frames.to_string(),
+        "expected_frames":r.expected_frames.to_string(),
+        "valid_ranges":r.valid_ranges.iter().map(|v|[v[0].to_string(),v[1].to_string()]).collect::<Vec<_>>(),
+        "bins":bins,"pairs":pair_list(),
+        "sum_i64":bins.iter().map(|&b|(0..36).map(|p|[r.sum[(b*36+p)*2].to_string(),r.sum[(b*36+p)*2+1].to_string()]).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "n_valid":bins.iter().map(|&b|(0..36).map(|p|r.n_valid[b*36+p].to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "snr_db":bins.iter().map(|&b|(0..8).map(|a|r.snr(b,a)).collect::<Vec<_>>()).collect::<Vec<_>>()})
 }
 async fn baseline(
     State(e): State<Arc<Engine>>,
@@ -505,7 +522,11 @@ async fn live(State(e): State<Arc<Engine>>, Query(selection): Query<Select>) -> 
     let Some((sequence, last)) = rows.last() else {
         return Ok(Json(json!({"ready":false,"history":[],"hardware":hw})));
     };
-    let history:Vec<_>=rows.iter().map(|(seq,r)|json!({"sequence":seq,"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string(),"model":identity(r.model),"flags":r.flags,"invalid_frames":r.invalid_frames,"points":bins.iter().map(|&b|json!({"bin":b,"phase_deg":r.phase(b,selection.target,selection.reference),"coherence":r.coherence(b,selection.reference,selection.target),"n_valid":r.n_valid[b*36+pair_index(selection.reference,selection.target)]})).collect::<Vec<_>>()})).collect();
+    let history:Vec<_>=rows.iter().map(|(seq,r)|json!({"sequence":seq,"sample0_start":r.sample0_start.to_string(),"sample0_end":r.sample0_end.to_string(),"first_sample0":r.first_sample0.to_string(),"last_sample0":r.last_sample0.to_string(),"model":identity(r.model),"flags":r.flags,"invalid_frames":r.invalid_frames,"points":bins.iter().map(|&b|{
+        let mut p=point(r,b,selection.reference,selection.target);
+        p["bin"]=json!(b);
+        p
+    }).collect::<Vec<_>>()})).collect();
     let stable = stable(&e, 20).ok();
     let latest = stable.as_ref().unwrap_or(last);
     if stable.is_some() {
@@ -628,11 +649,21 @@ async fn record_start_inner(e: Arc<Engine>, body: Value) -> Reply {
         .as_ref()
         .map(|c| c.input_kind.clone())
         .unwrap_or_else(|| "eight_independent_dac_loopbacks".into());
+    let selected_bins = match body["selection"].get("bins") {
+        Some(value) => value.as_array().and_then(|v| {
+            v.iter()
+                .map(|b| b.as_u64().filter(|&b| b < 4096).map(|b| b as usize))
+                .collect::<Option<Vec<_>>>()
+        }),
+        None => Some(vec![256]),
+    }
+    .filter(|v| !v.is_empty() && v.len() <= 8)
+    .ok_or_else(|| err("recording selection requires 1..8 bins within 0..4095"))?;
     let (g, last, metadata) = {
         let v = e.view.read();
         let g = v.grid.ok_or_else(|| err("no spectrum time grid"))?;
         let last = e.counters.last_sample0.load(Ordering::Relaxed);
-        let m = json!({"config":e.config,"hardware":v.hardware,"source":v.source,"stream_contract":v.contract,"baseline":v.baseline.as_ref().map(|(r,h)|json!({"model":identity(r.model),"sample0_end":r.sample0_end.to_string(),"hardware":h})),"events":v.events,"counters_before":e.counters.value(),"epoch_sample0":g.epoch.to_string(),"sample0_stride_raw":g.stride,"sample0_rate_hz":320000000,"selection":body.get("selection"),"observation":observation,"tracking_plan":tracking_plan,"input_kind":input_kind});
+        let m = json!({"config":e.config,"hardware":v.hardware,"source":v.source,"stream_contract":v.contract,"actual_output_model":v.rows.back().map(|(_,r)|identity(r.model)),"actual_output_sample0":v.rows.back().map(|(_,r)|r.last_sample0.to_string()),"baseline":v.baseline.as_ref().map(|(r,h)|baseline_snapshot(r,h,&v.baseline_source,&selected_bins)),"events":v.events,"counters_before":e.counters.value(),"epoch_sample0":g.epoch.to_string(),"sample0_stride_raw":g.stride,"sample0_rate_hz":320000000,"selection":body.get("selection"),"observation":observation,"tracking_plan":tracking_plan,"input_kind":input_kind,"dump_ms":body.get("dump_ms").cloned().unwrap_or(json!(100))});
         (g, last, m)
     };
     if !e.running.load(Ordering::Acquire) {
@@ -698,16 +729,21 @@ async fn export_csv(
 }
 
 fn qualification(e: &Engine, token: bool) -> Value {
-    let mut v = fs::read(e.config.data_root.join("qualification/active.json"))
+    let v = fs::read(e.config.data_root.join("qualification/active.json"))
         .ok()
         .and_then(|x| serde_json::from_slice::<Value>(&x).ok())
         .unwrap_or(Value::Null);
-    if !token {
-        if let Some(m) = v.as_object_mut() {
-            m.remove("token");
-        }
+    if token { v } else { public_qualification(&v) }
+}
+fn public_qualification(v: &Value) -> Value {
+    if v.is_null() { return Value::Null; }
+    // The immutable full report stays on disk. Routine status must not copy
+    // hundreds of historical steps into each telemetry/Hub polling response.
+    let mut summary = json!({});
+    for key in ["state", "status", "current", "phase", "queue_id", "unit", "error", "started_at", "completed_at"] {
+        if let Some(value) = v.get(key) { summary[key] = value.clone(); }
     }
-    v
+    summary
 }
 fn lease(e: &Engine, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, Json<Value>)> {
     if e.config.control_mode == "managed" {
@@ -842,6 +878,11 @@ async fn current_hardware(e: &Arc<Engine>) -> Result<Value> {
 async fn managed_status(State(e): State<Arc<Engine>>) -> Json<Value> {
     status(State(e)).await
 }
+async fn managed_operation_result(State(e): State<Arc<Engine>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let _gate = e.managed_gate.lock().await;
+    let operation=e.managed_operation(&id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND,Json(json!({"error":"unknown operation"}))))?;
+    Ok(Json(json!({"operation_id":id,"operation":operation})))
+}
 fn validate_selection(action: &str, selection: &Value) -> Result<()> {
     let fields = selection
         .as_object()
@@ -925,6 +966,7 @@ async fn managed_action(
     if action != "record/start"
         && (req.mode.is_some()
             || req.duration_seconds.is_some()
+            || req.dump_ms.is_some()
             || (req.plan.is_some() && action != "plan"))
     {
         return Err(err("record parameters require record/start"));
@@ -959,7 +1001,12 @@ async fn managed_action(
     let _gate = e.managed_gate.lock().await;
     let active =
         e.running.load(Ordering::Acquire) || e.recorder.active() || !e.threads.lock().is_empty();
-    let cached = e.managed.lock().begin(&action, &req, active).map_err(err)?;
+    let previous = e.managed_operation(&req.operation_id).map_err(err)?;
+    let cached = if let Some(operation) = previous {
+        Some(operation.replay(&action, &req).map_err(err)?)
+    } else {
+        e.managed.lock().begin(&action, &req, active).map_err(err)?
+    };
     if let Some(v) = cached {
         return if v["accepted"] == false {
             Err((StatusCode::CONFLICT, Json(v)))
@@ -1003,7 +1050,7 @@ async fn managed_action(
                     let approved=e.managed.lock().contract.as_ref().and_then(|c|c.tracking_plan.clone());
                     if approved.as_ref().map(serde_json::to_value).transpose()? != Some(serde_json::to_value(requested_plan)?) { bail!("recording cannot replace the approved observation plan; use /plan first") }
                 }
-                let body=json!({"mode":mode,"duration_seconds":req.duration_seconds.unwrap_or(60),"selection":req.selection,"plan":req.plan});
+                let body=json!({"mode":mode,"duration_seconds":req.duration_seconds.unwrap_or(60),"selection":req.selection,"plan":req.plan,"dump_ms":req.dump_ms.unwrap_or(100)});
                 record_start_inner(e.clone(),body).await.map(|j|j.0).map_err(|(_,j)|anyhow!(j.0.to_string()))
             },
             "hardware" => { let v=e.view.read();e.recorder.hardware(v.source.clone(),v.hardware.clone());Ok(json!({"accepted":true})) },
@@ -1175,6 +1222,13 @@ mod http_tests {
 #[cfg(test)]
 mod managed_tests {
     use super::*;
+    use sha2::Digest;
+    #[test]
+    fn routine_qualification_is_bounded_and_has_no_private_token() {
+        let summary=public_qualification(&json!({"state":"running","current":"tone","token":"private","result":{"steps":[{"large":"evidence"}]}}));
+        assert_eq!(summary,json!({"state":"running","current":"tone"}));
+        assert!(public_qualification(&Value::Null).is_null());
+    }
     fn engine() -> Arc<Engine> {
         let root = std::env::temp_dir().join(format!(
             "x-managed-test-{}-{}",
@@ -1191,6 +1245,29 @@ mod managed_tests {
         })
         .unwrap()
     }
+    #[tokio::test]
+    async fn archived_operation_can_be_queried_and_replayed_after_restart_without_execution() {
+        let e=engine();
+        for n in 0..140 {
+            let r=req(&format!("old-{n:04}"));
+            let mut state=e.managed.lock();
+            state.begin("stop",&r,false).unwrap();
+            state.complete(&r.operation_id,json!({"accepted":true,"proof":n}));
+        }
+        e.save_managed().unwrap();
+        assert!(!e.managed.lock().operations.contains_key("old-0000"));
+        let root=e.config.data_root.clone();drop(e);
+        let e=Engine::new(Config{control_mode:"managed".into(),data_root:root.clone(),..Default::default()}).unwrap();
+        e.view.write().state="must-not-execute-drain".into();
+        let old=managed_operation_result(State(e.clone()),UrlPath("old-0000".into())).await.unwrap().0;
+        assert_eq!(old["operation"]["result"]["proof"],0);
+        let cached=managed_action(State(e.clone()),UrlPath("stop".into()),Json(req("old-0000"))).await.unwrap().0;
+        assert_eq!(cached["proof"],0);
+        assert_eq!(e.view.read().state,"must-not-execute-drain");
+        let mut changed=req("old-0000");changed.drain=Some(true);
+        assert!(managed_action(State(e.clone()),UrlPath("stop".into()),Json(changed)).await.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     fn req(id: &str) -> managed::Request {
         serde_json::from_value(
             json!({"observation_id":"obs","owner_generation":"7","operation_id":id}),
@@ -1198,15 +1275,96 @@ mod managed_tests {
         .unwrap()
     }
     #[tokio::test]
+    async fn consecutive_managed_observations_reconcile_plans_and_drain_without_restarting_service() {
+        let e = engine();
+        let fixture: Value = serde_json::from_str(include_str!("../../../docs/managed-contract.json")).unwrap();
+        let template = &fixture["paths"]["POST /api/managed/prepare"]["contract"];
+        let mut sealed_files = Vec::new();
+        for n in 1..=3_u64 {
+            let mut contract: managed::Contract = serde_json::from_value(template.clone()).unwrap();
+            let mut plan = contract.tracking_plan.clone().unwrap();
+            plan.plan_id = format!("observation-{n}:plan");
+            plan.plan_tag = (100+n).to_string();
+            plan.origin_sample0 = None;
+            for segment in &mut plan.segments { segment.source_epoch = n.to_string(); }
+            contract.tracking_plan = Some(plan.clone());
+            contract.validate(1).unwrap();
+            let mut request = req(&format!("prepare-{n}"));
+            request.observation_id = format!("observation-{n}");
+            request.owner_generation = n.to_string();
+            request.contract = Some(contract);
+            // Exercise actual owner/prepare state without opening GPU/NIC
+            // resources; the real managed plan and drain endpoints follow.
+            e.managed.lock().begin("prepare",&request,e.recorder.active()).unwrap();
+            e.managed.lock().complete(&request.operation_id,json!({"accepted":true}));
+            request.contract = None;
+            request.operation_id = format!("reconcile-{n}");
+            plan.origin_sample0 = Some((3416+n*640000000).to_string());
+            request.plan = Some(plan.clone());
+            let first = managed_action(State(e.clone()),UrlPath("plan".into()),Json(request.clone())).await.unwrap().0;
+            assert_eq!(first["accepted"],true);
+            let replay = managed_action(State(e.clone()),UrlPath("plan".into()),Json(request.clone())).await.unwrap().0;
+            assert_eq!(first,replay);
+            let mut metadata = json!({"tracking_plan":plan,"observation":{"observation_id":request.observation_id}});
+            metadata["sample0_stride_raw"] = json!(4096);
+            e.recorder.start("approved_tracking_plan",1,3416+n*640000000,metadata).unwrap();
+            assert!(e.recorder.active());
+            let mut changed = request.clone();
+            changed.operation_id = format!("rewrite-active-{n}");
+            changed.plan.as_mut().unwrap().segments[0].source_model_id = "9999".into();
+            assert!(managed_action(State(e.clone()),UrlPath("plan".into()),Json(changed)).await.is_err());
+            let mut foreign = request.clone();
+            foreign.operation_id = format!("foreign-{n}");
+            foreign.owner_generation = (n+1).to_string();
+            foreign.observation_id = "other".into();
+            assert!(managed_action(State(e.clone()),UrlPath("plan".into()),Json(foreign)).await.is_err());
+            request.operation_id = format!("stop-{n}");
+            request.plan = None;
+            request.drain = Some(true);
+            let stopped = managed_action(State(e.clone()),UrlPath("stop".into()),Json(request.clone())).await.unwrap().0;
+            assert_eq!(stopped["state"],"idle");
+            assert!(!e.recorder.active());
+            assert!(!e.managed.lock().prepared);
+            assert_eq!(e.view.read().state,"idle");
+            // Ending a recording does not permit rewriting this observation's
+            // approved history. Only a newly prepared observation replaces it.
+            let mut rewrite = request.clone();
+            rewrite.operation_id = format!("rewrite-after-stop-{n}");
+            rewrite.drain = None;
+            let mut changed = plan.clone();
+            changed.origin_sample0 = Some("9999999999".into());
+            rewrite.plan = Some(changed);
+            assert!(managed_action(State(e.clone()),UrlPath("plan".into()),Json(rewrite)).await.is_err());
+            let status = e.recorder.status();
+            let dir = Path::new(status["directory"].as_str().unwrap());
+            for file in fs::read_dir(dir).unwrap() {
+                let file = file.unwrap().path();
+                sealed_files.push((file.clone(),hex::encode(sha2::Sha256::digest(fs::read(file).unwrap()))));
+            }
+        }
+        for (file,hash) in sealed_files {
+            assert_eq!(hex::encode(sha2::Sha256::digest(fs::read(file).unwrap())),hash);
+        }
+        fs::remove_dir_all(&e.config.data_root).unwrap();
+    }
+    #[tokio::test]
     async fn idle_stop_before_prepare_is_idempotent_and_cannot_stop_another_owner() {
         let e = engine();
         let request = req("stop-before-prepare");
-        let a = managed_action(State(e.clone()), UrlPath("stop".into()), Json(request.clone()))
-            .await.unwrap().0;
+        let a = managed_action(
+            State(e.clone()),
+            UrlPath("stop".into()),
+            Json(request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(a["accepted"], true);
         assert!(e.managed.lock().observation_id.is_empty());
         let b = managed_action(State(e.clone()), UrlPath("stop".into()), Json(request))
-            .await.unwrap().0;
+            .await
+            .unwrap()
+            .0;
         assert_eq!(a, b);
         {
             let mut state = e.managed.lock();
@@ -1214,16 +1372,30 @@ mod managed_tests {
             state.owner_generation = 6;
             state.prepared = true;
         }
-        assert!(managed_action(State(e.clone()), UrlPath("stop".into()), Json(req("foreign-stop")))
-            .await.is_err());
+        assert!(managed_action(
+            State(e.clone()),
+            UrlPath("stop".into()),
+            Json(req("foreign-stop"))
+        )
+        .await
+        .is_err());
         e.managed.lock().prepared = false;
         e.running.store(true, Ordering::Release);
-        assert!(managed_action(State(e.clone()), UrlPath("stop".into()), Json(req("active-foreign-stop")))
-            .await.is_err());
+        assert!(managed_action(
+            State(e.clone()),
+            UrlPath("stop".into()),
+            Json(req("active-foreign-stop"))
+        )
+        .await
+        .is_err());
         e.running.store(false, Ordering::Release);
         let mut stale = req("stale-idle-stop");
         stale.owner_generation = "5".into();
-        assert!(managed_action(State(e), UrlPath("stop".into()), Json(stale)).await.is_err());
+        assert!(
+            managed_action(State(e), UrlPath("stop".into()), Json(stale))
+                .await
+                .is_err()
+        );
     }
     #[tokio::test]
     async fn managed_endpoints_reject_unowned_legacy_writes_and_cache_operations() {
@@ -1403,6 +1575,44 @@ mod managed_tests {
             assert_eq!(status(State(e.clone())).await.0["valid_data"], false);
             fs::remove_dir_all(&e.config.data_root).unwrap();
         }
+    }
+    #[test]
+    fn fixed_baseline_preserves_exact_selected_products_and_source_identity() {
+        use xengine_core::current::Grid;
+        let grid = Grid::new(3416, 320_000_000).unwrap();
+        let mut r = NativeProduct::new(grid, 0, 320_000_000, 1, Default::default());
+        r.sample0_end = 640_003_416;
+        r.expected_frames = 156250;
+        r.valid_ranges = vec![[3416, 156250]];
+        r.first_sample0 = 3416;
+        r.last_sample0 = 3416 + (156250 - 1) * 4096;
+        let index = (512 * 36 + pair_index(0, 1)) * 2;
+        r.sum[index] = i64::MIN + 1;
+        r.sum[index + 1] = i64::MAX;
+        r.n_valid[512 * 36 + pair_index(0, 1)] = 156250;
+        let source = json!({"source_epoch":"9007199254740993"});
+        let record = baseline_snapshot(&r, &json!({"correction_id":"9"}), &source, &[512]);
+        assert_eq!(record["bins"], json!([512]));
+        assert_eq!(
+            record["sum_i64"][0][1],
+            json!([(i64::MIN + 1).to_string(), i64::MAX.to_string()])
+        );
+        assert_eq!(record["n_valid"][0][1], "156250");
+        assert_eq!(record["sample0_start"], "3416");
+        assert_eq!(record["source_identity"], source);
+        assert_eq!(record["valid_ranges"], json!([["3416", "156250"]]));
+        assert_eq!(record["sum_i64"].as_array().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn completed_operation_can_be_read_without_copying_it_into_status() {
+        let e=engine();
+        e.managed.lock().operations.insert("proof".into(),managed::Operation{fingerprint:"sha".into(),state:"complete".into(),result:json!({"accepted":true,"sample0":"9007199254740993"})});
+        let value=managed_operation_result(State(e.clone()),UrlPath("proof".into())).await.unwrap().0;
+        assert_eq!(value["operation"]["result"]["sample0"],"9007199254740993");
+        assert!(managed_operation_result(State(e.clone()),UrlPath("unknown".into())).await.is_err());
+        let status=status(State(e)).await.0;
+        assert!(status["managed"]["operations"]["proof"].is_null());
+        assert_eq!(status["managed"]["operation_count"],1);
     }
     #[tokio::test]
     async fn managed_status_keeps_large_ids_as_strings_and_no_fake_running() {

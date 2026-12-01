@@ -2,10 +2,13 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{fs, io::BufRead, path::Path};
 pub fn run(root: &Path) -> Result<Value> {
     let result: Value = serde_json::from_slice(&fs::read(root.join("result.json"))?)?;
-    if result["complete"] != true {
+    if root.join("data-cleanup.json").exists() {
+        bail!("original scientific data was explicitly removed; retained reports are not replayable data")
+    }
+    if result["complete"] != true || result["sealed"] != true {
         bail!("experiment did not complete: {result}")
     }
     let metadata_manifest: serde_json::Map<String, Value> =
@@ -59,6 +62,7 @@ pub fn run(root: &Path) -> Result<Value> {
     let mut power_max = [f64::NEG_INFINITY; 8];
     let mut files = 0u64;
     let mut native = 0u64;
+    let mut input_rows=0u64;
     let mut seconds = 0u64;
     let mut end = None;
     let requested_start = result["start_sample0"]
@@ -66,22 +70,34 @@ pub fn run(root: &Path) -> Result<Value> {
         .context("missing record start")?
         .parse::<u64>()?;
     let mut valid_frames = 0u64;
-    for line in fs::read_to_string(root.join("manifest.jsonl"))?.lines() {
-        let m: Value = serde_json::from_str(line)?;
-        let name = m["file"].as_str().context("manifest filename")?;
-        if name.contains('/') || !name.starts_with("products-") {
-            bail!("invalid manifest path")
+    let single = result["storage_format"] == crate::record_store::FORMAT;
+    if result.get("storage_format").is_some() && !single { bail!("unknown recording storage format") }
+    let observation = if single {
+        let f = hdf5::File::open(root.join(crate::record_store::DATA_FILE))?;
+        if f.attr("sealed")?.read_scalar::<u8>()? != 1 || f.attr("complete")?.read_scalar::<u8>()? != 1 {
+            bail!("single-file observation was not fully sealed")
         }
-        let path = root.join(name);
-        let mut input = fs::File::open(&path)?;
-        let mut sha = Sha256::new();
-        std::io::copy(&mut input, &mut sha)?;
-        if hex::encode(sha.finalize()) != m["sha256"].as_str().unwrap_or("") {
-            bail!("SHA mismatch: {name}")
-        }
-        let f = hdf5::File::open(&path)?;
-        let file_metadata: Value =
-            serde_json::from_slice(&f.dataset("metadata_json")?.read_raw::<u8>()?)?;
+        let embedded:Value=serde_json::from_slice(&f.dataset("settings_json")?.read_raw::<u8>()?)?;
+        if embedded!=settings {bail!("embedded settings disagree with recording")}
+        Some(f)
+    } else { None };
+    let mut offsets = [0usize; 5];
+    let journal = std::io::BufReader::new(fs::File::open(root.join("manifest.jsonl"))?);
+    for line in journal.lines() {
+        let m: Value = serde_json::from_str(&line?)?;
+        if single {
+            let a:crate::record_store::Span=serde_json::from_value(m["native"].clone())?;
+            let b:crate::record_store::Span=serde_json::from_value(m["one_second"].clone())?;
+            if m["storage_format"]!=crate::record_store::FORMAT || m["block"]!=files ||
+                [a.start,a.ranges_start,b.start,b.ranges_start,m["metadata_start"].as_u64().context("metadata offset")? as usize]!=offsets ||
+                a.count==0 || b.count>1 || a.count>m["input_rows"].as_u64().context("input row count")? as usize {
+                bail!("noncontiguous or invalid commit journal")
+            }
+            offsets=[a.start+a.count,a.ranges_start+a.ranges_count,b.start+b.count,b.ranges_start+b.ranges_count,
+                offsets[4]+m["metadata_bytes"].as_u64().context("metadata length")? as usize];
+        } else if m.get("storage_format").is_some() {bail!("mixed storage formats")}
+        let f = crate::record_store::open_block(root, &m, observation.as_ref())?;
+        let file_metadata = &f.metadata;
         let approved: Option<crate::managed::TrackingPlan> = if tracking {
             Some(serde_json::from_value(
                 file_metadata["approved_plan"].clone(),
@@ -99,6 +115,8 @@ pub fn run(root: &Path) -> Result<Value> {
             bail!("invalid native dimensions")
         };
         let n = shape[0];
+        input_rows+=m["input_rows"].as_u64().unwrap_or(n as u64);
+        if m["rows"].as_u64().is_some_and(|rows|rows!=n as u64) {bail!("manifest/native row mismatch")}
         let cells = 4096 * 36;
         let sums = ds.read_raw::<i64>()?;
         let counts = f.dataset("native/n_valid")?.read_raw::<u64>()?;
@@ -123,6 +141,14 @@ pub fn run(root: &Path) -> Result<Value> {
                 Ok(vec![default; n])
             }
         };
+        let receive_session_id=optional("receive_session_id",0)?;
+        let time_mapping_id=optional("time_mapping_id",0)?;
+        let time_anchor_sample0=optional("time_anchor_sample0",0)?;
+        let time_anchor_tai_seconds=optional("time_anchor_tai_seconds",0)?;
+        let time_anchor_tai_fraction_ns=optional("time_anchor_tai_fraction_ns",0)?;
+        let source_reference_sample0=optional("source_reference_sample0",0)?;
+        let source_valid_until_sample0=optional("source_valid_until_sample0",0)?;
+        let independent_quality=optional("independent_quality",0)?;
         let source_epochs = optional("source_epoch", 0)?;
         let source_models = optional("source_model_id", 0)?;
         let references = optional("model_reference_sample0", 0)?;
@@ -145,6 +171,14 @@ pub fn run(root: &Path) -> Result<Value> {
             &effective,
             &flags,
             &invalid,
+            &receive_session_id,
+            &time_mapping_id,
+            &time_anchor_sample0,
+            &time_anchor_tai_seconds,
+            &time_anchor_tai_fraction_ns,
+            &source_reference_sample0,
+            &source_valid_until_sample0,
+            &independent_quality,
             &source_epochs,
             &source_models,
             &references,
@@ -170,7 +204,7 @@ pub fn run(root: &Path) -> Result<Value> {
             let mut ends_seen = vec![None; n];
             let mut first_seen = vec![None; n];
             for range in ranges.chunks_exact(3) {
-                let i = usize::try_from(range[0])?;
+                let i = usize::try_from(range[0])?.checked_sub(f.row_base()).context("range row before block")?;
                 if i >= n || range[2] == 0 {
                     bail!("invalid time range row/count")
                 }
@@ -228,6 +262,16 @@ pub fn run(root: &Path) -> Result<Value> {
                     source_model_id: source_models[t],
                     model_reference_sample0: references[t],
                     model_valid_until_sample0: until[t],
+                    independent: xengine_protocol::IndependentIdentity {
+                        receive_session_id:receive_session_id[t],
+                        time_mapping_id:time_mapping_id[t],
+                        time_anchor_sample0:time_anchor_sample0[t],
+                        time_anchor_tai_seconds:time_anchor_tai_seconds[t],
+                        time_anchor_tai_fraction_ns:time_anchor_tai_fraction_ns[t],
+                        source_reference_sample0:source_reference_sample0[t],
+                        source_valid_until_sample0:source_valid_until_sample0[t],
+                        independent_quality:independent_quality[t],
+                    },
                 };
                 let first = if counts[t * cells] == 0 {
                     effective[t].max(starts[t])
@@ -326,7 +370,8 @@ pub fn run(root: &Path) -> Result<Value> {
             }
         }
         if f.link_exists("one_second") {
-            if (!tracking && (n != 10 || models.iter().any(|&v| v != models[0])))
+            let dump_ms=file_metadata["native_integration_ms"].as_u64().unwrap_or(100);
+            if (!tracking && (n != (1000/dump_ms) as usize || models.iter().any(|&v| v != models[0])))
                 || source_epochs.iter().any(|&v| v != source_epochs[0])
                 || ends[n - 1] - starts[0] != 320_000_000
             {
@@ -352,8 +397,24 @@ pub fn run(root: &Path) -> Result<Value> {
         native += n as u64;
         files += 1;
     }
-    if files != result["files"].as_u64().unwrap_or(0)
-        || native != result["rows"].as_u64().unwrap_or(0)
+    if let Some(f)=&observation {
+        for (key,n) in [("native/sum_i64",offsets[0]),("native/n_valid",offsets[0]),
+            ("native/valid_ranges_u64",offsets[1]),("one_second/sum_i64",offsets[2]),
+            ("one_second/n_valid",offsets[2]),("one_second/valid_ranges_u64",offsets[3]),
+            ("commits/metadata_bytes",offsets[4]),("commits/index_u64",files as usize),("commits/sha256_u8",files as usize)] {
+            if f.dataset(key)?.shape()[0]!=n {bail!("uncommitted or missing array extent: {key}")}
+        }
+        for (prefix,n) in [("native",offsets[0]),("one_second",offsets[2])] {
+            for key in f.group(prefix)?.member_names()? {
+                if key!="valid_ranges_u64" && f.dataset(&format!("{prefix}/{key}"))?.shape()[0]!=n {
+                    bail!("uncommitted or missing identity extent")
+                }
+            }
+        }
+    }
+    if (if single {1}else{files}) != result["files"].as_u64().unwrap_or(0)
+        || (single && files != result["committed_blocks"].as_u64().unwrap_or(0))
+        || input_rows != result["rows"].as_u64().unwrap_or(0)
     {
         bail!("result/manifest row or file count mismatch")
     }
@@ -368,6 +429,6 @@ pub fn run(root: &Path) -> Result<Value> {
         bail!("formal record did not reach requested end")
     }
     Ok(
-        json!({"status":"PASS","files":files,"native_products":native,"complete_seconds":seconds,"valid_spectra":valid_frames,"checks":["manifest_sha256","integer_types_shapes","data_time","valid_counts","auto_real_nonnegative","cauchy_schwarz","exact_100ms_to_1s_merge"],"raw_iq_oracle":"performed separately by GPU startup and offline gate","drift":{"bin":selected_bin,"direction":"Xi*conj(Xj)","pairs":pairs,"unwrapped_phase_change_deg":unwrapped.as_slice(),"unwrapped_phase_span_deg":phase_min.iter().zip(phase_max).map(|(lo,hi)|hi-lo).collect::<Vec<_>>(),"power_span_db":power_min.iter().zip(power_max).map(|(lo,hi)|if lo.is_finite(){Some(hi-lo)}else{None}).collect::<Vec<_>>() }}),
+        json!({"status":"PASS","files":if single {1}else{files},"committed_blocks":files,"storage_format":result.get("storage_format"),"native_products":native,"complete_seconds":seconds,"valid_spectra":valid_frames,"checks":["manifest_sha256","integer_types_shapes","data_time","valid_counts","auto_real_nonnegative","cauchy_schwarz","exact_native_to_1s_merge"],"raw_iq_oracle":"performed separately by GPU startup and offline gate","drift":{"bin":selected_bin,"direction":"Xi*conj(Xj)","pairs":pairs,"unwrapped_phase_change_deg":unwrapped.as_slice(),"unwrapped_phase_span_deg":phase_min.iter().zip(phase_max).map(|(lo,hi)|hi-lo).collect::<Vec<_>>(),"power_span_db":power_min.iter().zip(power_max).map(|(lo,hi)|if lo.is_finite(){Some(hi-lo)}else{None}).collect::<Vec<_>>() }}),
     )
 }

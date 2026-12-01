@@ -5,15 +5,36 @@ use xengine_config::{load_yaml, ClusterConfig, NodeConfig};
 use xengine_control::{telemetry::TelemetryHub, ControlService, LifecycleHooks, Metrics};
 use xengine_mpi::MpiContext;
 mod runtime;
+mod node_replay;
 
 #[derive(Parser)]
 struct Args {
+    /// Processor-local v3 observation contract (candidate, no hardware control).
+    #[arg(long, requires_all=["node_packets","node_output"])]
+    node_contract: Option<PathBuf>,
+    /// Framed SPEC capture: little-endian u32 length, u16 source/dest ports, UDP data.
+    #[arg(long, requires="node_contract")]
+    node_packets: Option<PathBuf>,
+    #[arg(long, requires="node_contract")]
+    node_output: Option<PathBuf>,
+    /// Use the independent CPU oracle for digital verification, never silently fall back.
+    #[arg(long, requires="node_contract")]
+    node_cpu_reference: bool,
     #[arg(long)]
     current_config: Option<PathBuf>,
     #[arg(long)]
     current_gpu_check: bool,
     #[arg(long)]
     current_review: Option<PathBuf>,
+    /// Independently review a self-contained node candidate file.
+    #[arg(long)]
+    review_node: Option<PathBuf>,
+    /// Inspect committed data from an unsealed/live node file without modifying it.
+    #[arg(long)]
+    review_node_committed: Option<PathBuf>,
+    /// Check file coverage without a shared writer or runtime coordinator.
+    #[arg(long, num_args=1..)]
+    review_node_set: Vec<PathBuf>,
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -30,6 +51,18 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
+    if let Some(path)=args.node_contract {
+        return node_replay::run(&path,args.node_packets.as_deref().unwrap(),args.node_output.as_deref().unwrap(),args.node_cpu_reference);
+    }
+    if let Some(path)=args.review_node {
+        println!("{}",serde_json::to_string_pretty(&xengine_output::observation::review(&path)?)?);return Ok(());
+    }
+    if let Some(path)=args.review_node_committed {
+        println!("{}",serde_json::to_string_pretty(&xengine_output::observation::review_committed(&path)?)?);return Ok(());
+    }
+    if !args.review_node_set.is_empty() {
+        println!("{}",serde_json::to_string_pretty(&xengine_output::observation::review_set(&args.review_node_set)?)?);return Ok(());
+    }
     if let Some(path) = args.current_review { return xengine_live::review(&path); }
     if args.current_gpu_check { return xengine_live::gpu_check(); }
     if let Some(path) = args.current_config {

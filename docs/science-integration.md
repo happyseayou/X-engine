@@ -39,3 +39,32 @@ CPU测试覆盖v4实包、v5期限/源字段、精确整数、批准计划切段
 只读`GET /api/experiments/{id}/science-review`返回experiment_id、result、science_review与该文件原始字节SHA256；不存在时为null。独立科学复核与人工签核不覆盖X采集状态，Hub保存该hash绑定证据。
 
 当前源为 T510_TONE_SOURCE_V1，仅180/220/240 MHz（中心200 MHz、25%幅度）；受管合同拒绝宽带源。校时标记窗口不进入有效科学统计。频点、幅度、源epoch、接线和仪器校准身份进入观测与文件，换频点重新校时／校准。
+
+面板独立存活：X服务停止时，`GET /api/status`仍返回可检查的面板状态（HTTP 200、`backend.available=false`、`valid_data=false`），服务状态来自固定的只读systemd查询，不启动接收器；数据与控制请求继续返回503，受管写操作仍拒绝。`/health/live`只检查面板，`/health/ready`要求本机X控制API可用。历史failure.json带原mtime、单独标注为历史，不能作为当前故障或实时计数。停机／断连／陈旧数据清除图表和合格显示、锁定控制；恢复后重新读取真实数据。完整安装器同时检查面板和实际X API，不能把面板独立存活当作X启动成功。
+
+仅更新面板可用`scripts/install_monitor.sh BINARY SHA256 EVIDENCE_DIRECTORY`：验证候选校验和，原组件留作证据，原子替换current面板并更新release.json；只重启面板，核对X二进制和两份接收服务状态未变。失败停止新面板、保留证据，不回退，不重启资格队列。
+
+固定阶跃的原始基线随录制写入`settings.json.baseline`，格式`xengine.fixed_baseline.v1`：选定bin全部36项int64累加、uint64计数、精确有效范围、实际硬件和源身份；64位整数以十进制字符串保存。Hub用显式调参前基线评价变化，同时保留独立仪器校准的绝对残差；连续跟踪仍按独立校准验收。只有旧摘要的历史文件不能补造精确基线。
+
+仅更新计算服务可用`scripts/install_engine.sh BINARY SHA256 GPU_GATE EVIDENCE_DIRECTORY`，必须先由Hub进入维护并确认两份接收器停止；验证current清单和候选GPU门禁后只替换current X二进制，更新清单并保持服务停止，Hub负责恢复。面板、硬件、固件及历史实验保持原身份；失败保留现场，无自动回退。
+
+实时status中的`managed.operations`只列pending摘要，`operation_count`保留完整数量；已完成结果仍保存在持久事务账本，重试同一操作仍返回原结果。单项完整结果可从本机`GET /api/managed/operations/{operation_id}`读取。此调整防止Hub轮询和每次录制重复嵌入整个事务结果集，不删除历史操作或科学产品。
+
+事务账本采用serde_json的`float_roundtrip`解析，确保重启后SNR、相干等浮点回执保持相同f64位值；原始整数相关量和十进制身份仍精确保存。部署检查逐项比较持久结果，不使用浮点容差掩盖回执变化。
+
+2026-11-21单音资格工作点经用户批准改为ADC DSA 6 dB，DAC仍为25%、TIME/SPEC数字增益1。Hub负责停流设置及八路实际回读，X保持现有数字尺度与溢出拒收规则；新资格与仪器校准独立记录，不能复用DSA0校准。
+
+按用户2026-11-21要求，本轮后续采用Hub的12项`tone_quick`短验证。X的相关、落盘、质量判定及独立复读保持原流程；报告中的短验证通过不代表完整186项或900秒长期稳定性通过，已完成的旧实验只读保留。
+
+观测切换：managed合同始终校验当前观测的计划前缀；录制器只在写盘线程存活期间校验该录制的计划。旧录制封存后保留其证据，下一观测可批准独立的新计划。`recording.writer_active`直到结果文件封存完成才清除，队列错误或失去sender不表示写盘已退出；新prepare／record需等待真实退出。回归覆盖同一进程连续三观测、真实HDF5复读和旧文件SHA不变、重复操作、跨owner拒绝、活跃及排空期间历史不可改写。
+
+面板数据完整性卡片列出每个非零指标的名称、数值和单位，包括内核丢包；这些计数从X进程启动累计，不随观测或录制重置。每份正式测量独立比较开始／结束计数，不以累计历史异常替代当前窗口判定，也不清零隐藏历史。
+# Managed操作回执的长期保存
+
+历史操作不再使用4096条的进程寿命限额。已完成回执按操作ID的SHA256文件名保存到
+`/var/lib/xengine/managed-operations/`，创建后不可覆盖；`managed-state.json`保留至多128条热记录和所有未决事务。
+重启时自动验证并归档旧格式中的已完成回执，先fsync回执再原子更新状态，失败即停并保留证据。
+`GET /api/managed/operations/{id}`及完全相同请求的幂等回读同时覆盖热记录与磁盘归档；
+操作ID冲突及未决事务继续拒绝，不删除历史或重放未知操作。
+状态的`operation_count`为总数，`operation_hot_count`和`operation_archived_count`分别给出内存及归档计数。
+迁移后的只读核查使用`scripts/check_managed_ledger.py`，逐条对照维护前快照，并检查HTTP历史查询和接收器空闲状态。

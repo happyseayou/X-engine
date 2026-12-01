@@ -14,7 +14,17 @@ function query(){return new URLSearchParams(selection()).toString()}
 async function api(path,body,method){const r=await fetch(path,{method:method||(body===undefined?'GET':'POST'),headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});let value;try{value=await r.json()}catch{throw Error(`HTTP ${r.status}`)}if(!r.ok)throw Error(value.error||value.message||JSON.stringify(value));return value}
 function notice(text,bad=false){$('notice').textContent=text;$('notice').classList.toggle('bad',bad)}
 async function action(fn){if(busy)return;busy=true;buttons();try{await fn();notice('操作完成，正在等待实际数据确认。')}catch(e){notice(e.message,true)}finally{busy=false;buttons()}}
-function leased(){return status?.control_mode==='managed'||['starting','running'].includes(status?.qualification?.state)}
+function leased(){return !status||status.backend?.available===false||status?.control_mode==='managed'||['starting','running'].includes(status?.qualification?.state)}
+function managedWorkspace(){
+ const managed=status?.control_mode==='managed';$('managedWorkspace').hidden=!managed;
+ const url=new URL('http://192.168.99.119/');url.searchParams.set('tab','science');url.searchParams.set('workspace','monitor');
+ if(managed&&status.observation_id)url.searchParams.set('observation',String(status.observation_id));
+ $('hubHeader').href=url.href;$('hubTracking').href=url.href;
+ $('managedObservation').textContent=managed&&status.observation_id?'当前观测 '+status.observation_id:'等待Hub选择观测';
+ const rec=status?.recording||{};
+ let seconds=null;if(rec.start_sample0&&rec.end_sample0)try{seconds=Number(BigInt(rec.end_sample0)-BigInt(rec.start_sample0))/320000000}catch{}
+ $('managedRecording').textContent=rec.state==='recording'?`录制中 · ${rec.dump_ms||100} ms积分 · ${seconds===null?'':seconds+'秒数据时间 · '}全部4096 bin / 36项相关`:'录制状态：'+(rec.state||'未开始');
+}
 function formal(){return status?.recording?.mode==='formal'&&['armed','recording','draining'].includes(status.recording.state)}
 function buttons(){for(const id of ['start','stop','read','baseline','recordStart','recordStop'])$(id).disabled=busy||leased();for(const id of ['apply','applyAll','zero'])$(id).disabled=busy||formal()||leased();$('start').disabled=busy||leased()||Boolean(status?.running);$('stop').disabled=busy||leased()||!status?.running}
 function fillHardware(h,force=false){if(!h?.channels)return;const actual=h.channels.find(x=>x.adc===target());if(actual)$('actualTarget').textContent=`硬件 CH${target()}：延迟 ${fmt(actual.delay_ns,6)} ns，中心相位 ${fmt(actual.phase_deg,4)}°；粗 ${actual.coarse_samples} 样本 / 细 ${fmt(actual.fine_ns,6)} ns。`;const id=String(h.correction_id);if(!force&&id===lastReadModel)return;lastReadModel=id;const row=h.channels.find(x=>x.adc===target());if(row){$('delay').value=row.delay_ns;$('phase').value=row.phase_deg}if(!tableDirty||force){$('channelTable').innerHTML=h.channels.map(c=>`<tr><td>CH${c.adc}</td><td><input data-adc="${c.adc}" data-field="delay_ns" type="number" step="0.125" value="${c.delay_ns}"></td><td><input data-adc="${c.adc}" data-field="phase_deg" type="number" min="-180" max="180" value="${c.phase_deg}"></td><td>${c.coarse_samples} 样本 / ${fmt(c.fine_ns,6)} ns</td></tr>`).join('');tableDirty=false}}
@@ -36,16 +46,79 @@ function draw(){if(!data)return;const label=`CH${target()} 相对 CH${reference(
 function showIntegrity(counters){
 const c=counters||{};
 if(c.integrity_schema>=2){
- const keys=['rx_missing_packets','missing_spectra','resync_events','alignment_discarded_packets','kernel_packet_drops','kernel_freeze_events','ring_drops','parse_errors','duplicates','gpu_errors'];
- const nonzero=keys.filter(k=>(c[k]||0)>0).length;
- $('errors').textContent=nonzero+'项异常指标';
- $('integritySummary').textContent='接收缺包 '+(c.rx_missing_packets||0)+' 包 · 缺谱 '+(c.missing_spectra||0)+' 帧 · 重对齐 '+(c.resync_events||0)+' 次';
- $('counterScope').textContent='本进程累计'+(c.process_started_unix_ms?' · 起于 '+new Date(Number(c.process_started_unix_ms)).toLocaleString():'')+'；各层计数分开查看';
+ const fields=[['rx_missing_packets','接收缺包','包'],['missing_spectra','缺谱','帧'],['resync_events','重对齐','次'],['alignment_discarded_packets','对齐丢弃','包'],['kernel_packet_drops','内核丢包','包'],['kernel_freeze_events','内核缓冲耗尽','次'],['ring_drops','用户环丢包','包'],['parse_errors','解析错误','次'],['duplicates','重复包','包'],['gpu_errors','GPU错误','次']];
+ const nonzero=fields.filter(([k])=>(c[k]||0)>0).length;
+ $('errors').textContent=nonzero+'项累计异常指标';
+ $('integritySummary').textContent=fields.filter(([k],i)=>i<3||(c[k]||0)>0).map(([k,name,unit])=>name+' '+(c[k]||0)+' '+unit).join(' · ');
+ $('counterScope').textContent='本进程累计'+(c.process_started_unix_ms?' · 起于 '+new Date(Number(c.process_started_unix_ms)).toLocaleString():'')+'；包含历史增量，录制结果按各自窗口判定';
 }else{
  const total=['parse_errors','kernel_drops','ring_drops','sequence_gaps','duplicates','gpu_errors'].reduce((n,k)=>n+(c[k]||0),0);
  $('errors').textContent=String(total);
  $('integritySummary').textContent='旧版综合gap '+(c.sequence_gaps||0)+'（混合计数，不能当作丢包数）';
  $('counterScope').textContent='旧版进程累计';
 }}
-async function poll(){if(polling)return;polling=true;try{status=await api('/api/status');rate=status.rate_hz||rate;center=status.center_hz||center;fillHardware(status.hardware);const counters=status.counters||{};const now=performance.now();if(previousPackets){const pps=((counters.packets_received||0)-previousPackets.count)*1000/(now-previousPackets.at);$('pps').textContent='包速率 '+fmt(pps/1e6,3)+' Mpps';}previousPackets={count:counters.packets_received||0,at:now};const age=status.age_ms;const fresh=status.valid_data!==false&&status.running&&age<700&&(counters.backlog_ms||0)<700&&!status.error;if(!fresh){$('verdict').textContent=status.state==='faulted'?'数据通路故障，不作合格判断':'数据已停止更新';$('verdict').className='negative';}$('connection').textContent=fresh?'实时数据正常':status.state||'等待';$('connection').className='badge '+(fresh?'ok':'bad');$('rate').textContent=(rate/1e6)+' MS/s';$('age').textContent='数据年龄 '+fmt(age,0)+' ms';$('coverage').textContent=fresh?'8路 / 28对':status.state==='faulted'?'计算故障':status.state==='starting'?'正在启动':status.state==='idle'?(leased()?'资格队列准备中':'观察未启动'):'等待新谱帧';$('gpu').textContent='GPU '+fmt((counters.gpu_batch_us||0)/1000,2)+' ms · 积压 '+fmt(counters.backlog_ms||0,1)+' ms';showIntegrity(counters);$('model').textContent=status.model?.correction_id||'—';$('applied').textContent=status.hardware?.correction_id===status.model?.correction_id?'硬件与GPU模型一致':'等待硬件 / GPU一致';const rec=status.recording||{};$('recordState').textContent=({idle:'未录制',armed:'等待数据边界',recording:'录制中',draining:'正在封口',completed:'记录完成',failed:'记录失败'})[rec.state]||rec.state||'未录制';$('recordState').className='badge '+(rec.state==='failed'?'bad':'');$('recordPath').textContent=rec.directory?rec.directory+(rec.error?' · '+rec.error:''):'按实验保存全部100 ms产品及1 s合并结果。';$('details').textContent=JSON.stringify(status,null,2);buttons();if(status?.control_mode==='managed')notice('由 Center-HUB 托管；此页面仅监控，控制操作请返回 Hub。');else if(leased())notice('自动资格队列：'+(status.qualification.current||'准备中')+' · 调参已锁定');if(status.error)notice(status.error,true);if(rec.id&&['completed','failed'].includes(rec.state)){$('recordPath').replaceChildren(document.createTextNode((rec.directory||'')+' · '));for(const [ext,label]of [['json','导出本次JSON'],['csv','导出本次CSV'],['comparison','CSV对比']]){const a=document.createElement('a');a.href='/api/experiments/'+encodeURIComponent(rec.id)+(ext==='comparison'?'/comparison.csv':'/export.'+ext);a.textContent=label;a.download='';$('recordPath').append(a,document.createTextNode(' '));}}if(status.running){data=await api('/api/live?'+query());$('validCount').textContent='有效谱数 '+(data.latest?.[0]?.measurement?.n_valid??'—');draw()}}catch(e){$('connection').textContent='连接或数据异常';$('connection').className='badge bad';$('verdict').textContent='没有实时合格结论';notice(e.message,true)}finally{polling=false}}
-setInterval(poll,250);poll();
+function clearLive(message){
+ data=null;
+ for(const id of ['matrix','phasePlot','phasor','spectrum'])$(id).replaceChildren(document.createTextNode(message));
+ for(const id of ['theory','measured','error','power'])$(id).textContent='—';
+ $('coherence').textContent='相干幅度 —';$('validCount').textContent='有效谱数 —';
+ $('baselineInfo').textContent='当前没有有效实时数据；历史基线不用于当前合格判断。';
+ for(let i=0;i<8;i++){$('p'+i).textContent='无有效实时数据';$('s'+i).textContent='SNR —'}
+}
+function exportAvailability(available){for(const a of document.querySelectorAll('.record-controls a'))a.setAttribute('aria-disabled',String(!available))}
+for(const a of document.querySelectorAll('.record-controls a'))a.addEventListener('click',e=>{if(a.getAttribute('aria-disabled')==='true')e.preventDefault()});
+function offline(s){
+ previousPackets=null;clearLive('无有效实时数据');buttons();exportAvailability(false);
+ const stopped=s.state==='backend_stopped',message=s.backend?.message||s.error||'X-engine控制接口暂不可用';
+ $('connection').textContent=stopped?'X-engine已停止':'X-engine不可用';$('connection').className='badge '+(stopped?'':'bad');
+ $('coverage').textContent=stopped?'未接收 / 未计算':'运行状态未确认';$('age').textContent='数据年龄 —';$('pps').textContent='包速率 —';
+ $('gpu').textContent='GPU状态不可用';$('errors').textContent='—';$('integritySummary').textContent='当前接收计数不可用';$('counterScope').textContent='不使用历史进程计数代替当前状态';
+ $('model').textContent='—';$('applied').textContent='未确认硬件 / GPU模型';$('recordState').textContent='录制状态不可用';$('recordPath').textContent='服务停止期间不能录制或导出；已有记录保留。';
+ $('actualTarget').textContent='硬件实际值未读取；当前仅显示服务状态。';$('channelTable').replaceChildren();lastReadModel=null;
+ $('verdict').textContent='没有实时合格结论';$('verdict').className='negative';
+ $('backendInfo').hidden=false;$('backendMessage').textContent=message;
+ const names={inactive:'已停止',active:'运行中',failed:'失败',activating:'正在启动',deactivating:'正在停止'};
+ const services=s.backend?.services||{};
+ $('serviceStatus').textContent='面板运行正常 · X-engine：'+(names[services.xengine?.ActiveState]||'未知')+' · TIME接收：'+(names[services.time_receiver?.ActiveState]||'未知');
+ const history=s.historical_failure;$('historicalFailure').hidden=!history;
+ if(history){const at=history.recorded_at_unix_ms?new Date(Number(history.recorded_at_unix_ms)).toLocaleString():'时间未知';$('historicalFailureTitle').textContent='历史故障记录（非当前故障） · '+at;$('historicalFailureBody').textContent=JSON.stringify(history.details,null,2)}
+ $('details').textContent=JSON.stringify(s,null,2);notice(message,!stopped);
+}
+async function poll(){
+ if(polling)return;polling=true;
+ try{
+  status=await api('/api/status');managedWorkspace();
+  if(status.backend?.available===false){offline(status);return}
+  $('backendInfo').hidden=true;$('historicalFailure').hidden=true;exportAvailability(true);
+  rate=status.rate_hz||rate;center=status.center_hz||center;fillHardware(status.hardware);
+  const counters=status.counters||{},now=performance.now();
+  if(previousPackets){const pps=((counters.packets_received||0)-previousPackets.count)*1000/(now-previousPackets.at);$('pps').textContent='包速率 '+fmt(pps/1e6,3)+' Mpps'}
+  previousPackets={count:counters.packets_received||0,at:now};
+  const age=status.age_ms,fresh=status.valid_data!==false&&status.running&&age<700&&(counters.backlog_ms||0)<700&&!status.error;
+  if(!fresh){clearLive('数据已停止更新');$('verdict').textContent=status.state==='faulted'?'数据通路故障，不作合格判断':'数据已停止更新';$('verdict').className='negative'}
+  $('connection').textContent=fresh?'实时数据正常':status.state==='idle'?'观察未启动':status.state||'等待';$('connection').className='badge '+(fresh?'ok':'bad');
+  $('rate').textContent=(rate/1e6)+' MS/s';$('age').textContent='数据年龄 '+fmt(age,0)+' ms';
+  $('coverage').textContent=fresh?'8路 / 28对':status.state==='faulted'?'计算故障':status.state==='starting'?'正在启动':status.state==='idle'?(leased()?'等待Hub启动观测':'观察未启动'):'等待新谱帧';
+  $('gpu').textContent='GPU '+fmt((counters.gpu_batch_us||0)/1000,2)+' ms · 积压 '+fmt(counters.backlog_ms||0,1)+' ms';
+  showIntegrity(counters);$('model').textContent=status.model?.correction_id||'—';
+  $('applied').textContent=status.model?.correction_id!=null&&status.hardware?.correction_id===status.model.correction_id?'硬件与GPU模型一致':'等待硬件 / GPU一致';
+  const rec=status.recording||{};
+  $('recordState').textContent=({idle:'未录制',armed:'等待数据边界',recording:'录制中',draining:'正在封口',completed:'记录完成',failed:'记录失败'})[rec.state]||rec.state||'未录制';
+  $('recordState').className='badge '+(rec.state==='failed'?'bad':'');$('recordPath').textContent=rec.directory?rec.directory+` · ${rec.dump_ms||100} ms积分（模型边界分段）及1 s汇总`+(rec.error?' · '+rec.error:''):'按实验保存全部频点的整数积累及1 s合并结果。';
+  $('details').textContent=JSON.stringify(status,null,2);buttons();
+  if(status.control_mode==='managed')notice('由 Center-HUB 托管；此页面仅监控，控制操作请返回 Hub。');
+  else if(leased())notice('自动资格队列：'+(status.qualification.current||'准备中')+' · 调参已锁定');
+  else notice('这里显示真实相关结果；快捷键只填写参数，应用才写硬件。');
+  if(status.error)notice(status.error,true);
+  if(rec.id&&['completed','failed'].includes(rec.state)){
+   $('recordPath').replaceChildren(document.createTextNode((rec.directory||'')+' · '));
+   for(const [ext,label]of [['json','导出本次JSON'],['csv','导出本次CSV'],['comparison','CSV对比']]){const a=document.createElement('a');a.href='/api/experiments/'+encodeURIComponent(rec.id)+(ext==='comparison'?'/comparison.csv':'/export.'+ext);a.textContent=label;a.download='';$('recordPath').append(a,document.createTextNode(' '))}
+  }
+  if(fresh){data=await api('/api/live?'+query());if(data.ready===false){clearLive('数据已停止更新');$('verdict').textContent='数据已停止更新';$('verdict').className='negative'}else{$('validCount').textContent='有效谱数 '+(data.latest?.[0]?.measurement?.n_valid??'—');draw()}}
+ }catch(e){
+  status=null;previousPackets=null;clearLive('无法取得实时数据');buttons();exportAvailability(false);
+  $('connection').textContent='运行状态暂不可用';$('connection').className='badge bad';$('verdict').textContent='没有实时合格结论';$('verdict').className='negative';
+  notice('暂时无法读取运行状态，请稍后重试或查看Center-HUB。',true);$('details').textContent=JSON.stringify({state:'monitor_request_failed',technical_error:e.message},null,2);
+ }finally{polling=false}
+}
+buttons();exportAvailability(false);setInterval(poll,250);poll();

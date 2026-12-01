@@ -2,6 +2,7 @@ pub mod assembler;
 pub mod correlator;
 pub mod pipeline;
 pub mod current;
+pub mod node;
 
 use serde::{Deserialize, Serialize};
 

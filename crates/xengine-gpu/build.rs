@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=XENGINE_CUDA_ARCHITECTURES");
     println!("cargo:rerun-if-changed=../../cuda/CMakeLists.txt");
     println!("cargo:rerun-if-changed=../../cuda/include/xengine_cuda.h");
     println!("cargo:rerun-if-changed=../../cuda/src/xengine_cuda.cu");

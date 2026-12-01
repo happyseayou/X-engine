@@ -12,4 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 xengine-core = { path = "../xengine-core" }
+xengine-protocol = { path = "../xengine-protocol" }
 
+
+ndarray = "0.15.6"
+xengine-config = { path = "../xengine-config" }

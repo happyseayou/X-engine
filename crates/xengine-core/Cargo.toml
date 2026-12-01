@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
 crossbeam-channel.workspace = true
 num-complex.workspace = true
 serde.workspace = true

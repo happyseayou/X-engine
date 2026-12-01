@@ -1,3 +1,4 @@
+pub mod node;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -548,8 +549,10 @@ impl ObservationConfig {
 
 impl StreamConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.protocol_version != VERSION {
-            bail!("Stage 32 requires T510 protocol_version {VERSION}");
+        // Historical configurations remain readable; v6 needs the explicit
+        // independent-session/node contract, not this legacy schema.
+        if !matches!(self.protocol_version, 3..=5) {
+            bail!("legacy stream configuration supports SPEC v3-v5; v6 requires a node contract");
         }
         if self.nchan != NCHAN
             || self.block_count != BLOCK_COUNT

@@ -1,11 +1,13 @@
-# 单音科学观测执行：当前状态
+# 独立虚拟源与干涉仪控制台：收尾准备
 
-2026-11-11：候选已收敛为单音受管合同，拒绝宽带源；支持core38/v4固定桥接及core39/v5批准连续计划。旧候选保存为6208f8f，37b历史与人工缺口保留。
+2026-12-01：current为core `0x0001003a`、SPEC v6；固件SHA `7ef66a016641d4f9f3e02147f3956287dcb2870d5b3f79ac1032eff30c4c2bee`。Hub两块式控制台、独立DAC源及F／X生命周期已上线。本轮仅停止后处理、清理数据和整理记录，未改运行代码、固件，未执行Git提交。
 
-保留36项×4096bin整数相关、有效区间、分段合并、源身份、停止排空和独立复读。新增tone waveform合同核对，安装包纳入current-managed配置及实际启动模式。正式新科学资格仍待新固件；源频点／幅度／接线／epoch及校准绑定，不用单音通过冒充宽带资格。
+已通过：160／320生命周期、500 ms录制及整数复读；220 MHz五状态定量验证，最坏相位误差分别0.3235°／0.3594°，最低相干幅度>0.99997；320人工现象核验完成。控制恢复发布后，实板请求断连、120秒录制中控制代理暂停12秒及短测单文件封存通过。
 
-完整离线34/34 PASS。SPARK X／面板编译、current-managed包安装及GPU整数门禁通过：294912项零差异、吞吐达到≥1.2×320实时门槛；证据包内evidence/gpu.json及F仓库build/science-software-20261111T081918Z/state.json。core38固定闭环已进入真实数据与录制验证，新固件双采样率资格仍pending。
+本次320 MS/s、220 MHz、500 ms交互录制完成28800秒，封存和整数完整性复读PASS；观测窗口缺包、缺谱、解析、GPU和接收丢弃错误增量为0。该结论不等于所有频点／全部科学资格完成。F已停流、DAC关闭、X空闲，Hub及监控服务保留运行。
 
-规则与接口见docs/science-integration.md。原37b五步完整性复核PASS不等同本轮资格，证据保留于F仓库reports/evidence/science-integration/previous-integrity-queue.json。
+按用户指令取消观测后的单文件合并，父子队列终态为CANCELLED，观测PASS原记录保留。已删除179.73 GB未完成合并文件及28800个原分片（358.41 GB）；参数、事件、manifest、复读摘要与清理回执保留。原始全频相关数组已不存在，不能再从它们独立复算。
 
-受管X与Hub／F-core38固定闭环完整队列7/7自动PASS（F仓库build/science-software-20261111T081918Z/state.json及fixed-bridge-summary.json）：三次独立校准、基线、CH1 +90°／+1ns／归零均真实采集、封存与复读。最大相位误差0.428°、功率变化0.099dB、SNR≥51.98dB、相干幅度≥0.999992、稳定有效比例100%。本次范围仅320／220MHz固定接口与符号；core39原GUI队列停于插值乘法多用1个DSP，位宽修正已通过15,744复样本检查，待完整构建重跑、双速率连续单音资格与人工签核。旧900秒记录不计入本轮，无旧接收器回退。
+剩余：按[三组件收尾清单](/home/astrolab/demo-ant/reports/stages/science_01_closeout.md)整理交付身份、未提交变更及操作文档；直接持续写单个HDF5尚未实现。其他频点、宽带、真实UTC／天线和多板资格不计入本轮完成范围。
+
+证据：[观测与复读汇总](/home/astrolab/demo-ant/build/current-closeout-20261201-01/observation-review.json)、[清理回执](/home/astrolab/demo-ant/build/current-closeout-20261201-01/data-cleanup.json)、[运行状态](/home/astrolab/demo-ant/build/current-closeout-20261201-01/runtime-status.json)、[仓库盘点](/home/astrolab/demo-ant/build/current-closeout-20261201-01/repository-inventory.json)、[控制恢复合同](/home/astrolab/demo-ant/docs/CONTROL_RECOVERY.md)、[任务页](http://192.168.100.192:8090/)。已通过的原证明见收尾清单，失败日志保留原目录。

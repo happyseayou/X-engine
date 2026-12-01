@@ -44,6 +44,8 @@ int xengine_cuda_host_map(void *pointer, size_t bytes, void **device, char *erro
 int xengine_cuda_correlate_rings(void *context, const xengine_spec_ring *rings,
     uint32_t spectra, double *sum, uint64_t *count, char *error, size_t capacity);
 void xengine_cuda_destroy(void *context);
+int xengine_cuda_correlate_i64(void *context, const int16_t *iq, const uint8_t *valid,
+    uint32_t spectra, int64_t *sum, uint64_t *count, char *error, size_t capacity);
 
 int xengine_cuda_host_register(void *pointer, size_t bytes, char *error, size_t error_capacity);
 void xengine_cuda_host_unregister(void *pointer);

@@ -29,6 +29,6 @@ if mode=='managed':
 for f in (r/'build/current-evidence').iterdir():
  if f.is_file():shutil.copy2(f,p/'evidence'/f.name)
 files={str(f.relative_to(p)):hashlib.sha256(f.read_bytes()).hexdigest() for f in p.rglob('*') if f.is_file() and f.name!='release.json'}
-(p/'release.json').write_text(json.dumps({'product':'xengine-current','protocol_version':5,'supported_protocol_versions':[2,3,4,5],'control_mode':mode,'pfb_taps':8,'inputs':8,'bins':4096,'baseline_definition':'Xi*conj(Xj)','gpu_gate':json.loads((p/'evidence/gpu.json').read_text()),'files':files},indent=2)+'\n')
+(p/'release.json').write_text(json.dumps({'product':'xengine-current','protocol_version':6,'supported_protocol_versions':[2,3,4,5,6],'control_mode':mode,'pfb_taps':8,'inputs':8,'bins':4096,'baseline_definition':'Xi*conj(Xj)','gpu_gate':json.loads((p/'evidence/gpu.json').read_text()),'files':files},indent=2)+'\n')
 print('Current package ready:',p)
 PY

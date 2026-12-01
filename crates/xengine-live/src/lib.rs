@@ -4,6 +4,7 @@ mod integrity;
 mod managed;
 mod net;
 mod record;
+mod record_store;
 mod review;
 mod web;
 use anyhow::{anyhow, bail, Context, Result};
@@ -37,6 +38,20 @@ use xengine_xdp::{
     packet::udp_payload,
     packet_mmap::{PacketMmapOptions, PacketMmapRx},
 };
+
+fn validate_live_protocol(version: u16, approved: Option<u16>) -> Result<()> {
+    if let Some(expected) = approved {
+        if expected != version {
+            bail!("received SPEC v{version}, approved contract requires v{expected}");
+        }
+    }
+    match version {
+        4 | 5 => Ok(()),
+        6 if approved == Some(6) => Ok(()),
+        6 => bail!("SPEC v6 requires an approved independent observation contract"),
+        _ => bail!("SPEC v{version} is replay-only"),
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -175,7 +190,7 @@ impl Engine {
                     .operations
                     .values()
                     .any(|op| op.state == "pending"));
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             recorder: Recorder::new(config.data_root.join("measurements")),
             config,
             counters: Arc::new(Counters {
@@ -227,7 +242,11 @@ impl Engine {
                 .build()?,
             telemetry,
             metrics,
-        }))
+        });
+        if engine.config.control_mode == "managed" {
+            engine.save_managed()?;
+        }
+        Ok(engine)
     }
     pub(crate) fn event(&self, mut v: Value) {
         if self.config.control_mode == "managed" {
@@ -667,12 +686,7 @@ impl Engine {
                                 {
                                     bail!("board/sample-rate identity changed")
                                 };
-                                if expected_protocol.is_some_and(|p| p != h.version) {
-                                    bail!("packet protocol differs from approved contract")
-                                }
-                                if ![4, 5].contains(&h.version) {
-                                    bail!("legacy packet is replay-only")
-                                }
+                                validate_live_protocol(h.version, expected_protocol)?;
                                 received = true;
                                 engine.counters.packets.fetch_add(1, Ordering::Relaxed);
                                 engine.metrics.accepted_packets.inc();
@@ -1141,6 +1155,8 @@ fn processor(
                 flags
                     | if h.correction_flags == 0 {
                         128
+                    } else if h.version >= 6 && !h.independent.valid(h.sample0,h.source_epoch,h.source_model_id) {
+                        h.correction_flags | xengine_protocol::TIME_INVALID
                     } else if h.version >= 5 && h.sample0 >= h.model_valid_until_sample0 {
                         h.correction_flags | xengine_protocol::MODEL_EXPIRED
                     } else if h.version >= 5 && h.sample0 < h.model_reference_sample0 {
@@ -1530,6 +1546,51 @@ pub fn review(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+
+    #[test]
+    fn managed_v6_datagram_reaches_live_ring() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../xengine-protocol/tests/data/spec_v6_external.json"
+        ))
+        .unwrap();
+        let header_bytes: Vec<u8> = fixture["words_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|word| {
+                u64::from_str_radix(word.as_str().unwrap(), 16)
+                    .unwrap()
+                    .to_le_bytes()
+            })
+            .collect();
+        let mut datagram = header_bytes;
+        datagram.extend(vec![0x5a; xengine_protocol::PAYLOAD_BYTES]);
+        let (header, payload) = Header::validate_datagram(
+            &datagram,
+            xengine_protocol::SOURCE_BASE_PORT,
+            xengine_protocol::BASE_PORT,
+        )
+        .unwrap();
+        validate_live_protocol(header.version, Some(6)).unwrap();
+        assert!(header.correction_valid());
+        let ring = Ring::new(2).unwrap();
+        Reorder::default().push(header, payload, &ring, 4096).unwrap();
+        let received = ring.header(0).unwrap();
+        assert_eq!(received, header);
+        assert_eq!(received.independent.receive_session_id, (1 << 63) + 99);
+        assert_eq!(ring.len(), 1);
+        assert!(validate_live_protocol(6, Some(5)).is_err());
+        assert!(validate_live_protocol(6, None).is_err());
+        assert!(validate_live_protocol(5, Some(6)).is_err());
+        for version in [2, 3] {
+            assert!(validate_live_protocol(version, Some(version)).is_err());
+        }
+        for version in [4, 5] {
+            validate_live_protocol(version, None).unwrap();
+            validate_live_protocol(version, Some(version)).unwrap();
+        }
+    }
+
     #[test]
     fn packet_frame_and_kernel_event_units_remain_separate_in_api() {
         let c = Counters::default();

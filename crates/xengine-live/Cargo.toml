@@ -16,6 +16,7 @@ crossbeam-channel.workspace = true
 hdf5.workspace = true
 hex.workspace = true
 libc.workspace = true
+ndarray = "0.15.6"
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true

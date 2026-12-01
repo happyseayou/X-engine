@@ -10,3 +10,5 @@ serde.workspace = true
 serde_yaml.workspace = true
 xengine-protocol = { path = "../xengine-protocol" }
 http.workspace = true
+
+serde_json.workspace = true

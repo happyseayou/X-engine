@@ -18,6 +18,9 @@ pub fn correlation_count(inputs: usize) -> usize {
 mod ffi {
     use std::ffi::{c_char, c_void};
     extern "C" {
+        pub fn xengine_cuda_correlate_i64(context: *mut c_void, iq: *const i16,
+            valid: *const u8, spectra: u32, sum: *mut i64, count: *mut u64,
+            error: *mut c_char, capacity: usize) -> i32;
         pub fn xengine_cuda_correlate(
             iq: *const i16,
             input_valid: *const u8,
@@ -196,6 +199,25 @@ pub struct GpuCorrelator {
 unsafe impl Send for GpuCorrelator {}
 
 impl GpuCorrelator {
+    /// Exact node products for any input map, with per-block validity. The
+    /// output is integer throughout CUDA, transfer, accumulation and storage.
+    pub fn correlate_i64(&mut self, iq: &[i16], valid: &[u8], spectra: usize)
+        -> Result<(Vec<i64>, Vec<u64>), GpuError> {
+        validate_shapes(iq, valid, None, spectra, self.channels, self.inputs)?;
+        if spectra > self.max_spectra || spectra > u32::MAX as usize {
+            return Err(GpuError::Shape("integer batch exceeds capacity".into()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let cells=self.channels*correlation_count(self.inputs);
+            let mut sum=vec![0i64;cells*2];let mut count=vec![0u64;cells];let mut error=[0u8;512];
+            let code=unsafe {ffi::xengine_cuda_correlate_i64(self.context.as_ptr(),iq.as_ptr(),valid.as_ptr(),spectra as u32,sum.as_mut_ptr(),count.as_mut_ptr(),error.as_mut_ptr().cast(),error.len())};
+            if code!=0 {return Err(GpuError::Cuda{code,message:error_message(&error)});}
+            Ok((sum,count))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {Err(GpuError::Disabled)}
+    }
     pub fn new(max_spectra: usize, channels: usize, inputs: usize) -> Result<Self, GpuError> {
         if max_spectra == 0 || channels == 0 || !(2..=256).contains(&inputs) {
             return Err(GpuError::Shape(
@@ -520,6 +542,21 @@ pub fn correlate(
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_i64_matches_independent_oracle_for_32_inputs_and_full_scale() {
+        let (times,channels,inputs)=(17,256,32);
+        let mut iq=vec![0i16;times*channels*inputs*2];
+        for (i,value) in iq.iter_mut().enumerate() {*value=match i%7 {0=>i16::MIN,1=>i16::MAX,_=>(i as u16).wrapping_mul(53) as i16};}
+        let valid:Vec<_>=(0..times*inputs).map(|i|u8::from(i%11!=0)).collect();
+        let reference=xengine_core::node::correlate_exact(&iq,&valid,times,channels,inputs).unwrap();
+        let mut gpu=GpuCorrelator::new(times,channels,inputs).unwrap();
+        assert_eq!(gpu.correlate_i64(&iq,&valid,times).unwrap(),reference);
+        // The reused allocation must not carry any sum/count into the next batch.
+        let empty=vec![0u8;times*inputs];
+        let (sum,count)=gpu.correlate_i64(&iq,&empty,times).unwrap();
+        assert!(sum.iter().all(|&n|n==0));assert!(count.iter().all(|&n|n==0));
+    }
 
     #[test]
     fn cuda_small_known_visibility() {

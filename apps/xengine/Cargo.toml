@@ -25,3 +25,4 @@ xengine-mpi = { path = "../../crates/xengine-mpi" }
 xengine-protocol = { path = "../../crates/xengine-protocol" }
 xengine-xdp = { path = "../../crates/xengine-xdp" }
 xengine-live = { path = "../../crates/xengine-live" }
+xengine-output = { path = "../../crates/xengine-output" }

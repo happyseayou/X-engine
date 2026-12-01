@@ -11,9 +11,10 @@ __device__ void baseline_pair(uint32_t k, uint32_t n, uint32_t &i, uint32_t &j) 
     j = i + k;
 }
 
+template <typename Output>
 __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float *phasors,
                             uint32_t spectra, uint32_t channels, uint32_t inputs,
-                            bool packed_board_major, double *out, uint64_t *counts) {
+                            bool packed_board_major, Output *out, uint64_t *counts) {
     const uint32_t ncorr = inputs * (inputs + 1) / 2;
     const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= channels * ncorr) return;
@@ -37,8 +38,8 @@ __global__ void cmac_kernel(const int16_t *iq, const uint8_t *valid, const float
         sum_i += ai * br - ar * bi;
         ++count;
     }
-    out[(size_t)cell * 2] = (double)sum_r;
-    out[(size_t)cell * 2 + 1] = (double)sum_i;
+    out[(size_t)cell * 2] = static_cast<Output>(sum_r);
+    out[(size_t)cell * 2 + 1] = static_cast<Output>(sum_i);
     counts[cell] = count;
 }
 
@@ -299,6 +300,27 @@ extern "C" int xengine_cuda_correlate_persistent(void *opaque, const int16_t *iq
     RUN_TRY(cudaMemcpyAsync(valid_count, ctx->counts, ctx->cells * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream));
     RUN_TRY(cudaStreamSynchronize(ctx->stream));
 #undef RUN_TRY
+    return 0;
+}
+
+// Node products stay int64 on both sides of PCIe. Reuse the persistent context's
+// 8-byte output allocation; no float intermediary or GPU geometric rotation.
+extern "C" int xengine_cuda_correlate_i64(void *opaque,const int16_t *iq,const uint8_t *valid,
+    uint32_t spectra,int64_t *sum,uint64_t *count,char *error,size_t capacity) {
+    Context *ctx=static_cast<Context *>(opaque);
+    if(!ctx || !iq || !valid || !sum || !count || !spectra || spectra>ctx->max_spectra) return -1;
+    // 2^31 is the worst per-spectrum IQ16 product; UINT32_MAX samples still fit int64.
+    cudaError_t rc;
+#define I64_TRY(call) do {rc=(call);if(rc!=cudaSuccess)return fail(rc,error,capacity,#call);} while(0)
+    I64_TRY(cudaMemcpyAsync(ctx->iq,iq,(size_t)spectra*ctx->channels*ctx->inputs*2*sizeof(int16_t),cudaMemcpyHostToDevice,ctx->stream));
+    I64_TRY(cudaMemcpyAsync(ctx->valid,valid,(size_t)spectra*ctx->inputs,cudaMemcpyHostToDevice,ctx->stream));
+    auto *out=reinterpret_cast<int64_t *>(ctx->visibility);
+    cmac_kernel<int64_t><<<(ctx->cells+255)/256,256,0,ctx->stream>>>(ctx->iq,ctx->valid,nullptr,spectra,ctx->channels,ctx->inputs,false,out,ctx->counts);
+    I64_TRY(cudaGetLastError());
+    I64_TRY(cudaMemcpyAsync(sum,out,ctx->cells*2*sizeof(int64_t),cudaMemcpyDeviceToHost,ctx->stream));
+    I64_TRY(cudaMemcpyAsync(count,ctx->counts,ctx->cells*sizeof(uint64_t),cudaMemcpyDeviceToHost,ctx->stream));
+    I64_TRY(cudaStreamSynchronize(ctx->stream));
+#undef I64_TRY
     return 0;
 }
 

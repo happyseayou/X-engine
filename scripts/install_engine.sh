@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Hub maintenance must already own the board and have stopped the receiver.
+# Replace only the current engine; leave the independent panel available.
+set -euo pipefail
+binary="${1:?usage: install_engine.sh BINARY EXPECTED_SHA256 GPU_GATE EVIDENCE_DIRECTORY}"
+expected="${2:?expected SHA256 required}"
+gpu="${3:?GPU gate required}"
+evidence="${4:?evidence directory required}"
+current=/opt/xengine/current
+test -d "$current"
+test ! -L "$current"
+test "$(systemctl show xengine.service --property=ActiveState --value)" = inactive
+test "$(systemctl show xengine.service --property=MainPID --value)" = 0
+test "$(systemctl show t510-time-rx.service --property=ActiveState --value)" = inactive
+test "$(sha256sum "$binary" | cut -d ' ' -f 1)" = "$expected"
+python3 - "$gpu" "$current" <<'PY'
+import hashlib,json,pathlib,sys
+assert json.loads(pathlib.Path(sys.argv[1]).read_text())['status']=='PASS'
+p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
+assert m['control_mode']=='managed' and m['protocol_version']==5
+for name,sha in m['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==sha,name
+PY
+mkdir -p "$evidence"
+test ! -e "$evidence/install-complete.json"
+cp "$current/release.json" "$evidence/release-before.json"
+sha256sum "$current/bin/xengine-monitor" > "$evidence/monitor-before.sha256"
+published=0
+failed() {
+  status=$?
+  trap - ERR
+  if [[ "$published" == 1 ]]; then sudo -n systemctl stop xengine.service || true; fi
+  echo 'Current engine update failed; evidence retained, no fallback.' >&2
+  exit "$status"
+}
+trap failed ERR
+published=1
+sudo -n install -m 0755 "$binary" "$current/bin/.xengine.next"
+sudo -n mv "$current/bin/.xengine.next" "$current/bin/xengine"
+sudo -n python3 - "$current" "$expected" "$gpu" <<'PY'
+import datetime,hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
+assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
+path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
+m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+ 'sha256':sha,'scope':'science-control-and-evidence','baseline_schema':'xengine.fixed_baseline.v1',
+ 'completed_operations_by_id':True,
+ 'managed_operation_storage':'immutable_disk_receipts',
+ 'managed_operation_hot_limit':128,
+ 'managed_operation_legacy_migration':True,
+ 'json_f64_roundtrip':True,
+ 'recording_plan_scope':'active_writer_only; managed observation history remains immutable',
+ 'writer_lifetime':'until_file_sealing_finishes',
+ 'recording_dump_ms':[100,500],'recording_max_seconds':28800,
+ 'tracking_plan_max_segments':16384,'status_tracking_window':128,
+ 'gpu_gate':json.loads(pathlib.Path(sys.argv[3]).read_text())}
+temporary=p/'.release.next';temporary.write_text(json.dumps(m,indent=2)+'\n');temporary.replace(path)
+PY
+sha256sum --check "$evidence/monitor-before.sha256"
+test "$(systemctl show xengine.service --property=ActiveState --value)" = inactive
+python3 - "$evidence" "$expected" <<'PY'
+import json,pathlib,sys
+(pathlib.Path(sys.argv[1])/'install-complete.json').write_text(json.dumps({
+ 'status':'PASS','engine_sha256':sys.argv[2],'panel_unchanged':True,
+ 'receiver_started':False,'hardware_writes':False},indent=2)+'\n')
+PY
+trap - ERR
+echo 'PASS current engine installed; Hub retains restart and observation control'

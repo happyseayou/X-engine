@@ -2577,6 +2577,7 @@ dependencies = [
  "xengine-gpu",
  "xengine-live",
  "xengine-mpi",
+ "xengine-output",
  "xengine-protocol",
  "xengine-xdp",
 ]
@@ -2588,6 +2589,7 @@ dependencies = [
  "anyhow",
  "http",
  "serde",
+ "serde_json",
  "serde_yaml",
  "xengine-protocol",
 ]
@@ -2628,9 +2630,11 @@ dependencies = [
 name = "xengine-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "crossbeam-channel",
  "num-complex",
  "serde",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.18",
  "xengine-config",
@@ -2666,6 +2670,7 @@ dependencies = [
  "hdf5-metno",
  "hex",
  "libc",
+ "ndarray",
  "parking_lot",
  "reqwest",
  "serde",
@@ -2734,10 +2739,13 @@ dependencies = [
  "anyhow",
  "hdf5-metno",
  "hex",
+ "ndarray",
  "serde",
  "serde_json",
  "sha2",
+ "xengine-config",
  "xengine-core",
+ "xengine-protocol",
 ]
 
 [[package]]

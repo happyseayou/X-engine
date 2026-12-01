@@ -17,6 +17,7 @@ pub fn header_bytes(version: u16) -> Option<usize> {
         2 | 3 => Some(128),
         4 => Some(160),
         5 => Some(192),
+        6 => Some(256),
         _ => None,
     }
 }
@@ -93,6 +94,33 @@ pub fn stage32_product_status_flags(spec_sample_rate_hz: u32) -> Option<u32> {
     }
 }
 
+/// v6 sideband. Quality low 32 bits are source flags; high 32 bits:
+/// bit0 TAI-valid, bit1 simulated, bit2 relative (exclusive), bit8 loopback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IndependentIdentity {
+    pub receive_session_id: u64,
+    pub time_mapping_id: u64,
+    pub time_anchor_sample0: u64,
+    pub time_anchor_tai_seconds: u64,
+    pub time_anchor_tai_fraction_ns: u64,
+    pub source_reference_sample0: u64,
+    pub source_valid_until_sample0: u64,
+    pub independent_quality: u64,
+}
+impl IndependentIdentity {
+    pub fn valid(&self, sample0:u64, source_epoch:u64, source_model_id:u64)->bool {
+        let flags=self.independent_quality>>32;
+        let source_flags=self.independent_quality as u32;
+        if self.receive_session_id==0 || self.time_mapping_id==0 || self.time_anchor_tai_fraction_ns>=1_000_000_000 ||
+           flags & !0x107 !=0 || ![1,2,4].contains(&(flags&7)) || (flags&1!=0 && self.time_anchor_tai_seconds==0) {return false}
+        if flags&0x100!=0 {
+            source_flags==1 && source_epoch!=0 && source_model_id!=0 && self.source_reference_sample0<=sample0 && sample0<self.source_valid_until_sample0
+        } else {
+            source_flags==0 && source_epoch==0 && source_model_id==0 && self.source_reference_sample0==0 && self.source_valid_until_sample0==0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamContract {
     pub version: u16,
@@ -159,6 +187,7 @@ pub struct T510SpecHeader {
     pub model_valid_until_sample0: u64,
     pub source_epoch: u64,
     pub source_model_id: u64,
+    pub independent: IndependentIdentity,
 }
 
 impl T510SpecHeader {
@@ -225,6 +254,7 @@ impl T510SpecHeader {
             model_valid_until_sample0: u64::MAX,
             source_epoch: 0,
             source_model_id: 0,
+            independent: IndependentIdentity::default(),
         })
     }
 
@@ -238,10 +268,12 @@ impl T510SpecHeader {
             model_valid_until_sample0: self.model_valid_until_sample0,
             source_epoch: self.source_epoch,
             source_model_id: self.source_model_id,
+            independent: self.independent,
         }
     }
     pub fn correction_valid(&self) -> bool {
-        self.correction_flags == CORRECTION_VALID
+        (self.version < 6 || self.independent.valid(self.sample0,self.source_epoch,self.source_model_id))
+            && self.correction_flags == CORRECTION_VALID
             && (self.version < 5
                 || (self.sample0 >= self.model_reference_sample0
                     && self.sample0 < self.model_valid_until_sample0))
@@ -328,6 +360,14 @@ impl T510SpecHeader {
             self.model_valid_until_sample0,
             self.source_epoch,
             self.source_model_id,
+            self.independent.receive_session_id,
+            self.independent.time_mapping_id,
+            self.independent.time_anchor_sample0,
+            self.independent.time_anchor_tai_seconds,
+            self.independent.time_anchor_tai_fraction_ns,
+            self.independent.source_reference_sample0,
+            self.independent.source_valid_until_sample0,
+            self.independent.independent_quality,
         ];
         let mut out = vec![0u8; self.header_bytes()];
         for (index, word) in words.into_iter().take(self.header_bytes() / 8).enumerate() {
@@ -348,7 +388,7 @@ impl T510SpecHeader {
         if bytes.len() < size {
             return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
-        let mut words = [0u64; 24];
+        let mut words = [0u64; 32];
         for (index, chunk) in bytes[..size].chunks_exact(8).enumerate() {
             words[index] = u64::from_le_bytes(chunk.try_into().unwrap());
         }
@@ -434,14 +474,14 @@ impl T510SpecHeader {
         if epoch_mode > 2 {
             return Err(ProtocolError::Stage32Identity);
         }
-        if version >= 3
+        if version >= 3 && version < 6
             && epoch_mode == 2
             && (words[2] == 0 || words[12] == 0 || mts_result_id == 0 || signal_chain_tag == 0)
         {
             return Err(ProtocolError::Stage32Identity);
         }
         if sync & SYNC_ERROR != 0
-            || (version >= 3
+            || (version >= 3 && version < 6
                 && epoch_mode == 2
                 && sync & REQUIRED_STAGE32_SYNC != REQUIRED_STAGE32_SYNC)
         {
@@ -487,6 +527,16 @@ impl T510SpecHeader {
             model_valid_until_sample0: if version >= 5 { words[21] } else { u64::MAX },
             source_epoch: words[22],
             source_model_id: words[23],
+            independent: IndependentIdentity {
+                receive_session_id:words[24],
+                time_mapping_id:words[25],
+                time_anchor_sample0:words[26],
+                time_anchor_tai_seconds:words[27],
+                time_anchor_tai_fraction_ns:words[28],
+                source_reference_sample0:words[29],
+                source_valid_until_sample0:words[30],
+                independent_quality:words[31],
+            },
         })
     }
 
@@ -558,6 +608,7 @@ pub struct CorrectionIdentity {
     pub source_epoch: u64,
     #[serde(default)]
     pub source_model_id: u64,
+    #[serde(default)] pub independent: IndependentIdentity,
 }
 
 fn unbounded() -> u64 {
@@ -574,6 +625,7 @@ impl Default for CorrectionIdentity {
             model_valid_until_sample0: u64::MAX,
             source_epoch: 0,
             source_model_id: 0,
+            independent: IndependentIdentity::default(),
         }
     }
 }
@@ -771,5 +823,46 @@ mod tests {
         b.sync_status |= u64::from(SYNC_TIME_SEEN);
         assert_eq!(a.contract(), b.contract());
         T510SpecHeader::decode(&b.encode()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod independent_tests {
+    use super::*;
+    #[test]
+    fn external_v6_does_not_depend_on_dac_and_all_identity_words_round_trip() {
+        let mut h=T510SpecHeader::new_with_sample_rate(1,0,1,SPEC_SAMPLE_RATE_320_HZ).unwrap();
+        h.version=6;h.independent=IndependentIdentity { receive_session_id:(1<<63)+1,time_mapping_id:(1<<63)+9,independent_quality:4<<32,..Default::default() };
+        let encoded=h.encode();assert_eq!(encoded.len(),256);
+        let got=T510SpecHeader::decode(&encoded).unwrap();assert_eq!(got,h);assert!(got.correction_valid());
+        h.source_epoch=8;assert!(!h.correction_valid());
+        h.source_model_id=12;h.independent.independent_quality=(0x104<<32)|1;
+        h.independent.source_reference_sample0=h.sample0;h.independent.source_valid_until_sample0=h.sample0+4096;
+        assert!(h.correction_valid());
+        h.sample0+=4096;assert!(!h.correction_valid());
+        assert!(T510SpecHeader::decode(&encoded[..255]).is_err());
+    }
+    #[test]
+    fn v6_session_time_and_source_provenance_split_assembly_identity() {
+        let mut h=T510SpecHeader::new(1,0,0);h.version=6;
+        h.independent=IndependentIdentity {receive_session_id:1,time_mapping_id:2,independent_quality:4<<32,..Default::default()};
+        let original=h.correction_identity();h.independent.time_mapping_id+=1;
+        assert_ne!(original,h.correction_identity());
+        h.independent.time_mapping_id-=1;h.independent.receive_session_id+=1;
+        assert_ne!(original,h.correction_identity());
+        h.independent.independent_quality=3<<32;assert!(!h.correction_valid());
+        h.independent.independent_quality=1<<32;assert!(!h.correction_valid());
+    }
+}
+
+#[cfg(test)]
+mod independent_golden {
+    use super::*;
+    #[test]
+    fn decode_python_axis_fixture_with_nonzero_residue_and_large_identity() {
+        let v:serde_json::Value=serde_json::from_str(include_str!("../tests/data/spec_v6_external.json")).unwrap();
+        let bytes:Vec<u8>=v["words_hex"].as_array().unwrap().iter().flat_map(|s|u64::from_str_radix(s.as_str().unwrap(),16).unwrap().to_le_bytes()).collect();
+        let h=T510SpecHeader::decode(&bytes).unwrap();
+        assert_eq!(h.independent.receive_session_id,(1<<63)+99);assert_eq!(h.sample0,(1<<63)+12);assert!(h.correction_valid());assert_eq!(h.encode(),bytes);
     }
 }

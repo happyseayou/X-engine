@@ -1,3 +1,5 @@
+pub mod observation;
+pub mod node_pipeline;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

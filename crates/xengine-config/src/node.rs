@@ -1,0 +1,196 @@
+//! Processor-local contract. Hub owns assignments; this type never controls peers or F.
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub id: u32,
+    pub board_id: u16,
+    pub board_input: u8,
+    pub antenna: String,
+    pub polarization: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub node_id: String,
+    pub blocks: Vec<u16>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    pub board_id: u16,
+    pub protocol_version: u16,
+    pub core_version: String,
+    pub local_anchor_sample0: String,
+    pub common_anchor_sample0: String,
+    pub synchronization_id: String,
+    pub time_qualified: bool,
+    pub provenance: serde_json::Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contract {
+    pub contract_version: u32,
+    pub observation_id: String,
+    pub node_id: String,
+    pub instance_id: String,
+    pub owner_generation: String,
+    pub sample_rate_hz: u32,
+    pub center_hz: f64,
+    pub fft_length: u32,
+    pub dump_ms: u32,
+    pub start_sample0: String,
+    pub end_sample0: String,
+    pub time_kind: String,
+    pub inputs: Vec<Input>,
+    pub boards: Vec<Board>,
+    pub assignments: Vec<Assignment>,
+    pub science: serde_json::Value,
+}
+fn identifier(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        && v != "."
+        && v != ".."
+}
+pub fn decimal(v: &str) -> Result<u64> {
+    ensure!(
+        !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()),
+        "expected unsigned decimal string"
+    );
+    Ok(v.parse()?)
+}
+impl Contract {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.contract_version == 3, "unsupported node contract");
+        ensure!(
+            [&self.observation_id, &self.node_id, &self.instance_id]
+                .iter()
+                .all(|s| identifier(s)),
+            "invalid identity"
+        );
+        decimal(&self.owner_generation)?;
+        ensure!(
+            [160_000_000, 320_000_000].contains(&self.sample_rate_hz) && self.fft_length == 4096,
+            "unsupported F frequency contract"
+        );
+        ensure!(
+            self.center_hz.is_finite() && self.center_hz > 0.,
+            "RF center"
+        );
+        ensure!(
+            [100, 500, 1000].contains(&self.dump_ms),
+            "unsupported dump interval"
+        );
+        ensure!(
+            decimal(&self.end_sample0)? > decimal(&self.start_sample0)?,
+            "record time window"
+        );
+        ensure!(
+            ["relative", "simulated", "tai"].contains(&self.time_kind.as_str()),
+            "time kind"
+        );
+        ensure!(
+            !self.boards.is_empty() && self.boards.len() <= 32,
+            "board count outside format capability"
+        );
+        let mut boards = BTreeSet::new();
+        for b in &self.boards {
+            ensure!(boards.insert(b.board_id), "duplicate board");
+            ensure!(
+                matches!(
+                    (b.protocol_version, b.core_version.as_str()),
+                    (4, "0x00010038") | (5, "0x00010039") | (6, "0x0001003a")
+                ),
+                "protocol/core mismatch"
+            );
+            decimal(&b.local_anchor_sample0)?;
+            decimal(&b.common_anchor_sample0)?;
+            ensure!(
+                !b.synchronization_id.is_empty() && b.provenance.is_object(),
+                "missing board provenance"
+            );
+            if self.boards.len() > 1 {
+                ensure!(
+                    b.time_qualified && self.time_kind != "relative",
+                    "cross-board correlation requires qualified common time"
+                );
+            }
+        }
+        ensure!((2..=256).contains(&self.inputs.len()), "input count");
+        let mut physical = BTreeSet::new();
+        for (n, i) in self.inputs.iter().enumerate() {
+            ensure!(
+                i.id == n as u32
+                    && boards.contains(&i.board_id)
+                    && i.board_input < 8
+                    && !i.antenna.is_empty(),
+                "invalid input map"
+            );
+            ensure!(
+                physical.insert((i.board_id, i.board_input)),
+                "duplicate physical input"
+            );
+        }
+        ensure!(
+            self.boards
+                .iter()
+                .all(|b| self.inputs.iter().any(|i| i.board_id == b.board_id)),
+            "unused board"
+        );
+        let mut nodes = BTreeSet::new();
+        let mut blocks = BTreeSet::new();
+        for a in &self.assignments {
+            ensure!(
+                identifier(&a.node_id) && nodes.insert(&a.node_id) && !a.blocks.is_empty(),
+                "invalid node assignment"
+            );
+            for b in &a.blocks {
+                ensure!(
+                    *b < 16 && blocks.insert(*b),
+                    "duplicate/out-of-range frequency block"
+                );
+            }
+        }
+        ensure!(
+            blocks.len() == 16 && nodes.contains(&self.node_id),
+            "incomplete frequency assignment or unknown node"
+        );
+        ensure!(self.science.is_object(), "missing science provenance");
+        Ok(())
+    }
+    pub fn pairs(&self) -> Vec<[u32; 2]> {
+        (0..self.inputs.len() as u32)
+            .flat_map(|i| (i..self.inputs.len() as u32).map(move |j| [i, j]))
+            .collect()
+    }
+    pub fn bins(&self) -> Vec<u32> {
+        let mut bins: Vec<_> = self
+            .assignments
+            .iter()
+            .find(|a| a.node_id == self.node_id)
+            .expect("validate first")
+            .blocks
+            .iter()
+            .flat_map(|&b| (u32::from(b) * 256)..(u32::from(b) + 1) * 256)
+            .collect();
+        bins.sort_by_key(|&b| if b < 2048 { b as i32 } else { b as i32 - 4096 });
+        bins
+    }
+    pub fn normalize_sample0(&self, board: u16, local: u64) -> Result<u64> {
+        let b = self
+            .boards
+            .iter()
+            .find(|b| b.board_id == board)
+            .ok_or_else(|| anyhow::anyhow!("unapproved board"))?;
+        Ok(u64::try_from(
+            i128::from(local) - i128::from(decimal(&b.local_anchor_sample0)?)
+                + i128::from(decimal(&b.common_anchor_sample0)?),
+        )?)
+    }
+}
