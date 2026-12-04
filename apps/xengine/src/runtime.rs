@@ -857,7 +857,10 @@ impl LifecycleHooks for EngineHooks {
         let guard = self.running.lock();
         let running = guard.as_ref();
         RuntimeStatus {
-            engine_state:None, runtime_error:String::new(), accepted_packets:None,completed_integrations:None,
+            engine_state: None,
+            runtime_error: String::new(),
+            accepted_packets: None,
+            completed_integrations: None,
             logical_input_count: running.map_or(0, |state| state.logical_input_count as u32),
             owned_blocks: self
                 .node

@@ -182,8 +182,14 @@ impl XengineControl for ControlService {
             observation_id: state.observation_id.clone(),
             config_version: state.config_version.clone(),
             accepted_packets: runtime.accepted_packets.unwrap_or(state.accepted_packets),
-            completed_integrations: runtime.completed_integrations.unwrap_or(state.completed_integrations),
-            last_error: if runtime.runtime_error.is_empty(){state.last_error.clone()}else{runtime.runtime_error},
+            completed_integrations: runtime
+                .completed_integrations
+                .unwrap_or(state.completed_integrations),
+            last_error: if runtime.runtime_error.is_empty() {
+                state.last_error.clone()
+            } else {
+                runtime.runtime_error
+            },
             logical_input_count: runtime.logical_input_count,
             owned_blocks: runtime.owned_blocks,
             channels_per_block: runtime.channels_per_block,

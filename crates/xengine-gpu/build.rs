@@ -6,7 +6,10 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
         let dst = cmake::Config::new("../../cuda")
             .define("CMAKE_BUILD_TYPE", "Release")
-            .define("CMAKE_CUDA_ARCHITECTURES", std::env::var("XENGINE_CUDA_ARCHITECTURES").unwrap_or_else(|_| "native".into()))
+            .define(
+                "CMAKE_CUDA_ARCHITECTURES",
+                std::env::var("XENGINE_CUDA_ARCHITECTURES").unwrap_or_else(|_| "native".into()),
+            )
             .build();
         println!("cargo:rustc-link-search=native={}/lib", dst.display());
         println!("cargo:rustc-link-lib=static=xengine_cuda");

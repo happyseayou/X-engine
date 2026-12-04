@@ -2,9 +2,9 @@
 //! timestamps are evidence, never an implicit grant to execute an unknown model.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use xengine_config::node::{decimal, Contract};
 use xengine_protocol::T510SpecHeader as Header;
-use std::collections::HashMap;
 
 /// Numeric admission data compiled when an approved model history changes.
 /// Wire contracts retain decimal strings; the packet path never scans or
@@ -28,47 +28,122 @@ impl PacketApprovals {
         validate_all(c, approvals)?;
         let mut boards = HashMap::new();
         for a in approvals {
-            let board = c.boards.iter().find(|b| b.board_id == a.board_id).context("board")?;
+            let board = c
+                .boards
+                .iter()
+                .find(|b| b.board_id == a.board_id)
+                .context("board")?;
             let mut segments = HashMap::new();
             for s in &a.segments {
-                segments.insert(decimal(&s.segment_id)?, (decimal(&s.revision_id)?, decimal(&s.reference_sample0)?, decimal(&s.valid_until_sample0)?));
+                segments.insert(
+                    decimal(&s.segment_id)?,
+                    (
+                        decimal(&s.revision_id)?,
+                        decimal(&s.reference_sample0)?,
+                        decimal(&s.valid_until_sample0)?,
+                    ),
+                );
             }
             let source = if let Some(s) = &a.source {
                 let mut intervals = HashMap::new();
                 for v in &s.intervals {
-                    intervals.insert(decimal(&v.model_id)?, (decimal(&v.reference_sample0)?, decimal(&v.valid_until_sample0)?));
+                    intervals.insert(
+                        decimal(&v.model_id)?,
+                        (
+                            decimal(&v.reference_sample0)?,
+                            decimal(&v.valid_until_sample0)?,
+                        ),
+                    );
                 }
                 Some((decimal(&s.source_epoch)?, intervals))
-            } else { None };
-            boards.insert(a.board_id, PacketApproval {
-                version: board.protocol_version, rate: c.sample_rate_hz,
-                binding: [decimal(&a.receive_session_id)?, decimal(&a.time_mapping_id)?, decimal(&a.time_anchor_sample0)?, decimal(&a.time_anchor_tai_seconds)?, decimal(&a.time_anchor_tai_fraction_ns)?, u64::from(a.time_quality) | if source.is_some() { 0x100 } else { 0 }],
-                configuration_crc32: a.configuration_crc32, scale_id: a.scale_id,
-                scale_mode: a.scale_mode, fft_shift: a.fft_shift, segments, source,
-            });
+            } else {
+                None
+            };
+            boards.insert(
+                a.board_id,
+                PacketApproval {
+                    version: board.protocol_version,
+                    rate: c.sample_rate_hz,
+                    binding: [
+                        decimal(&a.receive_session_id)?,
+                        decimal(&a.time_mapping_id)?,
+                        decimal(&a.time_anchor_sample0)?,
+                        decimal(&a.time_anchor_tai_seconds)?,
+                        decimal(&a.time_anchor_tai_fraction_ns)?,
+                        u64::from(a.time_quality) | if source.is_some() { 0x100 } else { 0 },
+                    ],
+                    configuration_crc32: a.configuration_crc32,
+                    scale_id: a.scale_id,
+                    scale_mode: a.scale_mode,
+                    fft_shift: a.fft_shift,
+                    segments,
+                    source,
+                },
+            );
         }
         Ok(Self { boards })
     }
     pub fn validate_packet(&self, h: &Header) -> Result<()> {
         let a = self.boards.get(&h.board_id).context("unapproved board")?;
-        ensure!(h.version == a.version && h.spec_sample_rate_hz == a.rate, "packet format/rate disagrees with contract");
+        ensure!(
+            h.version == a.version && h.spec_sample_rate_hz == a.rate,
+            "packet format/rate disagrees with contract"
+        );
         let i = h.independent;
-        ensure!(h.version == 6 && h.configuration_crc32 == a.configuration_crc32
-            && h.scale_id == a.scale_id && h.scale_mode == a.scale_mode && h.fft_shift == a.fft_shift
-            && [i.receive_session_id, i.time_mapping_id, i.time_anchor_sample0,
-                i.time_anchor_tai_seconds, i.time_anchor_tai_fraction_ns, i.independent_quality >> 32] == a.binding,
-            "unapproved execution identity");
-        let &(revision, start, end) = a.segments.get(&h.correction_id).context("unapproved receiver segment")?;
-        ensure!(h.model_tag == revision && h.model_reference_sample0 == start && h.model_valid_until_sample0 == end
-            && h.sample0 >= start && h.sample0 < end
-            && (!h.correction_valid() || (h.effective_sample0 >= start && h.effective_sample0 < end && h.sample0 >= h.effective_sample0)),
-            "unapproved receiver execution bounds");
+        ensure!(
+            h.version == 6
+                && h.configuration_crc32 == a.configuration_crc32
+                && h.scale_id == a.scale_id
+                && h.scale_mode == a.scale_mode
+                && h.fft_shift == a.fft_shift
+                && [
+                    i.receive_session_id,
+                    i.time_mapping_id,
+                    i.time_anchor_sample0,
+                    i.time_anchor_tai_seconds,
+                    i.time_anchor_tai_fraction_ns,
+                    i.independent_quality >> 32
+                ] == a.binding,
+            "unapproved execution identity"
+        );
+        let &(revision, start, end) = a
+            .segments
+            .get(&h.correction_id)
+            .context("unapproved receiver segment")?;
+        ensure!(
+            h.model_tag == revision
+                && h.model_reference_sample0 == start
+                && h.model_valid_until_sample0 == end
+                && h.sample0 >= start
+                && h.sample0 < end
+                && (!h.correction_valid()
+                    || (h.effective_sample0 >= start
+                        && h.effective_sample0 < end
+                        && h.sample0 >= h.effective_sample0)),
+            "unapproved receiver execution bounds"
+        );
         match &a.source {
             Some((epoch, intervals)) => {
-                let &(start, end) = intervals.get(&h.source_model_id).context("unapproved source segment")?;
-                ensure!(h.source_epoch == *epoch && i.source_reference_sample0 == start && i.source_valid_until_sample0 == end && h.sample0 >= start && h.sample0 < end, "unapproved source execution bounds");
+                let &(start, end) = intervals
+                    .get(&h.source_model_id)
+                    .context("unapproved source segment")?;
+                ensure!(
+                    h.source_epoch == *epoch
+                        && i.source_reference_sample0 == start
+                        && i.source_valid_until_sample0 == end
+                        && h.sample0 >= start
+                        && h.sample0 < end,
+                    "unapproved source execution bounds"
+                );
             }
-            None => ensure!(h.source_epoch == 0 && h.source_model_id == 0 && i.source_reference_sample0 == 0 && i.source_valid_until_sample0 == 0 && i.independent_quality as u32 == 0, "external input has source identity"),
+            None => ensure!(
+                h.source_epoch == 0
+                    && h.source_model_id == 0
+                    && i.source_reference_sample0 == 0
+                    && i.source_valid_until_sample0 == 0
+                    && i.independent_quality as u32 == 0,
+                "external input has source identity"
+            ),
         }
         Ok(())
     }

@@ -168,16 +168,29 @@ impl Reorder {
                 return Ok(());
             }
             if h.sample0 > sample {
-                if self.pending.is_empty() {
-                    self.since = Instant::now()
+                if !(h.sample0 - sample).is_multiple_of(stride) {
+                    bail!("off-grid packet in reorder window");
                 }
-                if self
-                    .pending
-                    .insert(h.sample0, (h, payload.to_vec()))
-                    .is_some()
+                let missed = (h.sample0 - sample) / stride;
+                if h.frame_id != frame.wrapping_add(missed * 16)
+                    || h.seq_no != seq.wrapping_add((missed * 16) as u32)
                 {
-                    self.duplicates += 1
+                    bail!("reordered frame/sequence identity mismatch");
                 }
+                if let Some((old_header, old_payload)) = self.pending.get(&h.sample0) {
+                    if *old_header != h || old_payload.as_slice() != payload {
+                        bail!("conflicting duplicate SPEC packet");
+                    }
+                    self.duplicates += 1;
+                    return Ok(());
+                }
+                if payload.len() != PAYLOAD_BYTES {
+                    bail!("payload shape");
+                }
+                if self.pending.is_empty() {
+                    self.since = Instant::now();
+                }
+                self.pending.insert(h.sample0, (h, payload.to_vec()));
                 return self.expire(ring, stride);
             }
             if h.frame_id != frame || h.seq_no != seq {
@@ -220,7 +233,7 @@ impl Reorder {
     /// missing sample ranges remain visible in header time and gap counters.
     pub fn finish(&mut self, ring: &Ring, stride: u64) -> Result<()> {
         while !self.pending.is_empty() {
-            self.since = Instant::now() - std::time::Duration::from_millis(11);
+            self.since = Instant::now() - std::time::Duration::from_secs(2);
             self.expire(ring, stride)?;
         }
         Ok(())
@@ -230,7 +243,10 @@ impl Reorder {
     }
     pub fn expire(&mut self, ring: &Ring, stride: u64) -> Result<()> {
         if !self.pending.is_empty()
-            && (self.pending.len() > 64 || self.since.elapsed().as_millis() > 10)
+            && (self.pending.last_key_value().unwrap().0
+                - self.next.expect("pending requires a preceding frame").0
+                >= 4096 * stride
+                || self.since.elapsed().as_secs() >= 1)
         {
             let (_, (h, p)) = self.pending.pop_first().unwrap();
             if let Some((n, _, seq)) = self.next {
@@ -331,6 +347,7 @@ mod tests {
         for n in 2..=66 {
             q.push(Header::new(1, 0, n), &p, &r, 8192).unwrap()
         }
+        q.finish(&r, 8192).unwrap();
         assert_eq!(q.gaps, 1);
         let (first, last) = q.take_gap_span().unwrap();
         assert_eq!(first.expected_sample0, 8192);
@@ -345,7 +362,50 @@ mod tests {
         q.push(Header::new(1, 0, 0), &p, &r, 8192).unwrap();
         let mut bad = Header::new(1, 0, 2);
         bad.seq_no += 1;
-        q.push(bad, &p, &r, 8192).unwrap();
-        assert!(q.push(Header::new(1, 0, 1), &p, &r, 8192).is_err());
+        assert!(q.push(bad, &p, &r, 8192).is_err());
     }
+    #[test]
+    fn pending_duplicates_are_deduplicated_but_conflicts_never_replace_data() {
+        let r = Ring::new(16).unwrap();
+        let p = vec![7; PAYLOAD_BYTES];
+        let mut q = Reorder::default();
+        q.push(Header::new(1, 0, 0), &p, &r, 8192).unwrap();
+        let future = Header::new(1, 0, 2);
+        q.push(future, &p, &r, 8192).unwrap();
+        q.push(future, &p, &r, 8192).unwrap();
+        assert_eq!(q.duplicates, 1);
+        let mut corrupt = p.clone();
+        corrupt[12] ^= 1;
+        assert!(q.push(future, &corrupt, &r, 8192).is_err());
+        q.push(Header::new(1, 0, 1), &p, &r, 8192).unwrap();
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.header(2), Some(future));
+        let mut iq = vec![0; PAYLOAD_BYTES / 2];
+        r.copy(2, &mut iq);
+        assert_eq!(iq[6], 0x0707);
+        // Closed times cannot be changed by late traffic.
+        q.push(future, &corrupt, &r, 8192).unwrap();
+        assert_eq!(r.len(), 3);
+        assert_eq!(q.duplicates, 2);
+    }
+
+    #[test]
+    fn network_gap_and_whole_frame_clock_jump_are_distinct() {
+        let p = vec![0; PAYLOAD_BYTES];
+        let r = Ring::new(16).unwrap();
+        let mut q = Reorder::default();
+        q.push(Header::new(1, 0, 0), &p, &r, 8192).unwrap();
+        q.push(Header::new(1, 0, 3), &p, &r, 8192).unwrap();
+        q.finish(&r, 8192).unwrap();
+        assert_eq!(q.gaps, 2);
+        assert_eq!(r.header(1).unwrap().sample0, 3 * 8192);
+        let r = Ring::new(16).unwrap();
+        let mut q = Reorder::default();
+        q.push(Header::new(1, 0, 0), &p, &r, 8192).unwrap();
+        let mut bad = Header::new(1, 0, 1);
+        bad.sample0 += 40960; // Same residue; seq/frame did not skip samples.
+        assert!(q.push(bad, &p, &r, 8192).is_err());
+        assert_eq!(r.len(), 1);
+    }
+
 }

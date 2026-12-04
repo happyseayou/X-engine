@@ -136,6 +136,7 @@ impl Contract {
             !self.boards.is_empty() && self.boards.len() <= 32,
             "board count outside format capability"
         );
+        let commissioning = crate::common_pps::Proof::from_contract(&serde_json::to_value(self)?)?;
         let mut boards = BTreeSet::new();
         for b in &self.boards {
             ensure!(boards.insert(b.board_id), "duplicate board");
@@ -155,7 +156,7 @@ impl Contract {
             if self.boards.len() > 1 {
                 ensure!(
                     (self.data_origin == "simulator")
-                        || (b.time_qualified && self.time_kind != "relative"),
+                        || (b.time_qualified && self.time_kind != "relative") || commissioning.is_some(),
                     "cross-board correlation requires qualified common time"
                 );
             }
@@ -266,7 +267,7 @@ impl Contract {
             "current accepts core3a/SPEC6 only"
         );
         ensure!(self.data_origin != "replay", "replay is offline only");
-        if self.data_origin == "hardware" && (self.boards.len() > 1 || self.time_kind == "tai") {
+        if self.data_origin == "hardware" && (self.time_kind == "tai" || (self.boards.len() > 1 && crate::common_pps::Proof::from_contract(&serde_json::to_value(self)?)?.is_none())) {
             // No hardware multi-board qualification authority exists in this release.
             // Keep this closed until the explicit qualification verifier is implemented.
             anyhow::bail!("HARDWARE_COMMON_TIME_UNQUALIFIED: multi-board hardware requires independently qualified common time; simulator labels cannot qualify hardware");

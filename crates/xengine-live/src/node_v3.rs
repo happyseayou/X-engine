@@ -1,6 +1,50 @@
 //! Current Hub-owned node runtime. A receiver owns one GPU; recording owns only
 //! a bounded writer queue. Control receipts are durable before actions execute.
 use crate::Config;
+
+fn receive_ingresses(c: &Contract, config: &Config) -> Result<Vec<(String, BTreeSet<u16>)>> {
+    let mut remaining: BTreeSet<u16> = c.boards.iter().map(|b| b.board_id).collect();
+    let mut seen = BTreeSet::from([config.interface.clone()]);
+    let mut extra = Vec::new();
+    if let Some(rows) = c
+        .science
+        .get("additional_ingresses")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let interface = row["interface"]
+                .as_str()
+                .context("ingress interface")?
+                .to_owned();
+            ensure!(
+                config.additional_interfaces.contains(&interface) && seen.insert(interface.clone()),
+                "unapproved or duplicate ingress interface"
+            );
+            let destination: Ipv4Addr = row["destination_ip"].as_str().context("ingress destination")?.parse()?;
+            let mut boards = BTreeSet::new();
+            for board in row["boards"].as_array().context("ingress boards")? {
+                let board = u16::try_from(board.as_u64().context("ingress board ID")?)?;
+                ensure!(
+                    remaining.remove(&board) && boards.insert(board),
+                    "unknown or duplicate ingress board"
+                );
+                ensure!(c.routes.iter().filter(|r| r.board_id == board && r.node_id == c.node_id).all(|r| r.destination_ip == destination), "ingress destination differs from approved routes");
+            }
+            ensure!(!boards.is_empty(), "empty ingress board assignment");
+            extra.push((interface, boards));
+        }
+    } else {
+        ensure!(
+            c.science
+                .get("additional_ingresses")
+                .is_none_or(Value::is_null),
+            "ingresses must be an array"
+        );
+    }
+    let mut out = vec![(config.interface.clone(), remaining)];
+    out.extend(extra);
+    Ok(out)
+}
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::{
     extract::{Path as UrlPath, Query, State},
@@ -91,7 +135,9 @@ struct View {
     packets: u64,
     missing_boards: BTreeSet<u16>,
     rejected_probe_packets: u64,
+    receive_startup: Value,
     late_packets: u64,
+    reorder_duplicates_or_late: u64,
     quarantined_packets: u64,
     board_high: BTreeMap<u16, u64>,
     board_seen: BTreeMap<u16, Instant>,
@@ -114,7 +160,9 @@ impl Default for View {
             packets: 0,
             missing_boards: BTreeSet::new(),
             rejected_probe_packets: 0,
+            receive_startup: json!([]),
             late_packets: 0,
+            reorder_duplicates_or_late: 0,
             quarantined_packets: 0,
             board_high: BTreeMap::new(),
             board_seen: BTreeMap::new(),
@@ -199,7 +247,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"rejected_probe_packets":v.rejected_probe_packets,"late_packets":v.late_packets,"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"closed_time_policy":"diagnostic_only"},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -271,6 +319,7 @@ impl Engine {
                 c.science["interface"].as_str() == Some(&self.config.interface),
                 "contract interface differs from configured receiver"
             );
+            receive_ingresses(&c, &self.config)?;
             ensure!(
                 c.science["gpu_device"].as_i64() == Some(i64::from(self.config.gpu_device)),
                 "contract GPU differs from configured single device"
@@ -425,27 +474,55 @@ impl Pipeline {
             .collect::<Vec<_>>();
         let workers = rings.len().min(config.rx_cpus.len()).max(1);
         let group = (std::process::id() % 60000 + 1000) as u16;
+        let ingresses = receive_ingresses(&c, config)?;
         let mut sockets = Vec::new();
         for _ in 0..workers {
-            sockets.push(PacketMmapRx::open_selected(
-                &config.interface,
-                PacketMmapOptions {
-                    ring_bytes: config.kernel_ring_mb_per_worker * 1024 * 1024,
-                    block_bytes: 1024 * 1024,
-                    frame_bytes: 16384,
-                    batch_size: 64,
-                    poll_timeout_ms: 25,
-                },
-                &ports,
-                &blocks,
-                group,
-                workers,
-            )?);
-            sockets
-                .last()
-                .unwrap()
-                .set_route_fanout(&route_keys, workers)?;
+            let mut worker_sockets = Vec::new();
+            for (port_index, (interface, boards)) in ingresses.iter().enumerate() {
+                let socket = PacketMmapRx::open_selected_gated(
+                    interface,
+                    PacketMmapOptions {
+                        ring_bytes: config.kernel_ring_mb_per_worker * 1024 * 1024,
+                        block_bytes: 1024 * 1024,
+                        frame_bytes: 16384,
+                        batch_size: 64,
+                        poll_timeout_ms: if ingresses.len() > 1 { 1 } else { 25 },
+                    },
+                    &ports,
+                    &blocks,
+                    group
+                        .checked_add(u16::try_from(port_index)?)
+                        .context("fanout group overflow")?,
+                    workers,
+                )?;
+                socket.set_route_fanout(&route_keys, workers)?;
+                worker_sockets.push((interface.clone(), boards.clone(), socket));
+            }
+            sockets.push(worker_sockets);
         }
+        // Fanout membership changes as sockets join. Packets already queued
+        // during that setup can belong to a different SPSC worker. Preserve
+        // startup counters, drain those packets before PROBING, then enforce
+        // the original strict loss/ownership checks for every admitted packet.
+        thread::sleep(Duration::from_millis(20));
+        let mut startup = Vec::new();
+        for (worker, ingresses) in sockets.iter_mut().enumerate() {
+            for (interface, _, socket) in ingresses {
+                let mut discarded = 0;
+                loop {
+                    let count = socket.drain_available(|_| Ok(()))?;
+                    discarded += count;
+                    if count == 0 { break; }
+                }
+                let stats = socket.statistics()?;
+                startup.push(json!({"worker":worker,"interface":interface,
+                    "discarded_before_probe":discarded,"kernel_drops_before_probe":stats.drops,
+                    "kernel_freezes_before_probe":stats.freeze_queue,
+                    "admission_withheld_until_all_consumers_ready":true,
+                    "startup_traffic_science_qualified":false}));
+            }
+        }
+        view.lock().receive_startup = json!(startup);
         let stop = Arc::new(AtomicBool::new(false));
         let rx_stop = Arc::new(AtomicBool::new(false));
         let (_unused_tx, rx) = bounded(1);
@@ -497,114 +574,127 @@ impl Pipeline {
             }
         }
         let (rx_ready_tx, rx_ready_rx) = bounded(workers);
-        for (index, mut socket) in sockets.into_iter().enumerate() {
+        let admission = Arc::new(AtomicBool::new(false));
+        for (index, mut sockets) in sockets.into_iter().enumerate() {
             let rx_rings = rings.clone();
             let receiver_stop = rx_stop.clone();
             let compute_stop = stop.clone();
             let view = view.clone();
             let selected = blocks.clone();
             let ready = rx_ready_tx.clone();
+            let admission = admission.clone();
+            let ports = ports.clone();
             let cpu = config.rx_cpus[index];
             let role = format!("rx-{index}");
 
             threads
                 .handles
-                .push(
-                    thread::Builder::new()
-                        .name(format!("x-{role}"))
-                        .spawn(move || {
-                            let result = (|| -> Result<()> {
-                                let evidence = affinity::pin_current(cpu)?;
+                .push(thread::Builder::new().name(format!("x-{role}")).spawn(
+                move || {
+                    let result = (|| -> Result<()> {
+                        let evidence = affinity::pin_current(cpu)?;
+                        view.lock().thread_affinity.insert(role.clone(), evidence);
+                        ready.send(Ok(())).ok();
+                        while !admission.load(Ordering::Acquire) && !receiver_stop.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        if receiver_stop.load(Ordering::Acquire) { return Ok(()); }
+                        for (_, _, socket) in &sockets { socket.enable_selected(&ports)?; }
+                        let mut last_affinity_check = Instant::now();
+                        let indices = rx_rings
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| i % workers == index)
+                            .map(|(i, r)| ((r.route.board_id, r.route.block_index), i))
+                            .collect::<BTreeMap<_, _>>();
+                        let mut reorder = indices
+                            .values()
+                            .map(|&i| (i, crate::net::Reorder::default()))
+                            .collect::<BTreeMap<_, _>>();
+                        while !receiver_stop.load(Ordering::Acquire) {
+                            if last_affinity_check.elapsed() >= AFFINITY_CHECK_INTERVAL {
+                                let evidence = affinity::verify_current(cpu)?;
                                 view.lock().thread_affinity.insert(role.clone(), evidence);
-                                ready.send(Ok(())).ok();
-                                let mut last_affinity_check = Instant::now();
-                                let indices = rx_rings
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| i % workers == index)
-                                    .map(|(i, r)| ((r.route.board_id, r.route.block_index), i))
-                                    .collect::<BTreeMap<_, _>>();
-                                let mut reorder = indices
-                                    .values()
-                                    .map(|&i| (i, crate::net::Reorder::default()))
-                                    .collect::<BTreeMap<_, _>>();
-                                while !receiver_stop.load(Ordering::Acquire) {
-                                    if last_affinity_check.elapsed() >= AFFINITY_CHECK_INTERVAL {
-                                        let evidence = affinity::verify_current(cpu)?;
-                                        view.lock().thread_affinity.insert(role.clone(), evidence);
-                                        last_affinity_check = Instant::now();
+                                last_affinity_check = Instant::now();
+                            }
+                            for (interface, ingress_boards, socket) in &mut sockets {
+                                let mut failure = None;
+                                let result = socket.receive_batch(|wire| {
+                                    if failure.is_some() {
+                                        return Ok(());
                                     }
-                                    let mut failure = None;
-                                    let result = socket.receive_batch(|wire| {
-                                        if failure.is_some() {
+                                    let parsed = (|| -> Result<()> {
+                                        let p = udp_packet(wire)?;
+                                        let (h, payload) = Header::decode_datagram(p.payload)?;
+                                        ensure!(
+                                            ingress_boards.contains(&h.board_id),
+                                            "board arrived on unapproved ingress {interface}"
+                                        );
+                                        if !selected.contains(&h.block_index) {
                                             return Ok(());
                                         }
-                                        let parsed = (|| -> Result<()> {
-                                            let p = udp_packet(wire)?;
-                                            let (h, payload) = Header::decode_datagram(p.payload)?;
-                                            if !selected.contains(&h.block_index) {
-                                                return Ok(());
-                                            }
-                                            let i = *indices
-                                                .get(&(h.board_id, h.block_index))
-                                                .context(
-                                                    "unapproved route or RX ownership mismatch",
-                                                )?;
-                                            let r = &rx_rings[i];
-                                            ensure!(
-                                                r.route.source_ip == p.source_ip
-                                                    && r.route.source_port == p.source_port
-                                                    && r.route.destination_ip == p.destination_ip
-                                                    && r.route.destination_port
-                                                        == p.destination_port,
-                                                "unapproved packet route"
-                                            );
-                                            let q = reorder.get_mut(&i).unwrap();
-                                            q.push(h, payload, &r.ring, stride)?;
-                                            ensure!(
-                                                q.duplicates == 0,
-                                                "duplicate SPEC packet on live ring path"
-                                            );
-                                            Ok(())
-                                        })();
-                                        if let Err(e) = parsed {
-                                            failure = Some(format!("packet receive: {e:#}"));
+                                        let i = *indices
+                                            .get(&(h.board_id, h.block_index))
+                                            .context("unapproved route or RX ownership mismatch")?;
+                                        let r = &rx_rings[i];
+                                        ensure!(
+                                            r.route.source_ip == p.source_ip
+                                                && r.route.source_port == p.source_port
+                                                && r.route.destination_ip == p.destination_ip
+                                                && r.route.destination_port == p.destination_port,
+                                            "unapproved packet route"
+                                        );
+                                        let q = reorder.get_mut(&i).unwrap();
+                                        let duplicates_before = q.duplicates;
+                                        q.push(h, payload, &r.ring, stride)?;
+                                        if q.duplicates != duplicates_before {
+                                            view.lock().reorder_duplicates_or_late +=
+                                                q.duplicates - duplicates_before;
                                         }
+                                        // Reorder rejects conflicting duplicates. Identical
+                                        // pending packets and closed-window late packets do
+                                        // not enter the science ring a second time.
                                         Ok(())
-                                    });
-                                    if let Err(e) = result {
-                                        failure = Some(format!("receive: {e:#}"));
+                                    })();
+                                    if let Err(e) = parsed {
+                                        failure = Some(format!("packet receive: {e:#}"));
                                     }
-                                    let s = socket
-                                        .statistics()
-                                        .context("read kernel receive loss counters")?;
-                                    if s.drops > 0 || s.freeze_queue > 0 {
-                                        failure = Some(format!(
-                                            "kernel receive loss: drops={} freeze={}",
-                                            s.drops, s.freeze_queue
-                                        ));
-                                    }
-                                    if let Some(e) = failure {
-                                        bail!(e);
-                                    }
-                                    for (&i, q) in &mut reorder {
-                                        q.expire(&rx_rings[i].ring, stride)?;
-                                    }
+                                    Ok(())
+                                });
+                                if let Err(e) = result {
+                                    failure = Some(format!("receive: {e:#}"));
                                 }
-                                for (&i, q) in &mut reorder {
-                                    q.finish(&rx_rings[i].ring, stride)?;
+                                let s = socket
+                                    .statistics()
+                                    .context("read kernel receive loss counters")?;
+                                if s.drops > 0 || s.freeze_queue > 0 {
+                                    failure = Some(format!(
+                                        "kernel receive loss: drops={} freeze={}",
+                                        s.drops, s.freeze_queue
+                                    ));
                                 }
-                                Ok(())
-                            })();
-                            if let Err(e) = result {
-                                let message = format!("{role}: {e:#}");
-                                ready.try_send(Err(message.clone())).ok();
-                                fault(&view, &message);
-                                receiver_stop.store(true, Ordering::Release);
-                                compute_stop.store(true, Ordering::Release);
+                                if let Some(e) = failure {
+                                    bail!("{interface}: {e}");
+                                }
                             }
-                        })?,
-                );
+                            for (&i, q) in &mut reorder {
+                                q.expire(&rx_rings[i].ring, stride)?;
+                            }
+                        }
+                        for (&i, q) in &mut reorder {
+                            q.finish(&rx_rings[i].ring, stride)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        let message = format!("{role}: {e:#}");
+                        ready.try_send(Err(message.clone())).ok();
+                        fault(&view, &message);
+                        receiver_stop.store(true, Ordering::Release);
+                        compute_stop.store(true, Ordering::Release);
+                    }
+                },
+            )?);
         }
         drop(rx_ready_tx);
         for _ in 0..workers {
@@ -617,6 +707,7 @@ impl Pipeline {
             !stop.load(Ordering::Acquire) && !rx_stop.load(Ordering::Acquire),
             "worker failed during receiver startup"
         );
+        admission.store(true,Ordering::Release);
         Ok(Self {
             stop,
             rx_stop,
@@ -632,6 +723,7 @@ struct ProbePair {
     second: Option<Header>,
 }
 struct Probe {
+    commissioning: Vec<Header>,
     pairs: BTreeMap<(u16, u16), ProbePair>,
     frozen: Option<Value>,
     stride: u64,
@@ -640,6 +732,7 @@ struct Probe {
 impl Probe {
     fn new(c: &Contract) -> Self {
         Self {
+            commissioning: c.science.get("common_pps_commissioning").map(|p| { let p: xengine_config::common_pps::Proof = serde_json::from_value(p.clone()).expect("validated commissioning proof"); p.boards.iter().map(|b| Header::decode(&b.headers[0]).expect("validated proof header")).collect() }).unwrap_or_default(),
             pairs: BTreeMap::new(),
             frozen: None,
             stride: if c.sample_rate_hz == 320_000_000 {
@@ -1211,6 +1304,10 @@ where
     F: FnMut(&[i16], &[u8], usize) -> Result<(Vec<i64>, Vec<u64>)>,
 {
     let (h, _) = Header::decode_datagram(&p.bytes)?;
+    if !probe.commissioning.is_empty() {
+        let expected = probe.commissioning.iter().find(|e| e.board_id == h.board_id).context("unproven board")?;
+        ensure!(h.contract() == expected.contract() && h.independent.receive_session_id == expected.independent.receive_session_id && h.independent.time_mapping_id == expected.independent.time_mapping_id, "common PPS commissioning identity changed");
+    }
     // A destination port may be shared. Header identity and the complete UDP
     // tuple select an explicitly approved route; an address alone is insufficient.
     ensure!(
@@ -1441,13 +1538,19 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
     );
     fs::create_dir_all("/run/xengine")?;
     let mut resource_locks = Vec::new();
-    for name in [
-        format!("gpu-{}.lock", c.gpu_device),
-        format!(
+    let mut names = vec![format!("gpu-{}.lock", c.gpu_device)];
+    let mut unique = BTreeSet::new();
+    for interface in std::iter::once(&c.interface).chain(c.additional_interfaces.iter()) {
+        ensure!(
+            !interface.is_empty() && unique.insert(interface),
+            "empty or duplicate configured interface"
+        );
+        names.push(format!(
             "interface-{}.lock",
-            hex::encode(Sha256::digest(c.interface.as_bytes()))
-        ),
-    ] {
+            hex::encode(Sha256::digest(interface.as_bytes()))
+        ));
+    }
+    for name in names {
         let f = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1534,6 +1637,23 @@ mod tests {
         fs::create_dir_all(&p).unwrap();
         p
     }
+    #[test]
+    fn dual_ports_preserve_disjoint_board_ownership() {
+        let (mut c, _) = fixture(2, 1, 0, false);
+        let mut cfg = Config::default();
+        cfg.additional_interfaces = vec!["second100".into()];
+        let dest=c.routes.iter().find(|r|r.board_id==1).unwrap().destination_ip.to_string();
+        c.science["additional_ingresses"] = json!([{"interface":"second100","destination_ip":dest,"boards":[1]}]);
+        let ports=receive_ingresses(&c,&cfg).unwrap();
+        assert_eq!(ports[0].1,BTreeSet::from([0]));
+        assert_eq!(ports[1].1,BTreeSet::from([1]));
+        cfg.additional_interfaces.clear();
+        assert!(receive_ingresses(&c,&cfg).is_err());
+        cfg.additional_interfaces.push("second100".into());
+        c.science["additional_ingresses"][0]["boards"] = json!([1,1]);
+        assert!(receive_ingresses(&c,&cfg).is_err());
+    }
+
     pub(super) fn fixture(
         boards: usize,
         nodes: usize,

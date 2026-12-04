@@ -11,6 +11,8 @@ libc.workspace = true
 thiserror.workspace = true
 xengine-config = { path = "../xengine-config" }
 xengine-protocol = { path = "../xengine-protocol" }
+serde_json.workspace = true
+sha2.workspace = true
 
 [build-dependencies]
 cc = "1.2"

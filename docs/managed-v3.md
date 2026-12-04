@@ -134,7 +134,12 @@ reads the selected physical input lanes directly, without CPU IQ transposition.
 A 512-spectrum compute batch never crosses a model/validity or 100 ms boundary.
 The 100 ms integration stays integer on the GPU. Only completed base products
 reach the CPU, where saved packet contexts independently verify counts/flags.
-Duplicate live packets fault explicitly. Missing packets retain partial baseline
+Identical pending packets are compared and deduplicated; conflicting pending
+duplicates fault without replacing the original. Packets older than the closed
+route frontier are diagnostic only and cannot change emitted science. Their
+combined counter is `receive_integrity.duplicates_or_late` (decimal string).
+RX reordering uses the same 4096-spectrum horizon as assembly, with a one-second
+watchdog for a stalled route. Missing packets retain partial baseline
 coverage; an unknown identity or changed time grid cannot become valid science.
 Valid runs also retain `packet_correction_flags` in contract board order. These
 are actual SPEC flags, separate from reduced input flags and effective counts.

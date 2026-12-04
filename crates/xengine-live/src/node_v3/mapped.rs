@@ -145,6 +145,34 @@ mod tests {
         }
     }
     #[test]
+    fn preroll_arriving_after_pruning_waits_without_publishing_or_backfill() {
+        for rate in [160_000_000,320_000_000] {
+            let (mut c,a)=fixture(2,1,0,false);
+            c.sample_rate_hz=rate;
+            let stride=if rate==160_000_000 {8192} else {4096};
+            let origin=3416+4*stride;c.start_sample0=origin.to_string();
+            let rings=allocate(&c,8192).unwrap();
+            let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
+            // Model the producer refilling an empty route after the consumer
+            // pruned it, before initial time selection/batch inspection.
+            for (i,r) in rings.iter().enumerate() {
+                let time=if i==0 {origin-stride} else {origin};
+                let p=packet(&c,&a[r.route.board_id as usize],r.route.block_index,time);
+                let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();r.ring.push(h,payload).unwrap();
+            }
+            let b=select_batch(&rings,stride,&c,&approved,origin,1,origin+stride,&BTreeSet::new()).unwrap();
+            assert_eq!(b.spectra,0);assert!(b.consumed.iter().all(|&n|n==0));
+            assert_eq!(rings[0].ring.len(),1);assert_eq!(rings[1].ring.len(),1);
+            rings[0].ring.advance(1);
+            let p=packet(&c,&a[0],rings[0].route.block_index,origin);
+            let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();rings[0].ring.push(h,payload).unwrap();
+            let b=select_batch(&rings,stride,&c,&approved,origin,1,origin+stride,&BTreeSet::new()).unwrap();
+            assert_eq!(b.spectra,1);assert!(b.headers.iter().all(Option::is_some));
+            // Stale science inside the bound grid remains an integrity error.
+            assert!(select_batch(&rings,stride,&c,&approved,origin+stride,1,origin+2*stride,&BTreeSet::new()).is_err());
+        }
+    }
+    #[test]
     fn batch_rejects_frequency_identity_and_common_grid_disagreement() {
         for grid_error in [false, true] {
             let (c, a) = fixture(1, 1, 0, false);
@@ -238,6 +266,7 @@ fn select_batch(
         consumed: vec![0; rings.len()],
     };
     let mut current = vec![None; rings.len()];
+    let origin=decimal(&c.start_sample0)?;
     for t in 0..maximum {
         let time = first
             .checked_add(t as u64 * stride)
@@ -253,6 +282,13 @@ fn select_batch(
             }
             if let Some(h) = r.ring.header(result.consumed[i]) {
                 let common = r.common(h)?;
+                if common<origin {
+                    // The SPSC producer can refill an empty ring with preroll
+                    // after poll() prunes it. Retry the pruning pass; none of
+                    // this uncommitted batch may reach the GPU or close time.
+                    result.spectra=0;result.consumed.fill(0);result.headers.fill(None);
+                    return Ok(result);
+                }
                 ensure!(
                     common >= time && common % stride == first % stride,
                     "ring spectrum order/grid changed"
@@ -561,6 +597,12 @@ impl DataPlane {
         let Some(first) = self.next else {
             return Ok(false);
         };
+        if first<origin {
+            // Initial heads can race the pruning pass too. Never subtract a
+            // larger origin from preroll time or construct a live window from it.
+            self.next=None;
+            return Ok(true);
+        }
         let until = if draining {
             self.high
                 .checked_add(self.stride)

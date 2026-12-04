@@ -34,7 +34,7 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long)]
     current_backend: Option<String>,
-    #[arg(long, default_value="0.0.0.0:8080")]
+    #[arg(long, default_value = "0.0.0.0:8080")]
     listen: String,
     #[arg(long)]
     validate_config: bool,
@@ -126,8 +126,14 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
-    if let Some(backend) = args.current_backend { return current::run(backend,args.listen).await; }
-    let config: ClusterConfig = load_yaml(args.config.as_ref().ok_or_else(||anyhow::anyhow!("--config or --current-backend required"))?)?;
+    if let Some(backend) = args.current_backend {
+        return current::run(backend, args.listen).await;
+    }
+    let config: ClusterConfig = load_yaml(
+        args.config
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--config or --current-backend required"))?,
+    )?;
     config.validate()?;
     if args.validate_config {
         println!(

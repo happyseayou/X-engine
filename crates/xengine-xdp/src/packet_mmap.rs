@@ -120,6 +120,18 @@ pub struct PacketMmapRx {
 unsafe impl Send for PacketMmapRx {}
 
 impl PacketMmapRx {
+    /// Diagnostic snapshot filter. Production receive geometry is unchanged.
+    /// Keep every header/IQ prefix on the selected port; retain eight whole
+    /// spectra per 65536-spectrum period on every approved destination port.
+    pub fn timing_snapshot_filter(&self, ports: &[u16], timeline_port: u16) -> Result<()> {
+        let mut filter = timing_snapshot_filter(ports, timeline_port)?;
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+        let rc = unsafe { libc::setsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET,
+            SO_ATTACH_FILTER, (&program as *const libc::sock_fprog).cast(),
+            size_of::<libc::sock_fprog>() as socklen_t) };
+        if rc != 0 { return Err(std::io::Error::last_os_error()).context("timing snapshot filter"); }
+        Ok(())
+    }
     /// Deterministic SPSC ownership per (board, frequency block), independent
     /// of UDP port numbering. Keeps all RX CPUs useful for many-board shards.
     pub fn set_route_fanout(&self, routes: &[(u16, u16)], workers: usize) -> Result<()> {
@@ -143,6 +155,29 @@ impl PacketMmapRx {
         group: u16,
         workers: usize,
     ) -> Result<Self> {
+        Self::open_selected_impl(interface,options,ports,blocks,group,workers,false)
+    }
+    /// Form fanout membership and allocate rings without admitting traffic.
+    /// The owner must call enable_selected only after every consumer is ready.
+    pub fn open_selected_gated(
+        interface: &str, options: PacketMmapOptions, ports: &[u16],
+        blocks: &[u16], group: u16, workers: usize,
+    ) -> Result<Self> {
+        Self::open_selected_impl(interface,options,ports,blocks,group,workers,true)
+    }
+    pub fn enable_selected(&self, ports: &[u16]) -> Result<()> {
+        if ports.is_empty() || ports.contains(&0) { bail!("invalid selected receive ports"); }
+        let mut filter=selected_admission_filter(ports,true);
+        let program=libc::sock_fprog {len:filter.len() as u16,filter:filter.as_mut_ptr()};
+        let rc=unsafe {libc::setsockopt(self.fd.as_raw_fd(),libc::SOL_SOCKET,SO_ATTACH_FILTER,
+            (&program as *const libc::sock_fprog).cast(),size_of::<libc::sock_fprog>() as socklen_t)};
+        if rc!=0 {return Err(std::io::Error::last_os_error()).context("enable selected receive ports");}
+        Ok(())
+    }
+    fn open_selected_impl(
+        interface: &str, options: PacketMmapOptions, ports: &[u16],
+        blocks: &[u16], group: u16, workers: usize, gated: bool,
+    ) -> Result<Self> {
         if ports.is_empty()
             || ports.contains(&0)
             || blocks.is_empty()
@@ -155,7 +190,7 @@ impl PacketMmapRx {
         let fd = packet_socket()?;
         set_packet_int(fd.as_raw_fd(), PACKET_VERSION, TPACKET_V3)?;
         set_packet_int(fd.as_raw_fd(), PACKET_IGNORE_OUTGOING, 1)?;
-        let mut filter = udp_port_set(ports);
+        let mut filter = selected_admission_filter(ports,!gated);
         let program = libc::sock_fprog {
             len: filter.len() as u16,
             filter: filter.as_mut_ptr(),
@@ -577,7 +612,10 @@ fn packet_socket() -> Result<OwnedFd> {
         libc::socket(
             libc::AF_PACKET,
             libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            i32::from(ETH_P_ALL.to_be()),
+            // Keep RX dormant until filters and rings are ready. Binding the
+            // selected interface installs ETH_P_ALL; early traffic from every
+            // 100G interface must not fill the default socket queue.
+            0,
         )
     };
     if raw < 0 {
@@ -719,6 +757,10 @@ fn fanout_by_routes(routes: &[(u16, u16)], workers: usize) -> Vec<libc::sock_fil
     p
 }
 
+fn selected_admission_filter(ports: &[u16], enabled: bool) -> Vec<libc::sock_filter> {
+    if enabled {udp_port_set(ports)} else {vec![stmt(BPF_RET | BPF_K,0)]}
+}
+
 fn udp_port_set(ports: &[u16]) -> Vec<libc::sock_filter> {
     let mut p = vec![
         stmt(BPF_LD | BPF_H | BPF_ABS, 12),
@@ -736,6 +778,26 @@ fn udp_port_set(ports: &[u16]) -> Vec<libc::sock_filter> {
     }
     p.push(stmt(BPF_RET | BPF_K, 0));
     p
+}
+
+fn timing_snapshot_filter(ports: &[u16], timeline_port: u16) -> Result<Vec<libc::sock_filter>> {
+    if ports.is_empty() || ports.len()>64 || ports.contains(&0) || !ports.contains(&timeline_port) {
+        bail!("invalid timing capture ports");
+    }
+    let mut p=vec![stmt(0x28,12),jump(0x15,0x0800,1,0),stmt(0x06,0),
+        stmt(0x30,14),jump(0x15,0x45,1,0),stmt(0x06,0),
+        stmt(0x30,23),jump(0x15,17,1,0),stmt(0x06,0),stmt(0x28,36)];
+    let ports:std::collections::BTreeSet<_>=ports.iter().copied().collect();
+    let accept=10+ports.len()+1;
+    for port in ports {
+        let here=p.len(); p.push(jump(0x15,u32::from(port),(accept-here-1) as u8,0));
+    }
+    p.push(stmt(0x06,0));
+    // sequence is a little-endian u32 at Ethernet14+IP20+UDP8+52.
+    // (sequence & 0x000fffff) < 128: 8 complete spectra every 0.839 s.
+    p.extend([stmt(0x20,94),stmt(0x54,0x80ff0f00),jump(0x15,0,0,1),stmt(0x06,9000),
+        stmt(0x28,36),jump(0x15,u32::from(timeline_port),0,1),stmt(0x06,330),stmt(0x06,0)]);
+    Ok(p)
 }
 
 fn stmt(code: u16, k: u32) -> libc::sock_filter {
@@ -837,6 +899,12 @@ mod tests {
             let p = &program[pc];
             pc += 1;
             match p.code {
+                0x20 => {
+                    let i=p.k as usize;
+                    if i+4>bytes.len(){return 0;}
+                    a=u32::from_be_bytes(bytes[i..i+4].try_into().unwrap());
+                }
+                0x54 => a &= p.k,
                 x if x == BPF_LD | BPF_H | BPF_ABS => {
                     let i = p.k as usize;
                     if i + 1 >= bytes.len() {
@@ -856,6 +924,34 @@ mod tests {
                 }
                 x if x == BPF_RET | BPF_K => return p.k,
                 _ => panic!("unexpected BPF opcode"),
+            }
+        }
+    }
+    #[test]
+    fn preparation_gate_rejects_all_packets_then_restores_exact_endpoint_filter() {
+        let ports=[4308,4323];
+        let closed=selected_admission_filter(&ports,false);
+        let open=selected_admission_filter(&ports,true);
+        for port in [4308u16,4323,9999] {
+            let mut wire=vec![0u8;8490];wire[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            wire[14]=0x45;wire[23]=17;wire[36..38].copy_from_slice(&port.to_be_bytes());
+            assert_eq!(interpret(&closed,&wire),0,"traffic admitted during preparation");
+            assert_eq!(interpret(&open,&wire),if ports.contains(&port){0xffff}else{0});
+        }
+    }
+    #[test]
+    fn timing_filter_keeps_continuous_headers_and_complete_periodic_spectra() {
+        let p=timing_snapshot_filter(&(4308..4324).collect::<Vec<_>>(),4323).unwrap();
+        for base in [0u32,1<<20,u32::MAX-(1<<20)+1] {
+            for sequence in [0u32,15,16,127,128,255,1<<19] {
+                for port in [4308u16,4310,4323,9999] {
+                    let mut wire=vec![0u8;8490];wire[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                    wire[14]=0x45;wire[23]=17;wire[36..38].copy_from_slice(&port.to_be_bytes());
+                    let seq=base.wrapping_add(sequence);wire[94..98].copy_from_slice(&seq.to_le_bytes());
+                    let expected=if port==9999 {0} else if seq&0xfffff<128 {9000} else if port==4323 {330} else {0};
+                    assert_eq!(interpret(&p,&wire),expected,"port={port} sequence={seq}");
+                    wire[14]=0x46;assert_eq!(interpret(&p,&wire),0);
+                }
             }
         }
     }
@@ -905,5 +1001,45 @@ mod tests {
                 assert_eq!(interpret(&filter, &rejected), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dormant_socket_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires CAP_NET_RAW; sends only loopback UDP"]
+    fn gated_socket_defers_traffic_until_consumer_activation() {
+        let sink=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port=sink.local_addr().unwrap().port();
+        let mut rx=PacketMmapRx::open_selected_gated("lo",PacketMmapOptions {
+            ring_bytes:4*1024*1024,block_bytes:1024*1024,frame_bytes:16384,batch_size:64,poll_timeout_ms:1,
+        },&[port],&[15],(std::process::id()%60000+1000) as u16,1).unwrap();
+        for _ in 0..100 {sender.send_to(&[42u8;512],sink.local_addr().unwrap()).unwrap();}
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(rx.drain_available(|_|panic!("received before admission")).unwrap(),0);
+        let stats=rx.statistics().unwrap();assert_eq!((stats.packets,stats.drops,stats.freeze_queue),(0,0,0));
+        rx.enable_selected(&[port]).unwrap();
+        sender.send_to(&[43u8;512],sink.local_addr().unwrap()).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(1);let mut received=0;
+        while received==0 && Instant::now()<deadline {rx.receive_batch(|_|{received+=1;Ok(())}).unwrap();}
+        assert!(received>0,"no packets after consumer activation");
+    }
+    #[test]
+    #[ignore = "requires CAP_NET_RAW; sends only loopback UDP"]
+    fn packet_socket_is_dormant_until_interface_bind() {
+        let fd = packet_socket().unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"dormant-raw-socket-probe", sink.local_addr().unwrap()).unwrap();
+        let mut data = [0u8; 2048];
+        let n = unsafe { libc::recv(fd.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), libc::MSG_DONTWAIT) };
+        assert_eq!(n, -1, "socket captured before filters/interface binding");
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+        bind_interface(fd.as_raw_fd(), "lo").unwrap();
+        sender.send_to(b"bound-raw-socket-probe", sink.local_addr().unwrap()).unwrap();
+        let mut poll=libc::pollfd {fd:fd.as_raw_fd(), events:libc::POLLIN,revents:0};
+        assert!(unsafe { libc::poll(&mut poll,1,1000) }>0, "bound socket did not receive loopback traffic");
     }
 }
