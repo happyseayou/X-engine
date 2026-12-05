@@ -11,8 +11,16 @@ WorkingDirectory=/opt/xengine/current
 ExecStart=/opt/xengine/current/bin/xengine-monitor --current-backend http://127.0.0.1:50053 --listen 0.0.0.0:8080
 NoNewPrivileges=true
 UMask=0027
+CPUWeight=1
+CPUQuota=100%
+MemoryMax=512M
+TasksMax=64
+Nice=19
 Restart=on-failure
 RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
+
+# Presentation cannot consume an unbounded number of cores or memory.
+# Site-specific CPUAffinity may further restrict this service to spare CPUs.

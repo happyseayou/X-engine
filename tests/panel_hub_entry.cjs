@@ -5,8 +5,8 @@ const {chromium}=require('playwright');const fs=require('node:fs'),path=require(
  const browser=await chromium.launch({headless:true}),context=await browser.newContext({viewport:{width:1600,height:1050}}),errors=[],writes=[];
  try{
   await context.route('**/api/**',async route=>{const req=route.request();if(!['GET','HEAD','OPTIONS'].includes(req.method())&&new URL(req.url()).pathname!='/api/v1/auth/login'){writes.push(req.url());return route.abort();}return route.continue();});
-  const panel=await context.newPage();panel.on('pageerror',e=>errors.push(String(e)));await panel.goto('http://192.168.100.162:8080/');await panel.locator('#managedWorkspace').waitFor({state:'visible',timeout:30000});
-  const link=await panel.locator('#hubTracking').getAttribute('href'),url=new URL(link);assert.ok(url.searchParams.get('observation'));assert.equal(url.searchParams.get('workspace'),'monitor');
+  const panel=await context.newPage();panel.on('pageerror',e=>errors.push(String(e)));await panel.goto('http://192.168.100.162:8080/');await panel.waitForFunction(()=>new URL(document.querySelector('#hubLink').href).searchParams.has('observation'),{timeout:30000});
+  const link=await panel.locator('#hubLink').getAttribute('href'),url=new URL(link);assert.ok(url.searchParams.get('observation'));assert.equal(url.searchParams.get('workspace'),'monitor');
   await panel.screenshot({path:path.join(out,'spark-entry.png'),fullPage:false});
   const hub=await context.newPage();hub.on('pageerror',e=>errors.push(String(e)));await hub.goto(link);await hub.getByLabel('密码',{exact:true}).fill(password,{timeout:15000});await hub.getByRole('button',{name:'进入控制台'}).click();
   await hub.getByRole('heading',{name:'F-engine跟踪模型时间线'}).waitFor({timeout:45000});

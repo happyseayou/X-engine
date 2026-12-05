@@ -1,0 +1,129 @@
+# Independent realtime signal display
+
+`xengine-monitor` serves the read-only local signal display on port 8080. It
+neither controls observations nor forwards science arrays through Center-HUB.
+The existing managed v3 control API, 100 ms integration and HDF5 schema stay
+unchanged. This is the Sites local-project workflow; no external hosting or
+cloud data forwarding is used.
+
+## Sources and timing
+
+- The browser schedules rendering at 30 Hz. Slow display frames may be dropped.
+- X products are the completed 100 ms integer accumulations. `mean=sum/count`;
+  zero counts remain missing. Frequency groups combine integer sums and counts
+  before computing phase. Groups never cross a SPEC block or frequency gap.
+- F preview selects the first eight spectra of each 1/30-second interval on the
+  explicitly bound common sample grid. It copies selected-board SPEC payloads
+  into an 8 MiB preallocated packet pool. No science IQ slot is borrowed or
+  retained by the display. Current previews use at most four boards across all
+  subscriptions; other inputs still have complete 100 ms spectra. At most 512
+  frequency samples are sent for quicklook, with the decimation declared.
+- Only approved, correction-valid packets enter preview calculations. Cross
+  products require matching common sample0 and homogeneous model/scale context.
+  Preview coherence requires at least two common spectra. The short window is
+  explicitly different from a 100 ms scientific integration.
+- Board health is read from the existing resident watchdog cache. Cache timestamps
+  are shown; unavailable or old cache data are not treated as live hardware reads.
+
+Stored correlation is `Xi*conj(Xj)`, i<=j. Displayed phase is **target minus
+reference**, with the canonical upper-triangle result conjugated when required.
+Coherence of an X product is reported only when the cross and both auto terms
+have identical accepted sample support, checked against valid runs and counts.
+Wrapped phase is never offset to zero. Unwrapping restarts at gaps, flagged
+samples and model/scale changes. Relative time differences use browser BigInt
+before conversion to seconds. Power uses SPEC output units squared, not Jy or
+dBFS. Signed FFT coordinates and contract frequencies do not claim absolute RF
+calibration or scientific qualification.
+
+## Isolation and budgets
+
+The producer uses `try_send`, and keeps at most one queued plus one in-flight
+immutable product. A conservative product/provenance estimate caps each retained
+row at 32 MiB. The worker has at most four 2 MiB cached replies, a fixed 1024
+packet pool, two short-window buckets and a four-request queue. Oversized
+products/replies disable that preview instead of affecting science.
+
+All decoding, approval checks, derived arrays and serialization run in an
+optional `SCHED_IDLE` worker, restricted to allowed CPUs excluding RX, preparation,
+GPU submission and writer CPUs. Failure to establish this isolation disables the
+worker. There is no display error path into the acquisition fault handler.
+Pending route occupancy above one quarter of the science ring or four queued
+prepared batches suspends the raw tap, sampled at existing one-second diagnostics.
+Product and packet drops are counted separately. Once display leases expire
+(three seconds), raw sampling and product publication stop and caches are cleared.
+
+The independent monitor caps clients at four, uses bounded sequential upstream
+reads, and disconnects websocket sends exceeding 100 ms. Each client has its own
+selection. Hidden or frozen views do not accumulate browser history; retained
+history has frame and byte limits (science 3000 / 48 MiB, F 1800 / 16 MiB).
+The systemd unit sets CPUWeight=1, CPUQuota=100%, Nice=19 and MemoryMax=512M.
+Site-specific service CPUAffinity can further restrict it to spare CPUs.
+These mechanisms guarantee no waiting on a display consumer; actual resource
+cost still requires native throughput/NIC measurement before deployment.
+
+## Read-only interfaces
+
+The loopback X endpoint `GET /api/monitor/v1/snapshot` accepts:
+`slot=0..3`, `reference`, comma-separated `targets` (1..4), optional `bin`, and
+inclusive raw-bin `from,to`. It returns `xengine.monitor.frame.v1`, with catalog,
+science, fast, source ages and separate drop counters. No payload arrays are
+built under the scientific view mutex. Invalid/busy/unavailable selections return
+an error; callers may retry later without affecting the receiver. Old backends
+return their existing unsupported response and the new display reports unavailable.
+
+The monitor exposes:
+
+| Endpoint | Meaning |
+|---|---|
+| GET `/api/monitor/v1/status` | Shared 1 Hz node status and cached board health |
+| GET `/api/monitor/v1/catalog` | Current axes/capabilities, or status-derived inputs |
+| GET `/api/monitor/v1/snapshot` | An active client's latest displayed snapshot; 503 if none |
+| WS `/api/monitor/v1/stream` | Per-client selection and bounded binary UTF-8 JSON frames |
+
+Send a JSON selection `{ "reference":0, "targets":"1,8", "bin":2048 }`
+on websocket connection. The monitor assigns the slot itself. Text messages from
+the server carry status or unavailable notices. Browser-origin checks protect
+websocket entry; only display subscription fields are accepted. JSON uint64 time,
+count and model identities are decimal strings. Derived display numbers are
+floating-point; scientific integers remain in their existing archive.
+
+## Board cache bindings
+
+Pass `--boards-config /absolute/path/to/monitor-boards.json` to the monitor.
+The file is an explicit array of board bindings, for example:
+
+```json
+[{"board_id":7,"url":"http://BOARD-MANAGEMENT-HOST:8010","device_uid":"EXPECTED-DEVICE-UID"}]
+```
+
+Use the existing inventory's device UID. The monitor verifies GET `/api/v2/info`
+then reads only GET `/api/v2/rfdc/calibration/monitor`. No redirects, discovery,
+register-status fallback or hardware-locking GET is permitted. Missing bindings
+remain unavailable. Node status collection runs independently from board cache
+collection, whose concurrency is capped at two. Configure a local systemd
+ExecStart override for bindings; do not change F, network addresses or Hub.
+
+## Validation and installation
+
+`bash scripts/validate_monitor.sh NEW_EVIDENCE_DIRECTORY` runs CPU-only Rust,
+frontend model and real-monitor/fixture browser checks. It requires the existing
+`tests/node_modules` Playwright installation and its browser. Screenshots and
+machine-readable evidence remain in the selected build directory. These checks
+never open the data NIC, write F hardware or contact Hub.
+
+A new X binary is required for the preview producer. Before installation, run the
+standard native build/GPU gates, then a Hub-owned real-link comparison with zero,
+one and four display clients, including stalled/disconnected clients. Compare
+integer products, receive losses, backlog, GPU latency, writer progress and
+resource use at each previously qualified work point. Native gates alone do not
+establish NIC noninterference. Any long qualification must be submitted as one
+fail-stop continuation queue, handed back after healthy startup.
+
+Install only while the Hub/Processor Agent has stopped and drained the receiver,
+using the existing current-only installation procedure. Do not run a second
+receiver or restart the old one. Later monitor-only updates use
+`scripts/install_monitor.sh`; no observation or receiver restart is needed.
+Failure keeps evidence and stops the failed component without rollback.
+
+Design references: [MeerKAT SDP signal-display architecture](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/1333067787/Meerkat%2BSDP%2BCode%2BRepositories%2Band%2BTechnical%2BDocumentation),
+[CASA plotms axes and vector averaging](https://casadocs.readthedocs.io/en/latest/api/tt/casaplotms.plotms.html).

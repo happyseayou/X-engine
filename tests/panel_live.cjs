@@ -13,11 +13,11 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
   const value=await status.json();assert.equal(value.backend.available,false);assert.equal(value.valid_data,false);assert.equal(value.running,false);
   assert.equal((await page.request.get(base+'/health/live')).status(),200);
   assert.equal((await page.request.get(base+'/health/ready')).status(),503);
-  await page.goto(base);await page.waitForFunction(()=>document.querySelector('#connection').textContent==='X-engine已停止');
-  assert.equal(await page.locator('#verdict').textContent(),'没有实时合格结论');assert.equal(await page.locator('#errors').textContent(),'—');
-  for(const id of ['start','stop','read','apply','zero','recordStart','recordStop'])assert.ok(await page.locator('#'+id).isDisabled(),id);
-  assert.equal(await page.locator('#phasePlot svg').count(),0);assert.ok(!(await page.locator('#notice').textContent()).includes('error sending request'));
-  assert.equal(await page.locator('#backendInfo a').getAttribute('href'),'http://192.168.99.119/');
+  await page.goto(base);await page.waitForFunction(()=>['backend_stopped','backend_failed','backend_disconnected'].includes(document.querySelector('#connection').textContent));
+  assert.equal(await page.locator('#phase').textContent(),'—');assert.equal(await page.locator('#count').textContent(),'—');
+  for(const id of ['start','stop','zero','recordStart','recordStop'])assert.equal(await page.locator('#'+id).count(),0,id);
+  assert.ok(!(await page.locator('#notice').textContent()).includes('error sending request'));
+  assert.ok((await page.locator('#hubLink').getAttribute('href')).startsWith('http://192.168.99.119/'));
   await page.screenshot({path:path.join(output,'deployed-desktop.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});await page.waitForTimeout(300);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));

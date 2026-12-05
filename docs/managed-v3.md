@@ -270,3 +270,9 @@ retains the actual count and its reason. Window membership follows the approved
 sample grid, with a bounded monotonic deadline for silence. Identity, grid, GPU
 and stalled-writer failures remain fatal; low coverage is reported as an alert.
 See [current qualification](../reports/stages/x_node_00_status.md).
+
+## Independent signal display
+
+Optional lossy `/api/monitor/v1/snapshot` feeds the separate 30 Hz display without
+changing managed control or science products. See [realtime monitor](realtime-monitor.md)
+for per-client selection, common-time F sampling, phase conventions and resource limits.

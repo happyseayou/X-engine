@@ -89,6 +89,7 @@ mod affinity;
 mod capacity;
 mod mapped;
 mod quality;
+mod monitor;
 #[cfg(all(test, feature = "cuda"))]
 mod mapped_tests;
 const BASE: u64 = 32_000_000;
@@ -124,6 +125,7 @@ struct Ownership {
     active: bool,
 }
 struct View {
+    display: Option<Arc<monitor::Display>>,
     state: String,
     error: Option<String>,
     probe: Value,
@@ -157,6 +159,7 @@ struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            display: None,
             state: "IDLE".into(),
             error: None,
             probe: json!({"ready":false,"evidence":[]}),
@@ -277,7 +280,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -364,6 +367,7 @@ impl Engine {
             approvals::validate_all(&c, &a)?;
             *self.view.lock() = View::default();
             self.view.lock().state = "PROBING".into();
+            self.view.lock().display = monitor::Display::start(c.clone(), approvals::PacketApprovals::new(&c, &a)?, &self.config);
             let owner = Ownership {
                 contract: Some(c.clone()),
                 approvals: a.clone(),
@@ -608,6 +612,7 @@ impl Pipeline {
         } else {
             8192
         };
+        let board_count=c.boards.len();
         threads.handles.push(thread::Builder::new().name("x-compute".into()).spawn(move || {
             let result = (|| -> Result<()> {
                 let evidence = affinity::pin_current(cfg.gpu_cpu)?;
@@ -655,6 +660,7 @@ impl Pipeline {
             let cpu = config.rx_cpus[index % config.rx_cpus.len()];
             let role = format!("rx-{index}");
             let drop_on_full=config.packet_loss_policy=="bounded_missing";
+            let display=view.lock().display.clone();
 
             threads
                 .handles
@@ -722,6 +728,7 @@ impl Pipeline {
                                         let duplicates_before = q.duplicates;
                                         let drops_before=q.overflow_drops;
                                         q.push(h, payload, &r.ring, stride)?;
+                                        if let Some(display)=&display {if display.wants_raw(i%board_count) {if let Ok(common)=r.common(h) {display.raw(h,payload,common,i%board_count);}}}
                                         if q.overflow_drops!=drops_before {
                                             view.lock().user_ring_drops+=q.overflow_drops-drops_before;
                                         }
@@ -1135,6 +1142,7 @@ fn products(
                 v.recording["acquisition_result"] = json!("FAIL");
             }
             v.rows += 1;
+            if let Some(display)=&v.display {display.offer(&row);}
             v.product = Some(row);
             v.last = Instant::now();
         }
@@ -1227,6 +1235,7 @@ where
                         approved = staged;
                         packet_approvals = next_packet_approvals;
                         if let Some(m)=&mut mapped {m.update_approvals(&packet_approvals);}
+                        if let Some(display)=&view.lock().display {display.approve(packet_approvals.clone());}
                         Ok(json!({"approved":true}))
                     }
                     "bind_grid" => {
@@ -1249,6 +1258,7 @@ where
                             v.coverage=Some(quality::Coverage::new(c.bins().len()/256,c.pairs().len(),100,0.99));
                         }
                         first_deadline = Some(first_product_deadline(Instant::now(), origin, v.latest)?);
+                        if let Some(display)=&v.display {display.bind(origin);}
                         v.origin = Some(origin);
                         v.last = Instant::now();
                         v.state = "RECEIVING".into();
@@ -1623,6 +1633,7 @@ async fn live(State(e): State<Arc<Engine>>, Query(q): Query<BTreeMap<String, Str
 }
 fn router(e: Arc<Engine>) -> Router {
     Router::new()
+        .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v3/status", get(status))
         .route("/api/managed/v3/probing", get(probing))
         .route("/api/managed/v3/live", get(live))

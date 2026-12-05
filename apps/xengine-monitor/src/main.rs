@@ -27,6 +27,7 @@ use xengine_control::telemetry_proto::{
     TelemetryFrame,
 };
 mod current;
+mod display;
 
 #[derive(Parser)]
 struct Args {
@@ -38,6 +39,8 @@ struct Args {
     listen: String,
     #[arg(long)]
     validate_config: bool,
+    #[arg(long)]
+    boards_config: Option<PathBuf>,
 }
 #[derive(Clone)]
 struct AppState {
@@ -127,7 +130,7 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     if let Some(backend) = args.current_backend {
-        return current::run(backend, args.listen).await;
+        return current::run(backend, args.listen, args.boards_config).await;
     }
     let config: ClusterConfig = load_yaml(
         args.config

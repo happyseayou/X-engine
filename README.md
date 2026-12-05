@@ -13,6 +13,8 @@ systemd管理`xengine.service`；X不写F硬件，只读面板不提供启停或
 - 缺板只使有关基线无效，健康基线继续当前录制并判整场FAIL；进程/GPU/写盘
   故障交由Hub整体停止。真实多板时间资格未具备时禁止启动。
 
+独立只读可视化：[实时信号监视](docs/realtime-monitor.md)（30 Hz 目标绘图；F 短窗抽样，X 保持 100 ms 积分）。
+
 详细接口：[managed v3](docs/managed-v3.md)；文件定义：
 [节点科学输出](docs/node-output-contract.md)。规范组件注册表由Center-HUB维护，
 本仓库固定副本为`config/contracts/current.json`，构建和运行状态声明其SHA256。

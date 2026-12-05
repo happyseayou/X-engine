@@ -1,0 +1,350 @@
+//! Independent bounded display transport. Upstream GETs are allowlisted here;
+//! browser selections never become managed actions or Board hardware reads.
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    board_id: u16,
+    url: String,
+    device_uid: String,
+}
+struct Shared {
+    url: String,
+    client: reqwest::Client,
+    slots: AtomicU8,
+    status: RwLock<Value>,
+    boards: RwLock<Value>,
+    frames: [RwLock<Option<Arc<Vec<u8>>>>; 4],
+}
+struct Slot(Arc<Shared>, usize);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.frames[self.1].write().take();
+        self.0.slots.fetch_and(!(1 << self.1), Ordering::AcqRel);
+    }
+}
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct Selection {
+    reference: usize,
+    targets: String,
+    bin: Option<u32>,
+    from: Option<u32>,
+    to: Option<u32>,
+}
+impl Selection {
+    fn valid(&self) -> bool {
+        self.reference < 256
+            && !self.targets.is_empty()
+            && self.targets.split(',').count() <= 4
+            && self
+                .targets
+                .split(',')
+                .all(|v| v.parse::<usize>().is_ok_and(|n| n < 256))
+    }
+    fn query(&self, slot: usize) -> Vec<(&'static str, String)> {
+        let mut q = vec![
+            ("slot", slot.to_string()),
+            ("reference", self.reference.to_string()),
+            ("targets", self.targets.clone()),
+        ];
+        for (k, v) in [("bin", self.bin), ("from", self.from), ("to", self.to)] {
+            if let Some(v) = v {
+                q.push((k, v.to_string()));
+            }
+        }
+        q
+    }
+}
+async fn bounded(mut r: reqwest::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(r.status().is_success(), "upstream HTTP {}", r.status());
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        anyhow::ensure!(
+            out.len() + chunk.len() <= limit,
+            "upstream exceeds display byte budget"
+        );
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
+    let url = url.trim_end_matches('/').to_owned();
+    let parsed = reqwest::Url::parse(&url)?;
+    anyhow::ensure!(
+        parsed
+            .host_str()
+            .is_some_and(|v| v == "127.0.0.1" || v == "localhost" || v == "[::1]" || v == "::1"),
+        "display upstream must be loopback"
+    );
+    let definitions: Vec<Board> = boards
+        .map(|p| {
+            std::fs::read(p)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| Ok(serde_json::from_slice(&b)?))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    anyhow::ensure!(definitions.len() <= 32, "maximum 32 cached board monitors");
+    let mut board_ids = std::collections::BTreeSet::new();
+    for b in &definitions {
+        anyhow::ensure!(
+            board_ids.insert(b.board_id),
+            "duplicate board cache identity"
+        );
+        let u = reqwest::Url::parse(&b.url)?;
+        anyhow::ensure!(
+            u.scheme() == "http"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && !b.device_uid.is_empty(),
+            "invalid board cache binding"
+        );
+    }
+    let shared = Arc::new(Shared {
+        url,
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_millis(700))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?,
+        slots: AtomicU8::new(0),
+        status: RwLock::new(json!({"state":"connecting","valid_data":false})),
+        boards: RwLock::new(json!([])),
+        frames: std::array::from_fn(|_| RwLock::new(None)),
+    });
+    let state = shared.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let status = async {
+                let r = state
+                    .client
+                    .get(format!("{}/api/status", state.url))
+                    .send()
+                    .await?;
+                let b = bounded(r, 2 * 1024 * 1024).await?;
+                Ok::<Value, anyhow::Error>(serde_json::from_slice(&b)?)
+            }
+            .await;
+            let value = match status {
+                Ok(v) => v,
+                Err(e) => {
+                    super::current::unavailable(
+                        std::path::Path::new("/var/lib/xengine/failure.json"),
+                        e.to_string(),
+                    )
+                    .await
+                }
+            };
+            *state.status.write() = value;
+        }
+    });
+    let permits = Arc::new(tokio::sync::Semaphore::new(2));
+    *shared.boards.write() = json!(definitions
+        .iter()
+        .map(|b| json!({"board_id":b.board_id,"state":"connecting"}))
+        .collect::<Vec<_>>());
+    for (index, b) in definitions.into_iter().enumerate() {
+        let state = shared.clone();
+        let permits = permits.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Ok(_permit) = permits.acquire().await else {
+                    break;
+                };
+                let result = async {
+                    // info and calibration/monitor read cached process/file state; neither takes the MMIO lock.
+                    let r = state
+                        .client
+                        .get(format!("{}/api/v2/info", b.url.trim_end_matches('/')))
+                        .send()
+                        .await?;
+                    let info: Value = serde_json::from_slice(&bounded(r, 65536).await?)?;
+                    anyhow::ensure!(
+                        info["result"]["device_uid"] == b.device_uid
+                            || info["device_uid"] == b.device_uid,
+                        "board identity mismatch"
+                    );
+                    let r = state
+                        .client
+                        .get(format!(
+                            "{}/api/v2/rfdc/calibration/monitor",
+                            b.url.trim_end_matches('/')
+                        ))
+                        .send()
+                        .await?;
+                    Ok::<Value, anyhow::Error>(serde_json::from_slice(
+                        &bounded(r, 1024 * 1024).await?,
+                    )?)
+                }
+                .await;
+                let health = match result {
+                    Ok(v) => json!({"board_id":b.board_id,"state":"cached","cache":v}),
+                    Err(e) => {
+                        json!({"board_id":b.board_id,"state":"unavailable","error":e.to_string()})
+                    }
+                };
+                if let Some(item) = state
+                    .boards
+                    .write()
+                    .as_array_mut()
+                    .and_then(|v| v.get_mut(index))
+                {
+                    *item = health;
+                }
+            }
+        });
+    }
+    Ok(Router::new()
+        .route("/api/monitor/v1/status", get(status))
+        .route("/api/monitor/v1/catalog", get(catalog))
+        .route("/api/monitor/v1/snapshot", get(snapshot))
+        .route("/api/monitor/v1/stream", get(stream))
+        .with_state(shared))
+}
+async fn status(State(s): State<Arc<Shared>>) -> Json<Value> {
+    Json(
+        json!({"schema":"xengine.monitor.status.v1","backend":s.status.read().clone(),"boards":s.boards.read().clone(),"clients":s.slots.load(Ordering::Relaxed).count_ones(),"render_hz":30,"max_clients":4}),
+    )
+}
+async fn catalog(State(s): State<Arc<Shared>>) -> Json<Value> {
+    let v = s.frames.iter().find_map(|f| {
+        f.read()
+            .as_ref()
+            .and_then(|v| serde_json::from_slice::<Value>(v).ok())
+            .map(|v| v["catalog"].clone())
+    });
+    Json(v.unwrap_or_else(|| json!({"inputs":s.status.read()["inputs"],"render_hz":30})))
+}
+async fn snapshot(State(s): State<Arc<Shared>>) -> impl IntoResponse {
+    let frame = s.frames.iter().find_map(|f| f.read().clone());
+    match frame {
+        Some(v) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            v.as_ref().clone(),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            b"{\"error\":\"no active display snapshot\"}".to_vec(),
+        ),
+    }
+}
+async fn stream(
+    State(s): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    // Reject cross-origin browser websocket requests, including control pages.
+    if let Some(origin) = headers.get("origin") {
+        let same = origin
+            .to_str()
+            .ok()
+            .and_then(|v| reqwest::Url::parse(v).ok())
+            .and_then(|u| {
+                u.host_str().map(|h| {
+                    format!(
+                        "{}{}",
+                        h,
+                        u.port().map(|p| format!(":{p}")).unwrap_or_default()
+                    )
+                })
+            })
+            == headers
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_owned);
+        if !same {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let slot = (0..4).find(|i| {
+        s.slots
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |mask| {
+                if mask & (1 << i) == 0 {
+                    Some(mask | (1 << i))
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    });
+    let Some(slot) = slot else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "four display clients maximum",
+        )
+            .into_response();
+    };
+    let guard = Slot(s, slot);
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| session(socket, guard))
+}
+async fn session(socket: WebSocket, guard: Slot) {
+    let s = &guard.0;
+    let (mut out, mut input) = socket.split();
+    let mut selection: Option<Selection> = None;
+    let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut status_tick = std::time::Instant::now();
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            msg=input.next()=>match msg {
+                Some(Ok(Message::Text(v)))=>match serde_json::from_str::<Selection>(&v) {
+                    Ok(v) if v.valid()=>{selection=Some(v);s.frames[guard.1].write().take();},
+                    _=>break,
+                },
+                Some(Ok(Message::Ping(v)))=>{if tokio::time::timeout(Duration::from_millis(100),out.send(Message::Pong(v))).await.is_err(){break;}},
+                Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
+                _=>(),
+            },
+            _=tick.tick()=> {
+                if status_tick.elapsed()>=Duration::from_secs(1) {status_tick=std::time::Instant::now();
+                    let status=json!({"type":"status","backend":s.status.read().clone(),"boards":s.boards.read().clone(),"transport_failures":failures}).to_string();
+                    if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(status.into()))).await,Ok(Ok(()))){break;}
+                }
+                let Some(sel)=&selection else {continue;};
+                let response=s.client.get(format!("{}/api/monitor/v1/snapshot",s.url)).query(&sel.query(guard.1)).timeout(Duration::from_millis(250)).send().await;
+                let bytes=match response {Ok(r)=>bounded(r,8*1024*1024).await,Err(e)=>Err(e.into())};
+                let bytes=match bytes {Ok(v)=>v,Err(_)=>{failures=failures.saturating_add(1);if failures%30==1 {let msg=json!({"type":"unavailable","message":"显示数据暂不可用；等待后端能力或新产品","transport_failures":failures}).to_string();if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(msg.into()))).await,Ok(Ok(()))){break;}}continue;}};
+                *s.frames[guard.1].write()=Some(Arc::new(bytes.clone()));
+                if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Binary(bytes.into()))).await,Ok(Ok(()))){break;}
+            }
+        }
+    }
+}

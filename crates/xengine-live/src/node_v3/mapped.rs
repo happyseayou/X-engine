@@ -515,6 +515,11 @@ impl DataPlane {
     fn observe(&mut self, c: &Contract, view: &Arc<Mutex<View>>, bound: bool) -> Result<()> {
         let mut v = view.lock();
         if self.last_diagnostic.elapsed()>=Duration::from_secs(1) {
+            if let Some(display)=&v.display {
+                let high=self.rings.iter().any(|r|r.ring.len()>r.ring.capacity() as u64/4)
+                    || self.prepared.as_ref().is_some_and(|s|s.queued()>=4);
+                display.pressure(high);
+            }
             v.compute["pipeline"] = json!({"scope":"lifetime_science_batches_excluding_startup_warmup",
                 "batches":self.batches.to_string(),"spectra":self.spectra.to_string(),
                 "mean_batch_spectra":if self.batches==0 {0.} else {self.spectra as f64/self.batches as f64},

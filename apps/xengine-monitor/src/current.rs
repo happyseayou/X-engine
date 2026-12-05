@@ -19,7 +19,8 @@ struct Backend {
     client: reqwest::Client,
     failure_path: PathBuf,
 }
-pub async fn run(url: String, listen: String) -> Result<()> {
+pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result<()> {
+    let display = super::display::router(url.clone(), boards)?;
     let state = Arc::new(Backend {
         url,
         failure_path: "/var/lib/xengine/failure.json".into(),
@@ -61,6 +62,24 @@ pub async fn run(url: String, listen: String) -> Result<()> {
                 )
             }),
         )
+        .route(
+            "/model.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/model.js"),
+                )
+            }),
+        )
+        .route(
+            "/plots.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/plots.js"),
+                )
+            }),
+        )
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/live",
@@ -68,7 +87,8 @@ pub async fn run(url: String, listen: String) -> Result<()> {
         )
         .route("/health/ready", get(ready))
         .route("/api/{*path}", any(proxy))
-        .with_state(state);
+        .with_state(state)
+        .merge(display);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -225,15 +245,18 @@ fn unix_ms(time: SystemTime) -> Option<String> {
         .ok()
         .map(|value| value.as_millis().to_string())
 }
-async fn failure(b: &Backend, status_read: bool, error: String) -> Response {
-    let prior = std::fs::read_to_string(&b.failure_path)
+pub(super) async fn unavailable(path: &std::path::Path, error: String) -> Value {
+    let prior = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|value| {
             json!({"historical":true,"details":value,
-            "recorded_at_unix_ms":std::fs::metadata(&b.failure_path).ok()
+            "recorded_at_unix_ms":std::fs::metadata(path).ok()
                 .and_then(|m| m.modified().ok()).and_then(unix_ms)})
         });
+    offline_status(services().await, prior, error)
+}
+async fn failure(b: &Backend, status_read: bool, error: String) -> Response {
     // Status remains inspectable independently; data/control requests and
     // readiness still fail, and never expose cached products as live data.
     response(
@@ -242,7 +265,7 @@ async fn failure(b: &Backend, status_read: bool, error: String) -> Response {
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        offline_status(services().await, prior, error),
+        unavailable(&b.failure_path, error).await,
     )
 }
 
