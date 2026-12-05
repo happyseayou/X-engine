@@ -31,4 +31,27 @@ export function trend(rows,reference,target,focus,unwrapped=false){
     return {x:relativeSeconds(row.end_sample0,anchor),y:value,break:discontinuity||!finite(value)||Boolean(cell?.flags)};
   });
 }
-export function frequency(bin,c){return c.center_hz+(bin<2048?bin:bin-4096)*c.sample_rate_hz/4096;}
+export function frequency(bin,c,input=0){const sense=c.instrument?.[input]?.analytic_sense;return c.center_hz+(sense===-1?-1:1)*(bin<2048?bin:bin-4096)*c.sample_rate_hz/4096;}
+
+// A quicklook is a sequence of sampled bursts, not a continuous 30 Hz feed.
+// Keep the measured frames; never invent missing spectra between bursts.
+export function previewWaterfall(rows,input,seconds=60){
+ if(!rows.length)return {rows:[],frames:0,span:0};
+ const end=rows.at(-1).end_sample0;
+ const visible=rows.filter(r=>relativeSeconds(r.end_sample0,end)>=-seconds);
+ return {rows:visible.map(r=>r.power.find(p=>p.input===input)?.db||r.bins.map(()=>null)),frames:visible.length,span:visible.length?relativeSeconds(visible.at(-1).end_sample0,visible[0].start_sample0):0};
+}
+export function receiveCounters(status){
+ const r=status?.receive_integrity;
+ const exact=v=>typeof v==='string'&&/^\d+$/.test(v)?v:typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?String(v):null;
+ const kernel=exact(r?.kernel_drops),ring=exact(r?.user_ring_drops);
+ return {kernel,ring,known_drops:kernel!==null&&ring!==null?(BigInt(kernel)+BigInt(ring)).toString():null,
+ received:exact(status?.packets),duplicates:exact(r?.duplicates_or_late),late:exact(status?.late_packets),quarantined:exact(status?.quarantined_packets),preroll:exact(r?.discarded_predeclared_preroll_packets)};
+}
+
+export function dataUTC(sample0,c){
+ const b=String(c.boards?.[0]?.board_id),m=c.sky_time?.boards?.[b];if(!m)return null;
+ const raw=BigInt(sample0)+BigInt(c.raw_sample0_offsets?.[b]||'0');
+ const ns=BigInt(m.anchor_utc_ns)+(raw-BigInt(m.anchor_raw_sample0))*1000000000n/320000000n;
+ return new Date(Number(ns/1000000n)).toISOString();
+}

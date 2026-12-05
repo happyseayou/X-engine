@@ -1,5 +1,5 @@
 import {finite} from './model.js';
-const colors=['#50d7cf','#f6ba69','#b3a1ff','#f280aa'];export {colors};
+const colors=Array.from({length:256},(_,i)=>`hsl(${(i*137.508)%360} 72% 68%)`);export {colors};
 function surface(canvas){const dpr=Math.min(devicePixelRatio||1,2),w=Math.max(200,canvas.clientWidth),h=Math.max(140,canvas.clientHeight);if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);}const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);return {ctx,w,h};}
 export function line(canvas,series,{min,max,xlabel='原始 bin',ylabel='',fixedX=null}={}){
  const {ctx:c,w,h}=surface(canvas),left=58,right=w-16,top=16,bottom=h-32;
@@ -26,4 +26,46 @@ export class Heatmap {
  if(this.gl){const g=this.gl;g.viewport(0,0,canvas.width,canvas.height);g.useProgram(this.program);g.bindTexture(g.TEXTURE_2D,this.texture);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,width,height,0,g.RGBA,g.UNSIGNED_BYTE,data);g.drawArrays(g.TRIANGLES,0,3);}else{const tmp=new OffscreenCanvas(width,height);tmp.getContext('2d').putImageData(new ImageData(data,width,height),0,0);this.fallback.imageSmoothingEnabled=false;this.fallback.drawImage(tmp,0,0,canvas.width,canvas.height);}return {min:lo,max:hi};
  }
 }
-export function phasor(canvas,points){const {ctx:c,w,h}=surface(canvas),cx=w/2,cy=h/2,r=Math.min(w,h)*.36;c.strokeStyle='#344b60';c.lineWidth=1;c.beginPath();c.arc(cx,cy,r,0,Math.PI*2);c.moveTo(cx-r,cy);c.lineTo(cx+r,cy);c.moveTo(cx,cy-r);c.lineTo(cx,cy+r);c.stroke();points.forEach((p,i)=>{if(!p?.mean)return;const a=Math.atan2(p.mean[1],p.mean[0]),len=finite(p.coherence)?Math.min(p.coherence,1):.8;c.strokeStyle=colors[i%4];c.lineWidth=3;c.beginPath();c.moveTo(cx,cy);c.lineTo(cx+r*len*Math.cos(a),cy-r*len*Math.sin(a));c.stroke();});c.fillStyle='#9cafbf';c.font='12px system-ui';c.fillText('0°',cx+r+5,cy);c.fillText('+90°',cx-16,cy-r-9);}
+// One fixed texture per waterfall. New products upload one row, never the
+// entire history. Quantiles are sampled from new rows rather than sorting an
+// ever-growing history on the browser's render thread.
+export class Waterfall {
+ constructor(canvas,capacity=600,mode='power'){
+  this.canvas=canvas;this.capacity=capacity;this.mode=mode;this.width=0;this.next=0;this.sequence=null;this.low=0;this.high=1;this.changed=true;
+  this.gl=canvas.getContext('webgl2',{alpha:false,antialias:false});
+  if(!this.gl){this.ctx=canvas.getContext('2d');return;}
+  const g=this.gl,shader=(kind,src)=>{const s=g.createShader(kind);g.shaderSource(s,src);g.compileShader(s);if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));return s;};
+  const p=g.createProgram();g.attachShader(p,shader(g.VERTEX_SHADER,'#version 300 es\nprecision highp float;out vec2 uv;void main(){vec2 q=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=vec2(q.x,1.0-q.y);gl_Position=vec4(q*2.0-1.0,0,1);}'));
+  g.attachShader(p,shader(g.FRAGMENT_SHADER,'#version 300 es\nprecision highp float;in vec2 uv;out vec4 color;uniform sampler2D image;uniform int cursor;uniform int rows;uniform int cols;uniform int phaseMode;uniform vec2 levels;void main(){int y=(cursor+min(rows-1,int(uv.y*float(rows))))%rows;float v=texelFetch(image,ivec2(min(cols-1,int(uv.x*float(cols))),y),0).r;if(isnan(v)){color=vec4(.15,.19,.23,1.);return;}if(phaseMode==1){float h=(v+180.)/60.;vec3 rgb=clamp(abs(mod(h+vec3(0,4,2),6.)-3.)-1.,0.,1.);color=vec4(.2+.72*rgb,1.);}else{float t=clamp((v-levels.x)/max(.001,levels.y-levels.x),0.,1.);color=vec4((vec3(27,48,125)+t*vec3(200,175,-35))/255.,1.);}}'));
+  g.linkProgram(p);if(!g.getProgramParameter(p,g.LINK_STATUS))throw Error(g.getProgramInfoLog(p));this.program=p;this.texture=g.createTexture();
+ }
+ clear(){this.sequence=null;this.next=0;this.width=0;this.changed=true;this.initialized=false;if(this.gl){this.gl.clearColor(.15,.19,.23,1);this.gl.clear(this.gl.COLOR_BUFFER_BIT);}else this.ctx.clearRect(0,0,this.canvas.width,this.canvas.height);}
+ push(sequence,values){
+  const key=BigInt(sequence);if(this.sequence!==null&&key<=this.sequence)return false;
+  const width=values.length;if(!width)return false;
+  if(width!==this.width){this.width=width;this.next=0;this.sequence=null;this.row=new Float32Array(width);this.empty=new Float32Array(width).fill(NaN);this.data=new Float32Array(width*this.capacity).fill(NaN);this.initialized=false;
+   if(this.gl){const g=this.gl;g.bindTexture(g.TEXTURE_2D,this.texture);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_WRAP_S,g.CLAMP_TO_EDGE);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_WRAP_T,g.CLAMP_TO_EDGE);g.texImage2D(g.TEXTURE_2D,0,g.R32F,width,this.capacity,0,g.RED,g.FLOAT,this.data);}
+  }
+  const upload=row=>{this.data.set(row,this.next*width);if(this.gl){const g=this.gl;g.bindTexture(g.TEXTURE_2D,this.texture);g.texSubImage2D(g.TEXTURE_2D,0,0,this.next,width,1,g.RED,g.FLOAT,row);}this.next=(this.next+1)%this.capacity;};
+  if(this.sequence!==null){const missing=Number(key-this.sequence-1n);for(let i=0;i<Math.min(this.capacity,missing);i++)upload(this.empty);}
+  const sample=[];for(let i=0;i<width;i++){const v=values[i];this.row[i]=finite(v)?v:NaN;if(finite(v))sample.push(v);}
+  if(this.mode==='power'&&sample.length){sample.sort((a,b)=>a-b);const a=sample[Math.floor(sample.length*.05)],b=sample[Math.floor(sample.length*.98)];this.low=this.initialized?this.low*.98+a*.02:a;this.high=this.initialized?this.high*.98+b*.02:b;this.initialized=true;}
+  upload(this.row);this.sequence=key;this.changed=true;return true;
+ }
+ draw(){
+  if(!this.width)return;const canvas=this.canvas,w=Math.max(200,canvas.clientWidth),h=Math.max(160,canvas.clientHeight);
+  const resized=canvas.width!==w||canvas.height!==h;if(resized){canvas.width=w;canvas.height=h;}
+  if(!this.changed&&!resized)return;
+  if(this.gl){const g=this.gl,p=this.program;g.viewport(0,0,w,h);g.useProgram(p);g.bindTexture(g.TEXTURE_2D,this.texture);for(const [k,v]of Object.entries({cursor:this.next,rows:this.capacity,cols:this.width,phaseMode:this.mode==='phase'?1:0}))g.uniform1i(g.getUniformLocation(p,k),v);g.uniform2f(g.getUniformLocation(p,'levels'),this.low,this.high);g.drawArrays(g.TRIANGLES,0,3);
+  }else{
+   if(this.lastFallback&&performance.now()-this.lastFallback<200&&!resized)return;this.lastFallback=performance.now();
+   this.bitmap??=new OffscreenCanvas(this.width,this.capacity);if(this.bitmap.width!==this.width)this.bitmap.width=this.width;
+   this.pixels??=new Uint8ClampedArray(this.width*this.capacity*4);if(this.pixels.length!==this.width*this.capacity*4)this.pixels=new Uint8ClampedArray(this.width*this.capacity*4);
+   for(let y=0;y<this.capacity;y++)for(let x=0;x<this.width;x++){const v=this.data[((this.next+y)%this.capacity)*this.width+x];this.pixels.set(rgba(finite(v)?(this.mode==='phase'?v:(v-this.low)/Math.max(.001,this.high-this.low)):null,this.mode),(y*this.width+x)*4);}
+   this.bitmap.getContext('2d').putImageData(new ImageData(this.pixels,this.width,this.capacity),0,0);this.ctx.imageSmoothingEnabled=false;this.ctx.drawImage(this.bitmap,0,0,w,h);
+  }
+  this.changed=false;
+ }
+ dispose(){if(this.gl){this.gl.deleteTexture(this.texture);this.gl.deleteProgram(this.program);}this.data=null;this.pixels=null;}
+}
+export function phasor(canvas,points){const {ctx:c,w,h}=surface(canvas),cx=w/2,cy=h/2,r=Math.min(w,h)*.36;c.strokeStyle='#344b60';c.lineWidth=1;c.beginPath();c.arc(cx,cy,r,0,Math.PI*2);c.moveTo(cx-r,cy);c.lineTo(cx+r,cy);c.moveTo(cx,cy-r);c.lineTo(cx,cy+r);c.stroke();let arrows=0;points.forEach((p,i)=>{if(!p?.mean||!finite(p.coherence)||!p.mean.every(finite)||p.mean.every(v=>v===0)||p.count!==undefined&&BigInt(p.count)===0n)return;const a=Math.atan2(p.mean[1],p.mean[0]),len=Math.max(0,Math.min(p.coherence,1)),x=cx+r*len*Math.cos(a),y=cy-r*len*Math.sin(a);c.strokeStyle=colors[(p.target??i)%colors.length];c.fillStyle=c.strokeStyle;c.lineWidth=2.5;c.beginPath();c.moveTo(cx,cy);c.lineTo(x,y);c.stroke();c.beginPath();c.moveTo(x,y);c.lineTo(x-9*Math.cos(a-.45),y+9*Math.sin(a-.45));c.lineTo(x-9*Math.cos(a+.45),y+9*Math.sin(a+.45));c.closePath();c.fill();c.font='12px system-ui';c.fillText(p.label??String(p.target??i),x+8,y-8+i*13);arrows++;});canvas.dataset.arrows=String(arrows);c.fillStyle='#9cafbf';c.font='12px system-ui';c.fillText('Re / 0°',cx+r+5,cy);c.fillText('Im / +90°',cx-30,cy-r-9);}

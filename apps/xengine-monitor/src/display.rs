@@ -35,6 +35,7 @@ struct Shared {
     slots: AtomicU8,
     status: RwLock<Value>,
     boards: RwLock<Value>,
+    network: RwLock<Value>,
     frames: [RwLock<Option<Arc<Vec<u8>>>>; 4],
 }
 struct Slot(Arc<Shared>, usize);
@@ -52,12 +53,16 @@ struct Selection {
     bin: Option<u32>,
     from: Option<u32>,
     to: Option<u32>,
+    spectrum_target: Option<usize>,
+    view: Option<String>,
+    flow_control: bool,
+    paused: bool,
 }
 impl Selection {
     fn valid(&self) -> bool {
         self.reference < 256
             && !self.targets.is_empty()
-            && self.targets.split(',').count() <= 4
+            && self.targets.split(',').count() <= 256
             && self
                 .targets
                 .split(',')
@@ -74,6 +79,8 @@ impl Selection {
                 q.push((k, v.to_string()));
             }
         }
+        if let Some(t)=self.spectrum_target{q.push(("spectrum_target",t.to_string()));}
+        if let Some(v)=&self.view{q.push(("view",v.clone()));}
         q
     }
 }
@@ -131,6 +138,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         slots: AtomicU8::new(0),
         status: RwLock::new(json!({"state":"connecting","valid_data":false})),
         boards: RwLock::new(json!([])),
+        network: RwLock::new(json!({})),
         frames: std::array::from_fn(|_| RwLock::new(None)),
     });
     let state = shared.clone();
@@ -159,6 +167,19 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
                     .await
                 }
             };
+            let interfaces=value["receive_startup"].as_array().into_iter().flatten().filter_map(|r|r["interface"].as_str()).collect::<std::collections::BTreeSet<_>>();
+            let mut network=serde_json::Map::new();
+            for name in interfaces {
+                if name.is_empty() || !name.bytes().all(|c|c.is_ascii_alphanumeric()||b"_-.:".contains(&c)){continue;}
+                let mut fields=serde_json::Map::new();
+                for counter in ["rx_packets","rx_bytes","rx_dropped","rx_errors","rx_missed_errors"] {
+                    if let Ok(v)=tokio::fs::read_to_string(format!("/sys/class/net/{name}/statistics/{counter}")).await {
+                        if let Ok(n)=v.trim().parse::<u64>(){fields.insert(counter.into(),json!(n.to_string()));}
+                    }
+                }
+                fields.insert("scope".into(),json!("OS interface lifetime; includes unselected traffic"));network.insert(name.into(),Value::Object(fields));
+            }
+            *state.network.write()=Value::Object(network);
             *state.status.write() = value;
         }
     });
@@ -230,7 +251,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
 }
 async fn status(State(s): State<Arc<Shared>>) -> Json<Value> {
     Json(
-        json!({"schema":"xengine.monitor.status.v1","backend":s.status.read().clone(),"boards":s.boards.read().clone(),"clients":s.slots.load(Ordering::Relaxed).count_ones(),"render_hz":30,"max_clients":4}),
+        json!({"schema":"xengine.monitor.status.v1","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"clients":s.slots.load(Ordering::Relaxed).count_ones(),"render_hz":30,"max_clients":4}),
     )
 }
 async fn catalog(State(s): State<Arc<Shared>>) -> Json<Value> {
@@ -322,12 +343,17 @@ async fn session(socket: WebSocket, guard: Slot) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status_tick = std::time::Instant::now();
     let mut failures = 0u32;
+    let mut ready=true;
+    let mut previous_key=String::new();
     loop {
         tokio::select! {
             msg=input.next()=>match msg {
-                Some(Ok(Message::Text(v)))=>match serde_json::from_str::<Selection>(&v) {
-                    Ok(v) if v.valid()=>{selection=Some(v);s.frames[guard.1].write().take();},
-                    _=>break,
+                Some(Ok(Message::Text(v)))=>{
+                    if v.as_str()=="{\"type\":\"ready\"}" {ready=true;continue;}
+                    match serde_json::from_str::<Selection>(&v) {
+                        Ok(v) if v.valid()=>{selection=Some(v);ready=true;previous_key.clear();s.frames[guard.1].write().take();},
+                        _=>break,
+                    }
                 },
                 Some(Ok(Message::Ping(v)))=>{if tokio::time::timeout(Duration::from_millis(100),out.send(Message::Pong(v))).await.is_err(){break;}},
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
@@ -335,13 +361,21 @@ async fn session(socket: WebSocket, guard: Slot) {
             },
             _=tick.tick()=> {
                 if status_tick.elapsed()>=Duration::from_secs(1) {status_tick=std::time::Instant::now();
-                    let status=json!({"type":"status","backend":s.status.read().clone(),"boards":s.boards.read().clone(),"transport_failures":failures}).to_string();
+                    let status=json!({"type":"status","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"transport_failures":failures}).to_string();
                     if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(status.into()))).await,Ok(Ok(()))){break;}
                 }
                 let Some(sel)=&selection else {continue;};
+                if sel.paused || (sel.flow_control && !ready){continue;}
                 let response=s.client.get(format!("{}/api/monitor/v1/snapshot",s.url)).query(&sel.query(guard.1)).timeout(Duration::from_millis(250)).send().await;
                 let bytes=match response {Ok(r)=>bounded(r,8*1024*1024).await,Err(e)=>Err(e.into())};
                 let bytes=match bytes {Ok(v)=>v,Err(_)=>{failures=failures.saturating_add(1);if failures%30==1 {let msg=json!({"type":"unavailable","message":"显示数据暂不可用；等待后端能力或新产品","transport_failures":failures}).to_string();if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(msg.into()))).await,Ok(Ok(()))){break;}}continue;}};
+                if sel.flow_control {
+                    if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
+                        let key=format!("{}:{}:{}",v["catalog"]["observation_id"],v["science"]["sequence"],if sel.view.as_deref()==Some("science"){Value::Null}else{v["fast"]["sequence"].clone()});
+                        if key==previous_key{continue;}previous_key=key;
+                    }
+                    ready=false;
+                }
                 *s.frames[guard.1].write()=Some(Arc::new(bytes.clone()));
                 if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Binary(bytes.into()))).await,Ok(Ok(()))){break;}
             }

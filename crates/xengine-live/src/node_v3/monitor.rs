@@ -19,6 +19,8 @@ pub struct Selection {
     pub bin: Option<u32>,
     pub from: Option<u32>,
     pub to: Option<u32>,
+    pub spectrum_target: Option<usize>,
+    pub view: Option<String>,
 }
 impl Default for Selection {
     fn default() -> Self {
@@ -29,6 +31,8 @@ impl Default for Selection {
             bin: None,
             from: None,
             to: None,
+            spectrum_target: None,
+            view: None,
         }
     }
 }
@@ -43,10 +47,11 @@ impl Selection {
             self.slot < 4
                 && self.reference < n
                 && !targets.is_empty()
-                && targets.len() <= 4
+                && targets.len() <= n
                 && targets.iter().all(|i| *i < n),
-            "invalid display selection (four slots / four targets maximum)"
+            "invalid display selection for current input axis"
         );
+        ensure!(targets.iter().copied().collect::<BTreeSet<_>>().len()==targets.len() && self.spectrum_target.is_none_or(|t|targets.contains(&t)),"duplicate targets or unselected spectrum target");
         Ok(targets)
     }
     fn bins(&self, c: &Contract) -> Vec<u32> {
@@ -161,22 +166,29 @@ impl Display {
                         let slot=r.selection.slot;
                         if let Err(e)=r.selection.targets(c.inputs.len()) {let _=r.reply.send(Err(e));continue;}
                         leases[slot]=Some((r.selection.clone(),Instant::now()));
-                        let fast_window=fast.keys().next_back().copied();
+                        // Publish a completed sample window, or the previous
+                        // window once its deadline passed. Partial arrivals are
+                        // not separate display products.
+                        let expected=ma.load(Ordering::Relaxed).count_ones() as usize*c.assignments.iter().find(|a|a.node_id==c.node_id).map(|a|a.blocks.len()).unwrap_or(0)*8;
+                        let selected_fast=fast.iter().next_back().filter(|(_,p)|p.len()>=expected && expected>0)
+                            .or_else(||if fast.len()>1{fast.iter().next()}else{None})
+                            .or_else(||fast.iter().next_back().filter(|(_,p)|p.values().map(|p|p.at).min().is_some_and(|at|at.elapsed()>=Duration::from_millis(34))));
+                        let fast_window=selected_fast.map(|(w,_)|*w);
                         // Include data generation in cache; age is supplied separately.
-                        let key=format!("{}:{:?}:{}",current.as_ref().map(|(v,_)|v.start).unwrap_or(0),fast_window,fast.values().next_back().map(|p|p.len()).unwrap_or(0));
+                        let key=format!("{}:{:?}:{}",current.as_ref().map(|(v,_)|v.start).unwrap_or(0),fast_window,selected_fast.map(|(_,p)|p.len()).unwrap_or(0));
                         let result=(|| -> Result<Vec<u8>> {
                             let age=current.as_ref().map(|(_,at)|at.elapsed().as_millis() as u64);
                             let cached=cache[slot].as_ref().filter(|(s,k,_)|s==&r.selection && k==&key).map(|(_,_,v)|v.clone());
                             let body=if let Some(v)=cached {v} else {
                                 let science=current.as_ref().map(|(row,_)|science(&c,row,&r.selection)).transpose()?;
-                                let preview=fast.iter().next_back().map(|(window,p)|preview(&c,*window,p,&r.selection,grid.load(Ordering::Relaxed),stride)).transpose()?;
+                                let preview=selected_fast.map(|(window,p)|preview(&c,*window,p,&r.selection,grid.load(Ordering::Relaxed),stride)).transpose()?;
                                 let v=serde_json::to_vec(&json!({"schema":"xengine.monitor.frame.v1","catalog":catalog(&c),"science":science,"fast":preview}))?;
                                 ensure!(v.len()<=MAX_REPLY,"display reply exceeds 2 MiB budget");
                                 cache[slot]=Some((r.selection.clone(),key,v.clone()));v
                             };
                             let mut v:Value=serde_json::from_slice(&body)?;
                             v["science_age_ms"]=json!(age);
-                            v["fast_age_ms"]=json!(fast.values().next_back().and_then(|p|p.values().map(|p|p.at).max()).map(|t|t.elapsed().as_millis() as u64));v["dropped_products"]=json!(dr.load(Ordering::Relaxed).to_string());v["dropped_packets"]=json!(dp.load(Ordering::Relaxed).to_string());
+                            v["fast_age_ms"]=json!(selected_fast.and_then(|(_,p)|p.values().map(|p|p.at).max()).map(|t|t.elapsed().as_millis() as u64));v["dropped_products"]=json!(dr.load(Ordering::Relaxed).to_string());v["dropped_packets"]=json!(dp.load(Ordering::Relaxed).to_string());
                             v["active_clients"]=json!(cl.load(Ordering::Relaxed));
                             Ok(serde_json::to_vec(&v)?)
                         })();
@@ -314,7 +326,7 @@ impl Display {
 }
 fn catalog(c: &Contract) -> Value {
     let bins = c.bins();
-    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","base_dump_ms":100,"render_hz":30,"fast_window_spectra":8})
+    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"base_dump_ms":100,"render_hz":30,"fast_window_spectra":8})
 }
 fn pair(n: usize, a: usize, b: usize) -> usize {
     let (a, b) = (a.min(b), a.max(b));
@@ -372,7 +384,8 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
     }
     let mut bins = Vec::new();
     let mut autos = vec![Vec::<Option<f64>>::new(); n];
-    let mut traces = targets
+    let spectrum_targets=s.spectrum_target.map(|t|vec![t]).unwrap_or_else(||targets.clone());
+    let mut traces = spectrum_targets
         .iter()
         .map(|t| json!({"target":t,"real":[],"imag":[],"count":[],"flags":[]}))
         .collect::<Vec<_>>();
@@ -396,7 +409,7 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
                     (count > 0 && sum > 0).then(|| 10. * (sum as f64 / count as f64).log10()),
                 );
             }
-            for (trace, &target) in traces.iter_mut().zip(&targets) {
+            for (trace, &target) in traces.iter_mut().zip(&spectrum_targets) {
                 let (mut re, mut im, mut count, mut flags) = (0i128, 0i128, 0u128, 0u32);
                 for &bi in &indices {
                     let k = bi * pairs + pair(n, target, s.reference);
@@ -423,7 +436,7 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
         }
     }
     Ok(
-        json!({"sequence":row.dump_index.to_string(),"start_sample0":row.start.to_string(),"end_sample0":row.end.to_string(),"expected_spectra":row.provenance["expected_spectra"],"reference":s.reference,"focus_bin":focus,"bins":bins,"auto_db":autos,"traces":traces,"matrix":matrix,"contexts":stringify_u64(row.provenance.clone())}),
+        json!({"sequence":row.dump_index.to_string(),"start_sample0":row.start.to_string(),"end_sample0":row.end.to_string(),"expected_spectra":row.provenance["expected_spectra"],"reference":s.reference,"targets":targets,"focus_bin":focus,"bins":bins,"auto_db":autos,"traces":traces,"matrix":matrix,"contexts":stringify_u64(row.provenance.clone())}),
     )
 }
 // Preserve every integer in packet/model identities through JavaScript.
@@ -451,7 +464,7 @@ fn preview(
     let bins = selected.into_iter().step_by(decimation).collect::<Vec<_>>();
     let focus = s.bin.unwrap_or_else(|| bins.first().copied().unwrap_or(0));
     let ids = std::iter::once(s.reference)
-        .chain(targets.iter().copied())
+        .chain(targets.iter().copied().filter(|_|s.view.is_none()))
         .collect::<BTreeSet<_>>();
     let iq = |input: usize, bin: u32, t: usize| -> Option<(f64, f64, &Sample)> {
         let i = &c.inputs[input];
@@ -612,7 +625,10 @@ mod tests {
             ..Selection::default()
         }
         .targets(16)
-        .is_err());
+        .is_ok());
+        assert!(Selection {targets:(0..16).map(|i|i.to_string()).collect::<Vec<_>>().join(","),spectrum_target:Some(8),..Selection::default()}.targets(16).is_ok());
+        assert!(Selection {targets:"1,1".into(),..Selection::default()}.targets(16).is_err());
+        assert!(Selection {targets:"16".into(),..Selection::default()}.targets(16).is_err());
     }
     #[test]
     fn science_products_preserve_counts_support_and_phase_sign() {

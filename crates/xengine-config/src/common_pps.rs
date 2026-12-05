@@ -61,7 +61,9 @@ impl Proof {
             "commissioning requires real hardware data with relative time");
         let start=n(c["start_sample0"].as_str().context("bounded start")?)?;
         let end=n(c["end_sample0"].as_str().context("bounded end")?)?;
-        ensure!(end > start && end-start <= 310*320_000_000, "commissioning window exceeds 310 seconds");
+        // Duration belongs to observation control. PPS evidence constrains
+        // identity and the measured sample grid, independently of run length.
+        ensure!(end > start, "observation end must follow its start");
         let boards=c["boards"].as_array().context("boards")?;
         ensure!((2..=32).contains(&boards.len()) && boards.len()==self.boards.len(), "proof board coverage");
         let generation=n(&self.generation)?;
@@ -139,7 +141,7 @@ mod tests {
     #[test] fn measured_commissioning_admission_and_fail_closed_mutations() {
         let (p,c)=fixture();p.validate(&c).unwrap();
         let mut wrong=c.clone();wrong["time_kind"]=json!("tai");assert!(p.validate(&wrong).is_err());
-        wrong=c.clone();wrong["end_sample0"]=json!("199200000000");assert!(p.validate(&wrong).is_err());
+        wrong=c.clone();wrong["end_sample0"]=c["start_sample0"].clone();assert!(p.validate(&wrong).is_err());
         let mut q=p.clone();q.boards[1].edge_bracket_ns=["3000".into(),"4000".into()];assert!(q.validate(&c).is_err());
         q=p.clone();q.boards[1].actual_epoch_raw_sample0="12801000008".into();assert!(q.validate(&c).is_err());
         q=p.clone();q.boards[1].actual_commit_pps_count="51".into();assert!(q.validate(&c).is_err());
@@ -152,6 +154,20 @@ mod tests {
         let mut z=h;z.sync_generation+=1;assert!(p.validate_packet(&z).is_err());
         z=h;z.independent.receive_session_id+=1;assert!(p.validate_packet(&z).is_err());
         z=h;z.independent.time_mapping_id+=1;assert!(p.validate_packet(&z).is_err());
+    }
+    #[test] fn observation_duration_is_independent_of_pps_evidence() {
+        let (p,mut c)=fixture();
+        let start=n(c["start_sample0"].as_str().unwrap()).unwrap();
+        for seconds in [300u64,3600,86400] {
+            c["end_sample0"]=json!((start+seconds*320_000_000).to_string());
+            p.validate(&c).unwrap();
+        }
+        let mut q=p.clone();q.science_qualified=true;assert!(q.validate(&c).is_err());
+        q=p.clone();q.absolute_time_qualified=true;assert!(q.validate(&c).is_err());
+        let mut changed=c.clone();changed["end_sample0"]=json!((start-4096).to_string());assert!(p.validate(&changed).is_err());
+        changed=c.clone();changed["end_sample0"]=json!((start+1).to_string());assert!(p.validate(&changed).is_err());
+        changed=c.clone();changed["time_kind"]=json!("tai");assert!(p.validate(&changed).is_err());
+        q=p.clone();q.boards[1].actual_epoch_raw_sample0="12801000008".into();assert!(q.validate(&c).is_err());
     }
     #[test] fn v2_narrowband_uses_raw_ticks_and_measured_nonzero_origin() {
         let (mut p,mut c)=fixture();
