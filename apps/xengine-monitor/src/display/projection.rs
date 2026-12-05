@@ -1,0 +1,309 @@
+use super::{Selection, Shared};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
+
+const LOW_FRAME_BYTES: usize = 2300;
+const LOW_STATUS_BYTES: usize = 1400;
+
+fn low(selection: &Selection) -> bool {
+    selection.profile.as_deref() == Some("low")
+}
+
+fn f_view(selection: &Selection) -> bool {
+    selection.view.as_deref() == Some("fengine")
+}
+
+fn fast_chart(selection: &Selection) -> bool {
+    f_view(selection) && selection.chart.as_deref() != Some("autos")
+}
+
+pub(super) fn period(selection: &Selection) -> Duration {
+    let hz = match selection.profile.as_deref() {
+        Some("low") => 2,
+        Some("high") if fast_chart(selection) => 30,
+        Some("high") => 10,
+        _ if fast_chart(selection) => 10,
+        _ => 5,
+    };
+    Duration::from_nanos(1_000_000_000 / hz)
+}
+
+pub(super) fn sequence(frame: &Value, selection: &Selection) -> String {
+    format!(
+        "{}:{}",
+        frame["science"]["sequence"],
+        if fast_chart(selection) {
+            &frame["fast"]["sequence"]
+        } else {
+            &Value::Null
+        }
+    )
+}
+
+pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> String {
+    let source = state.status.read();
+    let mut backend = json!({});
+    for key in [
+        "state",
+        "valid_data",
+        "running",
+        "writer_active",
+        "observation_id",
+        "receiver_session_id",
+        "node_id",
+        "data_origin",
+        "time_kind",
+        "packets",
+        "quarantined_packets",
+        "late_packets",
+        "window_start_sample0",
+        "window_end_sample0",
+    ] {
+        if let Some(value) = source.get(key) {
+            backend[key] = value.clone();
+        }
+    }
+    for (section, keys) in [
+        (
+            "receive_integrity",
+            &[
+                "kernel_drops",
+                "user_ring_drops",
+                "duplicates_or_late",
+                "discarded_predeclared_preroll_packets",
+            ][..],
+        ),
+        ("display", &["dropped_products", "dropped_packets"][..]),
+        ("recording", &["state", "recording_id"][..]),
+    ] {
+        for &key in keys {
+            if let Some(value) = source[section].get(key) {
+                backend[section][key] = value.clone();
+            }
+        }
+    }
+    backend["block_count"] = json!(source["owned_blocks"].as_array().map(Vec::len));
+    let boards = if f_view(selection) && !low(selection) {
+        state
+            .boards
+            .read()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|board| {
+                let cache = board["cache"].get("result").unwrap_or(&board["cache"]);
+                json!({
+                    "board_id":board["board_id"], "state":board["state"],
+                    "cache":{
+                        "watchdog_updated_at_unix_ms":cache["watchdog_updated_at_unix_ms"],
+                        "watchdog_healthy":cache["watchdog_healthy"],
+                        "ams":{"temperature_c":cache["ams"]["temperature_c"]},
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let payload = json!({
+        "type":"status","backend":backend,"boards":boards,"transport_failures":failures
+    })
+    .to_string();
+    if low(selection) && payload.len() > LOW_STATUS_BYTES {
+        return json!({"type":"status","backend":{
+            "state":source["state"], "valid_data":source["valid_data"],
+            "receive_integrity":backend["receive_integrity"]
+        }})
+        .to_string();
+    }
+    payload
+}
+
+fn model_key(runs: &[Value]) -> String {
+    let contexts: BTreeSet<_> = runs
+        .iter()
+        .map(|r| json!([r["block"], r["contexts"], r["output_scales"]]).to_string())
+        .collect();
+    let mut hash = DefaultHasher::new();
+    contexts.hash(&mut hash);
+    format!("{:x}", hash.finish())
+}
+
+fn coverage(catalog: &Value, runs: &[Value]) -> Value {
+    let mut inputs = BTreeMap::<u64, Vec<usize>>::new();
+    for (index, input) in catalog["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(board) = input["board_id"].as_u64() {
+            inputs.entry(board).or_default().push(index);
+        }
+    }
+    let mut totals = BTreeMap::<(u64, u64), u64>::new();
+    for run in runs {
+        let Some(block) = run["block"]
+            .as_u64()
+            .or_else(|| run["block"].as_str()?.parse().ok())
+        else {
+            continue;
+        };
+        let count = run["spectra"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .or_else(|| run["spectra"].as_u64())
+            .unwrap_or(0);
+        for (&board, indices) in &inputs {
+            let valid = indices.iter().all(|&i| {
+                let value = &run["valid_inputs"][i];
+                value.as_str() == Some("1") || value.as_u64() == Some(1)
+            });
+            let total = totals.entry((board, block)).or_default();
+            if valid {
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+    json!(totals
+        .into_iter()
+        .map(|((board, block), count)| (board, block, count.to_string()))
+        .collect::<Vec<_>>())
+}
+
+fn sampled(values: &Value, indices: &[usize]) -> Value {
+    Value::Array(indices.iter().map(|&i| values[i].clone()).collect())
+}
+
+fn thin(product: &mut Value, limit: usize) {
+    let count = product["bins"].as_array().map_or(0, Vec::len);
+    if count <= limit {
+        return;
+    }
+    let step = count.div_ceil(limit.max(1));
+    let indices: Vec<_> = (0..count).step_by(step).collect();
+    product["transport_stride"] =
+        json!(product["transport_stride"].as_u64().unwrap_or(1) * step as u64);
+    product["bins"] = sampled(&product["bins"], &indices);
+    if let Some(traces) = product["traces"].as_array_mut() {
+        for trace in traces {
+            for key in ["real", "imag", "count", "flags"] {
+                if let Some(values) = trace.get(key) {
+                    trace[key] = sampled(values, &indices);
+                }
+            }
+        }
+    }
+    if let Some(autos) = product["auto_db"].as_array_mut() {
+        for values in autos {
+            *values = sampled(values, &indices);
+        }
+    }
+    if let Some(powers) = product["power"].as_array_mut() {
+        for power in powers {
+            power["db"] = sampled(&power["db"], &indices);
+        }
+    }
+}
+
+pub(super) fn frame(mut frame: Value, selection: &Selection, catalog: &Value) -> Option<Vec<u8>> {
+    frame["revision"] = json!(selection.revision);
+    frame["profile"] = json!(selection.profile);
+    if !fast_chart(selection) {
+        frame["fast"] = Value::Null;
+    }
+    let weak = low(selection);
+    if frame["science"].is_object() {
+        let science = &mut frame["science"];
+        let provenance = science["contexts"].take();
+        let runs = provenance["valid_runs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        science["model_key"] = json!(model_key(runs));
+        if f_view(selection) {
+            science["board_coverage"] = coverage(catalog, runs);
+        } else if let Some(traces) = science["traces"].as_array_mut() {
+            if let Some(target) = selection.spectrum_target {
+                traces.retain(|trace| trace["target"].as_u64() == Some(target as u64));
+            }
+        }
+        if selection.chart.as_deref() != Some("autos") {
+            science["auto_db"] = json!([]);
+        }
+        if f_view(selection) || selection.chart.as_deref() == Some("trend") {
+            science["traces"] = json!([]);
+            if selection.chart.as_deref() != Some("autos") {
+                science["bins"] = json!([]);
+            }
+        }
+        if f_view(selection) || weak {
+            if let Some(cells) = science["matrix"].as_array_mut() {
+                let reference = selection.reference as u64;
+                let targets: BTreeSet<u64> = selection
+                    .targets
+                    .split(',')
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                cells.retain(|cell| {
+                    let (i, j) = (cell["i"].as_u64(), cell["j"].as_u64());
+                    i == Some(reference) && j.is_some_and(|t| targets.contains(&t))
+                        || j == Some(reference) && i.is_some_and(|t| targets.contains(&t))
+                });
+            }
+        }
+    }
+    if let Some(fast) = frame["fast"].as_object_mut() {
+        if !selection.details || weak {
+            fast.remove("contexts");
+        }
+        if selection.chart.as_deref() == Some("fastTrend") {
+            fast.remove("power");
+            fast.remove("bins");
+        }
+    }
+
+    frame.as_object_mut()?.remove("catalog");
+    if !weak {
+        return serde_json::to_vec(&frame).ok();
+    }
+    // Startup/catalog metadata is sent separately. Recurring frames reserve room
+    // for the 1 Hz status message, even when a spectrum needs fewer plot points.
+    for limit in [64, 24, 8] {
+        thin(&mut frame["science"], limit);
+        thin(&mut frame["fast"], limit);
+        let bytes = serde_json::to_vec(&frame).ok()?;
+        if bytes.len() <= LOW_FRAME_BYTES {
+            return Some(bytes);
+        }
+    }
+    if let Some(science) = frame["science"].as_object_mut() {
+        for key in ["board_coverage", "traces", "bins", "auto_db"] {
+            science.remove(key);
+        }
+        if let Some(cells) = science.get_mut("matrix").and_then(Value::as_array_mut) {
+            let (a, b) = (
+                selection.reference,
+                selection.spectrum_target.unwrap_or(selection.reference),
+            );
+            cells.retain(|c| {
+                c["i"].as_u64() == Some(a.min(b) as u64) && c["j"].as_u64() == Some(a.max(b) as u64)
+            });
+        }
+    }
+    if let Some(fast) = frame["fast"].as_object_mut() {
+        fast.remove("bins");
+        fast.remove("power");
+        if let Some(phases) = fast.get_mut("phases").and_then(Value::as_array_mut) {
+            phases.retain(|p| p["target"].as_u64() == selection.spectrum_target.map(|v| v as u64));
+        }
+    }
+    let object = frame.as_object_mut()?;
+    object.insert("limited".into(), json!(true));
+    let bytes = serde_json::to_vec(&frame).ok()?;
+    (bytes.len() <= LOW_FRAME_BYTES).then_some(bytes)
+}

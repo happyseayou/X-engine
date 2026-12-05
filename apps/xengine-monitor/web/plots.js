@@ -1,7 +1,9 @@
 import {finite} from './model.js';
 const colors=Array.from({length:256},(_,i)=>`hsl(${(i*137.508)%360} 72% 68%)`);export {colors};
+// Wrapped phase has the same color at both ends of the scale.
+const phaseColors=[[53,69,102],[101,137,210],[166,199,201],[180,120,182],[53,69,102]];
 function surface(canvas){const dpr=Math.min(devicePixelRatio||1,2),w=Math.max(200,canvas.clientWidth),h=Math.max(140,canvas.clientHeight);if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);}const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);return {ctx,w,h};}
-export function line(canvas,series,{min,max,xlabel='原始 bin',ylabel='',fixedX=null}={}){
+export function line(canvas,series,{min,max,xlabel='原始 bin',ylabel='',fixedX=null,cursor=null}={}){
  const {ctx:c,w,h}=surface(canvas),left=58,right=w-16,top=16,bottom=h-32;
  const xs=series.flatMap(s=>s.points.filter(p=>finite(p.x)).map(p=>p.x)),ys=series.flatMap(s=>s.points.filter(p=>finite(p.y)).map(p=>p.y));
  let lo=min??(ys.length?ys.reduce((a,b)=>Math.min(a,b),Infinity):0),hi=max??(ys.length?ys.reduce((a,b)=>Math.max(a,b),-Infinity):1);if(lo===hi){lo-=1;hi+=1;}
@@ -9,12 +11,39 @@ export function line(canvas,series,{min,max,xlabel='原始 bin',ylabel='',fixedX
  c.font='12px system-ui';c.strokeStyle='#263b4b';c.fillStyle='#9cafbf';c.lineWidth=1;
  for(let i=0;i<=4;i++){const y=top+(bottom-top)*i/4;c.beginPath();c.moveTo(left,y);c.lineTo(right,y);c.stroke();c.fillText((hi-(hi-lo)*i/4).toFixed(hi-lo<3?2:0),5,y+4);}
  c.fillText(ylabel,left,12);c.fillText(xlabel,right-c.measureText(xlabel).width,h-5);
- c.fillText(xmin.toFixed(Math.abs(xmax-xmin)<10?2:0),left,bottom+17);const label=xmax.toFixed(Math.abs(xmax-xmin)<10?2:0);c.fillText(label,right-c.measureText(label).width,bottom+17);
+ for(let i=0;i<=4;i++){
+  const x=left+(right-left)*i/4,label=(xmin+(xmax-xmin)*i/4).toFixed(Math.abs(xmax-xmin)<10?2:0);
+  c.beginPath();c.moveTo(x,top);c.lineTo(x,bottom);c.stroke();
+  c.fillText(label,Math.min(right-c.measureText(label).width,Math.max(left,x-c.measureText(label).width/2)),bottom+17);
+ }
  c.save();c.beginPath();c.rect(left,top,right-left,bottom-top);c.clip();
- series.forEach((s,k)=>{c.strokeStyle=s.color||colors[k%colors.length];c.lineWidth=1.5;c.beginPath();let open=false,last=null;
- for(const p of s.points){if(!finite(p.y)||p.break||last!==null&&s.gap&&Math.abs(p.x-last)>s.gap){open=false;}if(finite(p.y)){const x=left+(p.x-xmin)/(xmax-xmin)*(right-left),y=bottom-(p.y-lo)/(hi-lo)*(bottom-top);if(open)c.lineTo(x,y);else c.moveTo(x,y);open=true;}last=p.x;}c.stroke();});c.restore();
+ series.forEach((s,k)=>{
+  c.strokeStyle=s.color||colors[k%colors.length];c.lineWidth=1.5;c.beginPath();
+  let last=null,points=0,x=0,y=0;
+  function endSegment(){
+   if(points===1) c.lineTo(x+1,y);
+   points=0;
+  }
+  for(const p of s.points){
+   if(!finite(p.y)||p.break||last!==null&&s.gap&&Math.abs(p.x-last)>s.gap) endSegment();
+   if(finite(p.y)){
+    x=left+(p.x-xmin)/(xmax-xmin)*(right-left);
+    y=bottom-(p.y-lo)/(hi-lo)*(bottom-top);
+    if(points) c.lineTo(x,y);else c.moveTo(x-0.5,y);
+    points++;
+   }
+   last=p.x;
+  }
+  endSegment();c.stroke();
+ });
+ if(finite(cursor)&&cursor>=xmin&&cursor<=xmax){
+  const x=left+(cursor-xmin)/(xmax-xmin)*(right-left);
+  c.strokeStyle='#54d8cf';c.lineWidth=1;c.beginPath();c.moveTo(x,top);c.lineTo(x,bottom);c.stroke();
+ }
+ c.restore();
+ return {min:lo,max:hi};
 }
-function rgba(v,mode){if(!finite(v))return [38,48,59,255];if(mode==='phase'){const hue=(v+180)/360*6;const x=1-Math.abs(hue%2-1);const a=hue<1?[1,x,0]:hue<2?[x,1,0]:hue<3?[0,1,x]:hue<4?[0,x,1]:hue<5?[x,0,1]:[1,0,x];return [...a.map(x=>Math.round(50+185*x)),255];}const t=Math.max(0,Math.min(1,v));return [Math.round(27+200*t),Math.round(48+175*t),Math.round(90+35*(1-t)),255];}
+function rgba(v,mode){if(!finite(v))return [38,48,59,255];if(mode==='phase'){const step=Math.max(0,Math.min(4,(v+180)/90)),i=Math.min(3,Math.floor(step));return [...phaseColors[i].map((start,k)=>Math.round(start+(phaseColors[i+1][k]-start)*(step-i))),255];}const t=Math.max(0,Math.min(1,v));return [Math.round(27+200*t),Math.round(48+175*t),Math.round(90+35*(1-t)),255];}
 export class Heatmap {
  constructor(canvas){this.canvas=canvas;this.fallback=null;let gl=canvas.getContext('webgl2',{alpha:false,antialias:false});if(!gl){this.fallback=canvas.getContext('2d');return;}this.gl=gl;
  const shader=(type,src)=>{const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;};

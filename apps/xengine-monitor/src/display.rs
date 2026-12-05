@@ -1,5 +1,7 @@
 //! Independent bounded display transport. Upstream GETs are allowlisted here;
 //! browser selections never become managed actions or Board hardware reads.
+mod projection;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -57,6 +59,10 @@ struct Selection {
     view: Option<String>,
     flow_control: bool,
     paused: bool,
+    profile: Option<String>,
+    chart: Option<String>,
+    revision: Option<u32>,
+    details: bool,
 }
 impl Selection {
     fn valid(&self) -> bool {
@@ -345,13 +351,46 @@ async fn session(socket: WebSocket, guard: Slot) {
     let mut failures = 0u32;
     let mut ready=true;
     let mut previous_key=String::new();
+    let mut previous_catalog=Value::Null;
+    let mut next_plot=std::time::Instant::now();
+    let mut auto_low=false;
+    let mut slow_acks=0;
+    let mut stable_since=None;
+    let mut sent_at: Option<std::time::Instant>=None;
     loop {
         tokio::select! {
             msg=input.next()=>match msg {
                 Some(Ok(Message::Text(v)))=>{
-                    if v.as_str()=="{\"type\":\"ready\"}" {ready=true;continue;}
+                    if v.as_str()=="{\"type\":\"ready\"}" {
+                        if let Some(sent)=sent_at.take() {
+                            if sent.elapsed()>=Duration::from_millis(450) {
+                                slow_acks+=1;
+                                stable_since=None;
+                                if slow_acks>=3 {auto_low=true;}
+                            } else {
+                                slow_acks=0;
+                                if stable_since.get_or_insert_with(std::time::Instant::now).elapsed()>=Duration::from_secs(12) {
+                                    auto_low=false;
+                                }
+                            }
+                        }
+                        ready=true;
+                        continue;
+                    }
                     match serde_json::from_str::<Selection>(&v) {
-                        Ok(v) if v.valid()=>{selection=Some(v);ready=true;previous_key.clear();s.frames[guard.1].write().take();},
+                        Ok(v) if v.valid()=>{
+                            if v.profile.as_deref()!=Some("auto") {
+                                auto_low=false; slow_acks=0; stable_since=None;
+                            }
+                            if v.bin.is_none() && selection.as_ref().is_some_and(|old|old.bin.is_some()) {
+                                previous_catalog=Value::Null;
+                            }
+                            selection=Some(v);
+                            ready=true;
+                            sent_at=None;
+                            previous_key.clear();
+                            s.frames[guard.1].write().take();
+                        },
                         _=>break,
                     }
                 },
@@ -360,15 +399,53 @@ async fn session(socket: WebSocket, guard: Slot) {
                 _=>(),
             },
             _=tick.tick()=> {
+                if sent_at.is_some_and(|sent|sent.elapsed()>=Duration::from_secs(1)) {
+                    auto_low=true;
+                    stable_since=None;
+                }
+                let downgraded;
+                let effective=if auto_low && selection.as_ref().is_some_and(|sel|sel.profile.as_deref()==Some("auto")) {
+                    downgraded=selection.as_ref().map(|sel|Selection {profile:Some("low".into()),..sel.clone()});
+                    downgraded.as_ref()
+                } else {selection.as_ref()};
                 if status_tick.elapsed()>=Duration::from_secs(1) {status_tick=std::time::Instant::now();
-                    let status=json!({"type":"status","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"transport_failures":failures}).to_string();
+                    let status=if let Some(sel)=effective.filter(|sel|sel.profile.is_some()) {
+                        projection::status(s,sel,failures)
+                    } else {
+                        json!({"type":"status","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"transport_failures":failures}).to_string()
+                    };
                     if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(status.into()))).await,Ok(Ok(()))){break;}
                 }
-                let Some(sel)=&selection else {continue;};
+                let Some(sel)=effective else {continue;};
                 if sel.paused || (sel.flow_control && !ready){continue;}
+                let projected=sel.profile.is_some();
+                if projected {
+                    if sel.view.as_deref()==Some("overview") || std::time::Instant::now()<next_plot {continue;}
+                    next_plot=std::time::Instant::now()+projection::period(sel);
+                }
                 let response=s.client.get(format!("{}/api/monitor/v1/snapshot",s.url)).query(&sel.query(guard.1)).timeout(Duration::from_millis(250)).send().await;
                 let bytes=match response {Ok(r)=>bounded(r,8*1024*1024).await,Err(e)=>Err(e.into())};
                 let bytes=match bytes {Ok(v)=>v,Err(_)=>{failures=failures.saturating_add(1);if failures%30==1 {let msg=json!({"type":"unavailable","message":"显示数据暂不可用；等待后端能力或新产品","transport_failures":failures}).to_string();if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(msg.into()))).await,Ok(Ok(()))){break;}}continue;}};
+                if projected {
+                    let Ok(mut frame)=serde_json::from_slice::<Value>(&bytes) else {continue;};
+                    let catalog=frame["catalog"].take();
+                    let key=projection::sequence(&frame,sel);
+                    if key==previous_key && catalog==previous_catalog {continue;}
+                    if catalog!=previous_catalog {
+                        let message=json!({"type":"catalog","catalog":catalog}).to_string();
+                        if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(message.into()))).await,Ok(Ok(()))){break;}
+                        previous_catalog=catalog;
+                    }
+                    previous_key=key;
+                    let Some(payload)=projection::frame(frame,sel,&previous_catalog) else {continue;};
+                    *s.frames[guard.1].write()=Some(Arc::new(bytes));
+                    ready=false;
+                    if selection.as_ref().is_some_and(|sel|sel.profile.as_deref()==Some("auto")) {
+                        sent_at=Some(std::time::Instant::now());
+                    }
+                    if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Binary(payload.into()))).await,Ok(Ok(()))){break;}
+                    continue;
+                }
                 if sel.flow_control {
                     if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
                         let key=format!("{}:{}:{}",v["catalog"]["observation_id"],v["science"]["sequence"],if sel.view.as_deref()==Some("science"){Value::Null}else{v["fast"]["sequence"].clone()});
