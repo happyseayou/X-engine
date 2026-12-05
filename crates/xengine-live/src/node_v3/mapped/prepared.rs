@@ -169,8 +169,9 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
             if drain {return Ok(());}
             thread::sleep(Duration::from_micros(500));continue;
         }
-        let interval_end=origin+((first-origin)/BASE+1)*BASE;
-        let maximum=config.gpu_batch.min(spectra_between(origin,first,interval_end,stride) as usize);
+        let interval_end=if c.integration_spectra.is_some() {end} else {origin+((first-origin)/BASE+1)*BASE};
+        let output_budget=if c.integration_spectra.is_some(){let n={let v=view.lock();v.pending_integration.as_ref().map(|p|p.spectra).unwrap_or(v.integration_spectra).max(1)};let cells=c.bins().len()*c.pairs().len();((256*1024*1024/(cells*24).max(1)).max(1) as u64*n).min(config.gpu_batch as u64) as usize}else{config.gpu_batch};
+        let maximum=output_budget.min(spectra_between(origin,first,interval_end,stride) as usize);
         let available=((until-first+stride-1)/stride) as usize;
         if !drain && available<maximum {
             thread::sleep(Duration::from_micros(500));continue;

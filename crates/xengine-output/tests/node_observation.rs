@@ -215,6 +215,7 @@ fn contract(node: usize) -> Contract {
         center_hz: 200000000.,
         fft_length: 4096,
         dump_ms: 500,
+        integration_spectra: None,
         start_sample0: "3416".into(),
         end_sample0: "160003416".into(),
         time_kind: "simulated".into(),
@@ -735,4 +736,36 @@ fn borrowed_live_row_changes_only_the_file_local_index_and_still_reviews() {
     assert_eq!(f.dataset("visibility/valid_count").unwrap().read_raw::<u64>().unwrap(),r.count);
     assert_eq!(f.dataset("visibility/flags").unwrap().read_raw::<u32>().unwrap(),r.flags);
     drop(f);std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn integer_spectrum_windows_preserve_exact_sums_missing_counts_and_v2_archive() {
+    use xengine_core::node::{Block,Frame,correlate_exact,MISSING};
+    use xengine_output::node_pipeline::Recorder;
+    for n in [1u64,3,33] {
+        let mut c=contract(0);c.contract_version=4;c.integration_spectra=Some(n.to_string());
+        c.inputs.truncate(2);c.boards.truncate(1);c.assignments.truncate(1);c.assignments[0].blocks=vec![15];c.selected_blocks=vec![15];
+        c.science["spectrum_origin_sample0"]=json!("3416");c.end_sample0=(3416+(2*n+1)*4096).to_string();
+        let dir=directory();let mut r=Recorder::new(&dir,c.clone(),17).unwrap();
+        let mut reference=|iq:&[i16],valid:&[u8],spectra|correlate_exact(iq,valid,spectra,256,2);
+        let frames=(0..2*n+1).map(|t| {
+            let h=xengine_protocol::T510SpecHeader::new_with_sample_rate(0,15,t,320_000_000).unwrap();
+            let missing=t==2;let values=[(t+1) as i16,2,3,(t%5) as i16];
+            Frame{sample0:3416+t*4096,blocks:vec![Block{block:15,iq:values.repeat(256),valid:vec![1,u8::from(!missing)],flags:vec![0,if missing{MISSING}else{0}],contexts:vec![Some(h.encode())]}]}
+        }).collect();
+        r.ingest(frames,&mut reference).unwrap();
+        let file=r.finish(3416+(2*n+1)*4096,"completed",&mut reference).unwrap();
+        review(&file).unwrap();let f=hdf5::File::open(file).unwrap();
+        assert_eq!(f.dataset("observation/schema").unwrap().read_raw::<u8>().unwrap(),b"xengine.node-observation.v2");
+        let starts=f.dataset("time/start_frame").unwrap().read_raw::<u64>().unwrap();assert_eq!(starts,vec![0,n,2*n]);
+        let spans=f.dataset("time/span_frames").unwrap().read_raw::<u64>().unwrap();assert_eq!(spans,vec![n,n,1]);
+        let counts=f.dataset("visibility/valid_count").unwrap().read_raw::<u64>().unwrap();
+        let sums=f.dataset("visibility/sum").unwrap().read_raw::<i64>().unwrap();
+        for row in 0..3 {let first=starts[row];let end=first+spans[row];
+            for (p,[a,b]) in c.pairs().into_iter().enumerate() {let mut expected=[0i64;2];let mut count=0;
+                for t in first..end {if t==2 && (a==1 || b==1){continue;}let q=[[(t+1) as i64,2],[3,(t%5) as i64]];let x=q[a as usize];let y=q[b as usize];expected[0]+=x[0]*y[0]+x[1]*y[1];expected[1]+=x[1]*y[0]-x[0]*y[1];count+=1;}
+                for ch in 0..256 {let k=(row*256+ch)*3+p;assert_eq!(counts[k],count);assert_eq!(&sums[k*2..k*2+2],&expected);}
+            }
+        }
+    }
 }

@@ -411,6 +411,7 @@ fn select_batch_from(
     Ok(result)
 }
 
+#[derive(Clone)]
 struct Batch {
     first: u64,
     spectra: usize,
@@ -738,7 +739,7 @@ impl DataPlane {
         }
         if live.is_none() {
             let mut lc = c.clone();
-            lc.dump_ms = 100;
+            if lc.integration_spectra.is_none() {lc.dump_ms = 100;}
             lc.start_sample0 = (origin + (first - origin) / BASE * BASE).to_string();
             *live = Some(Recorder::live(lc, self.batch)?);
         }
@@ -778,7 +779,7 @@ impl DataPlane {
         group:Option<prepared::Group>) -> Result<bool> {
         let first=batch.first;
         if live.is_none() {
-            let mut lc=c.clone();lc.dump_ms=100;*live=Some(Recorder::live(lc,self.batch)?);
+            let mut lc=c.clone();if lc.integration_spectra.is_none() {lc.dump_ms=100;}*live=Some(Recorder::live(lc,self.batch)?);
         }
         let views = self
             .rings
@@ -861,6 +862,9 @@ impl DataPlane {
             self.raw_oracle_done = true;
             view.lock().compute["raw_iq_oracle"] = json!({"status":"PASS","frames":check,"channels_per_block":3,"scalar_comparisons":compared,"mismatches":0,"data_origin":c.data_origin,"scope":"received_SPEC_payload_integer_comparison"});
         }
+        if c.integration_spectra.is_some() {
+            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,record,view);
+        }
         // SPSC consumers advance only after CUDA has synchronously finished.
         let began = Instant::now();
         unsafe {
@@ -910,4 +914,62 @@ impl DataPlane {
         self.timings_ns[3] += began.elapsed().as_nanos() as u64;
         Ok(true)
     }
+    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>)->Result<bool> {
+        let l=live.as_ref().context("live window")?;
+        let mut n=l.integration_spectra()?.context("integer-spectrum window")?;
+        let finish=batch.first+batch.spectra as u64*self.stride;
+        let (pending,record_start,record_end,mut revision)={let v=view.lock();(v.pending_integration.clone(),v.record_start,v.record_end,v.integration_revision)};
+        let mut boundary=l.mapped_interval_end();let mut cursor=batch.first;
+        let mut plan=Vec::new();let mut descriptors=Vec::new();
+        while cursor<finish {
+            if let Some(p)=pending.as_ref().filter(|p|p.at==cursor){n=p.spectra;revision=p.revision;boundary=cursor.checked_add(n*self.stride).context("window time overflow")?;}
+            let forced=[pending.as_ref().map(|p|p.at),record_start,record_end].into_iter().flatten().filter(|t|*t>cursor).min();
+            let end=finish.min(boundary).min(forced.unwrap_or(u64::MAX));
+            let closed=end==boundary || Some(end)==forced;
+            let reason=if end<boundary && closed {if pending.as_ref().is_some_and(|p|p.at==end){"reconfigured"}else{"stopped"}}else{"complete"};
+            descriptors.push([((cursor-batch.first)/self.stride) as u32,((end-cursor)/self.stride) as u32]);
+            plan.push((cursor,end,n,revision,closed,reason));
+            if closed {boundary=end.checked_add(n*self.stride).context("window overflow")?;}
+            cursor=end;
+        }
+        unsafe {self.gpu.accumulate_windows(views,valid,c.boards.len(),&self.inputs,batch.spectra,self.memory,!self.accumulating,slots,&descriptors)?;}
+        let parts=group.map(|g|g.parts.as_slice()).unwrap_or(std::slice::from_ref(batch));
+        let mut coverage_counts=vec![0u64;c.bins().len()/256*c.pairs().len()];
+        for part in parts {for (bi,run) in self.runs(c,part).iter().enumerate(){for (pi,[a,b]) in c.pairs().into_iter().enumerate(){if run.valid_inputs[a as usize]!=0 && run.valid_inputs[b as usize]!=0{coverage_counts[bi*c.pairs().len()+pi]+=part.spectra as u64;}}}}
+        {let mut v=view.lock();if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
+        for (output,(cursor,end,n,revision,closed,reason)) in plan.into_iter().enumerate() {
+            if live.as_ref().unwrap().integration_spectra()?!=Some(n) || view.lock().integration_revision!=revision {
+                live.as_mut().unwrap().reconfigure(n,revision)?;
+                let mut v=view.lock();v.integration_spectra=n;v.integration_revision=revision;v.pending_integration=None;
+            }
+            if closed && end<live.as_ref().unwrap().mapped_interval_end(){live.as_mut().unwrap().cut_at(end,reason)?;}
+            for p in parts {
+                let a=cursor.max(p.first);let b=end.min(p.first+p.spectra as u64*self.stride);
+                if a<b {let mut part=p.clone();part.first=a;part.spectra=((b-a)/self.stride) as usize;
+                    let runs=self.runs(c,&part);live.as_mut().unwrap().ingest_mapped_metadata(a,part.spectra,runs)?;}
+            }
+            self.accumulating=true;
+            if closed {
+                let (sum,count)=self.gpu.window_products(output)?;
+                live.as_mut().unwrap().set_mapped_products(sum,count)?;
+                live.as_mut().unwrap().advance_mapped(end)?;
+                self.accumulating=false;
+                products(live,record,view)?;
+            }
+        }
+        for (r,end) in self.rings.iter().zip(release) {r.ring.release_through(*end)?;}
+        self.next=Some(finish);self.last_batch=Instant::now();self.batches+=1;self.spectra+=batch.spectra as u64;
+        self.batch_sizes[match batch.spectra {0..=32=>0,33..=128=>1,129..=256=>2,_=>3}]+=1;
+        let mut v=view.lock();v.packets+=batch.consumed.iter().sum::<usize>() as u64;v.last=Instant::now();v.processed=finish;v.window_start=live.as_ref().unwrap().interval_start();v.window_end=live.as_ref().unwrap().mapped_interval_end();
+        Ok(true)
+    }
+    pub fn seal_partial(&mut self,live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>,reason:&str)->Result<()> {
+        let end=self.next.unwrap_or(0);
+        if let Some(l)=live.as_mut() {if self.accumulating && end>l.interval_start(){
+            l.cut_at(end,reason)?;let (sum,count)=self.gpu.window_products(usize::MAX)?;
+            l.set_mapped_products(sum,count)?;l.advance_mapped(end)?;self.accumulating=false;
+        }}
+        products(live,record,view)?;if let Some(l)=live.as_ref(){let mut v=view.lock();v.window_start=l.interval_start();v.window_end=l.mapped_interval_end();}Ok(())
+    }
+
 }

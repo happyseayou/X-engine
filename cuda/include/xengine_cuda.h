@@ -50,6 +50,16 @@ int xengine_cuda_correlate_node_rings(void *context, const xengine_spec_ring *ri
     uint32_t spectra, uint32_t staged, uint32_t accumulate,
     const uint32_t *frame_slots, char *error, size_t capacity);
 int xengine_cuda_node_products(void *context, const int64_t **sum, const uint64_t **count, char *error, size_t capacity);
+// Segments are [frame offset, frame count] pairs partitioning this batch.
+// Only segment zero may continue a prior accumulator. All later segments
+// have independent output slots. UINT32_MAX selects the last slot on readback.
+int xengine_cuda_correlate_windows(void *context, const xengine_spec_ring *rings,
+    const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,
+    uint32_t spectra, uint32_t staged, uint32_t accumulate,
+    const uint32_t *frame_slots, const uint32_t *segments, uint32_t segment_count,
+    char *error, size_t capacity);
+int xengine_cuda_window_products(void *context, uint32_t index,
+    const int64_t **sum, const uint64_t **count, char *error, size_t capacity);
 int xengine_cuda_memory_capabilities(int device, uint32_t *flags, char *error, size_t capacity);
 int xengine_cuda_host_map(void *pointer, size_t bytes, void **device, char *error, size_t capacity);
 int xengine_cuda_correlate_rings(void *context, const xengine_spec_ring *rings,

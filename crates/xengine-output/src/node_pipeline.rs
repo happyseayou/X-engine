@@ -74,8 +74,9 @@ impl Recorder {
     pub fn live(contract: Contract, batch_capacity: usize) -> Result<Self> {
         Self::create(None, contract, batch_capacity)
     }
-    fn create(root: Option<&Path>, contract: Contract, batch_capacity: usize) -> Result<Self> {
+    fn create(root: Option<&Path>, mut contract: Contract, batch_capacity: usize) -> Result<Self> {
         contract.validate()?;
+        if contract.integration_spectra.is_some() {contract.science["integration_revision"]=contract.science.get("integration_revision").cloned().unwrap_or(json!("0"));contract.science["close_reason"]=json!("complete");}
         ensure!(
             (1..=4096).contains(&batch_capacity),
             "bounded GPU batch required"
@@ -87,7 +88,7 @@ impl Recorder {
         )?;
         let start = decimal(&contract.start_sample0)?;
         let end = decimal(&contract.end_sample0)?;
-        let width = u64::from(contract.dump_ms) * 320000;
+        let width = contract.integration_ticks()?;
         let bins = contract.bins();
         let pairs = contract.pairs();
         let cells = bins.len() * pairs.len();
@@ -128,6 +129,22 @@ impl Recorder {
         if let Some(writer) = &mut self.writer {
             writer.event(value)?;
         }
+        Ok(())
+    }
+    pub fn interval_start(&self) -> u64 { self.row.start }
+    pub fn integration_spectra(&self) -> Result<Option<u64>> { self.contract.integration_frames() }
+    pub fn cut_at(&mut self, cutoff:u64, reason:&str) -> Result<()> {
+        ensure!(cutoff>self.row.start && cutoff<=self.row.end && self.last.is_none_or(|t| cutoff>t),"cutoff precedes processed data");
+        self.row.end=cutoff;
+        self.contract.science["close_reason"]=json!(reason);
+        Ok(())
+    }
+    pub fn reconfigure(&mut self, spectra:u64, revision:u64) -> Result<()> {
+        ensure!(!self.mapped_pending && self.batch.is_empty() && self.row.count.iter().all(|n|*n==0),"integration change requires an empty boundary");
+        self.contract.integration_spectra=Some(spectra.to_string());
+        self.contract.integration_frames()?;
+        self.contract.science["integration_revision"]=json!(revision.to_string());
+        self.row.end=decimal(&self.contract.end_sample0)?.min(self.row.start.checked_add(self.contract.integration_ticks()?).context("window overflow")?);
         Ok(())
     }
     /// Bound a direct mapped batch to one integration interval. The live
@@ -398,8 +415,9 @@ impl Recorder {
                 }
             }
         }
+        if self.contract.integration_frames()?.is_some_and(|n| expected<n) && self.contract.science["close_reason"]=="complete" {self.contract.science["close_reason"]=json!("stopped");}
         self.row.provenance = json!({"schema":"xengine.valid-runs.v1","spectrum_origin_sample0":self.origin.to_string(),
-            "stride":self.stride,"expected_spectra":expected,"valid_runs":self.runs.values().flatten().collect::<Vec<_>>()});
+            "stride":self.stride,"expected_spectra":expected,"integration_spectra":self.contract.integration_spectra,"integration_revision":self.contract.science["integration_revision"],"close_reason":self.contract.science["close_reason"],"valid_runs":self.runs.values().flatten().collect::<Vec<_>>()});
         validate_coverage(&self.contract, &self.row)?;
         if let Some(writer) = &mut self.writer {
             writer.append(&self.row)?;
@@ -419,7 +437,7 @@ impl Recorder {
         self.row.end = end.min(
             self.row
                 .start
-                .checked_add(u64::from(self.contract.dump_ms) * 320000)
+                .checked_add(self.contract.integration_ticks()?)
                 .context("time overflow")?,
         );
         self.row.dump_index += 1;
@@ -427,6 +445,7 @@ impl Recorder {
         self.row.count.fill(0);
         self.row.flags.fill(0);
         self.runs.clear();
+        self.contract.science["close_reason"]=json!("complete");
         Ok(())
     }
     pub fn take_products(&mut self) -> Vec<Row> {

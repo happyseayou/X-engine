@@ -124,7 +124,17 @@ struct Ownership {
     approvals: Vec<Approval>,
     active: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct IntegrationChange { at:u64, spectra:u64, revision:u64 }
 struct View {
+    processed:u64,
+    window_start:u64,
+    window_end:u64,
+    integration_spectra:u64,
+    integration_revision:u64,
+    pending_integration:Option<IntegrationChange>,
+    record_start:Option<u64>,
+    record_end:Option<u64>,
     display: Option<Arc<monitor::Display>>,
     state: String,
     error: Option<String>,
@@ -159,6 +169,7 @@ struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            processed:0, window_start:0,window_end:0,integration_spectra:0,integration_revision:0,pending_integration:None,record_start:None,record_end:None,
             display: None,
             state: "IDLE".into(),
             error: None,
@@ -204,6 +215,7 @@ impl View {
         Ok(())
     }
 }
+fn c_integer(c:&Option<Contract>)->bool {c.as_ref().is_some_and(|c|c.integration_spectra.is_some())}
 struct Engine {
     config: Config,
     owner: Mutex<Ownership>,
@@ -280,7 +292,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -991,7 +1003,7 @@ impl WriteHandle {
                             last = r.end;
                             failed |= r.flags.iter().any(|f| *f != 0);
                             non_missing_flags|=r.flags.iter().any(|f|*f & !xengine_core::node::MISSING !=0);
-                            if c.dump_ms==100 {
+                            if c.integration_spectra.is_some() || c.dump_ms==100 {
                                 ensure!(acc.is_none(),"unexpected base-dump accumulator");
                                 writer.append_reindexed(&r)?;
                                 next+=1;
@@ -1056,7 +1068,7 @@ impl WriteHandle {
                 let path = writer.seal(&reason)?;
                 let mut v = view.lock();
                 v.writer_active = false;
-                v.recording = json!({"recording_id":c.observation_id,"state":"SEALED","deadline_sample0":c.end_sample0,"actual_end_sample0":last.to_string(),"acquisition_result":if failed{"FAIL"}else if reason=="completed"{"PASS"}else{"ABORTED"},"path":path,"files":[{"path":path,"schema":"xengine.node-observation.v1"}],"reason":reason,"missing_boards":v.missing_boards});
+                v.recording = json!({"recording_id":c.observation_id,"state":"SEALED","deadline_sample0":c.end_sample0,"actual_end_sample0":last.to_string(),"acquisition_result":if failed{"FAIL"}else if reason=="completed"{"PASS"}else{"ABORTED"},"path":path,"files":[{"path":path,"schema":if c.integration_spectra.is_some(){"xengine.node-observation.v2"}else{"xengine.node-observation.v1"}}],"reason":reason,"missing_boards":v.missing_boards});
                 v.recording["operational_result"]=json!(if reason!="completed" {"ABORTED"}
                     else if !failed {"COMPLETE"}
                     else if c.science["compute"]["packet_loss_policy"]=="bounded_missing" && !non_missing_flags {"COMPLETE_WITH_MISSING"}
@@ -1128,10 +1140,10 @@ fn products(
                 w.row(row.clone())?;
             }
             let mut v = view.lock();
-            if let Some(coverage)=&mut v.coverage {
+            if let Some(coverage)=&mut v.coverage {if row.provenance["integration_spectra"].is_null() {
                 let status=coverage.observe(&row)?;
                 v.compute["coverage"]=status;
-            }
+            }}
             if v.writer_active
                 && row.flags.iter().any(|f| *f != 0)
                 && v.recording["start_sample0"]
@@ -1196,7 +1208,7 @@ where
         }
         if assembler.is_some() {
             let v = view.lock();
-            if v.rows > 0 { first_deadline = None; }
+            if v.rows > 0 || v.processed>v.origin.unwrap_or(u64::MAX) { first_deadline = None; }
             ensure!(!product_progress_stalled(Instant::now(), v.last, first_deadline),
                 "no advancing base products for three seconds after the declared start");
         }
@@ -1250,19 +1262,39 @@ where
                             REORDER,
                         )?);
                         if mapped.is_some() {
-                            let mut lc=c.clone();lc.dump_ms=100;
+                            let mut lc=c.clone();if lc.integration_spectra.is_none() {lc.dump_ms=100;}
                             live=Some(Recorder::live(lc,config.gpu_batch)?);
                         }
                         let mut v = view.lock();
                         if config.packet_loss_policy=="bounded_missing" {
-                            v.coverage=Some(quality::Coverage::new(c.bins().len()/256,c.pairs().len(),100,0.99));
+                            v.coverage=Some(quality::Coverage::new(c.bins().len()/256,c.pairs().len(),if c.integration_spectra.is_some(){(3_200_000_000/c.spectrum_stride()) as usize}else{100},0.99));
                         }
                         first_deadline = Some(first_product_deadline(Instant::now(), origin, v.latest)?);
+                        if let Some(n)=c.integration_frames()? {v.integration_spectra=n;v.processed=origin;v.window_start=origin;v.window_end=origin+c.integration_ticks()?;}
                         if let Some(display)=&v.display {display.bind(origin);}
                         v.origin = Some(origin);
                         v.last = Instant::now();
                         v.state = "RECEIVING".into();
                         Ok(json!({"origin_sample0":origin.to_string(),"state":"RECEIVING"}))
+                    }
+                    "integration" => {
+                        ensure!(c.integration_spectra.is_some(),"integer-spectrum receiver required");
+                        let n=u64str(&cmd.body,"integration_spectra")?;
+                        ensure!((1..=u64::from(u32::MAX)).contains(&n),"integration_spectra exceeds IQ16/int64 range");
+                        let v=view.lock();
+                        ensure!(v.pending_integration.is_none(),"an integration change is pending");
+                        if let Some(expected)=cmd.body.get("expected_integration_revision") {ensure!(decimal(expected.as_str().context("revision string")?)?==v.integration_revision,"integration revision changed");}
+                        let width=v.integration_spectra.checked_mul(c.spectrum_stride()).context("integration overflow")?;
+                        let safe=v.processed.checked_add((config.prepared_batches as u64+2)*config.gpu_batch as u64*c.spectrum_stride()).context("frontier overflow")?;
+                        let next=v.window_end+safe.saturating_sub(v.window_end).div_ceil(width)*width;
+                        let at=if cmd.body.get("effective_frame").is_some() {decimal(&c.start_sample0)?.checked_add(u64str(&cmd.body,"effective_frame")?.checked_mul(c.spectrum_stride()).context("frame overflow")?).context("time overflow")?} else {next};
+                        ensure!(at>=safe && at>v.window_start,"integration boundary already processed");
+                        let change=IntegrationChange{at,spectra:n,revision:v.integration_revision+1};drop(v);
+                        durable(&config.data_root.join("integration-plan.json"),&change)?;
+                        let event=json!({"type":"integration_scheduled","integration_spectra":n.to_string(),"integration_revision":change.revision.to_string(),"effective_sample0":at.to_string()});
+                        if let Some(w)=&record {w.event(event.clone())?;}
+                        view.lock().pending_integration=Some(change);
+                        Ok(event)
                     }
                     "record/start" => {
                         ensure!(assembler.is_some(), "explicit bind_grid required");
@@ -1280,28 +1312,29 @@ where
                             .as_f64()
                             .context("duration_seconds")?;
                         ensure!(
-                            duration.is_finite() && duration > 0. && duration <= 86400.,
+                            duration.is_finite() && duration > 0.,
                             "duration outside (0,86400]"
                         );
-                        let ticks = duration * 320_000_000.;
+                        let ticks = if cmd.body.get("end_sample0").is_some(){u64str(&cmd.body,"end_sample0")?.checked_sub(start).context("record end precedes start")? as f64}else{duration * 320_000_000.};
                         ensure!(
-                            ticks.fract() == 0. && (ticks as u64).is_multiple_of(BASE),
+                            ticks.fract() == 0. && (ticks as u64).is_multiple_of(if c.integration_spectra.is_some(){c.spectrum_stride()}else{BASE}),
                             "duration must use 100 ms grid"
                         );
                         let end = start.checked_add(ticks as u64).context("time overflow")?;
                         ensure!(
                             start >= decimal(&c.start_sample0)?
-                                && (start - decimal(&c.start_sample0)?) % BASE == 0
+                                && (start - decimal(&c.start_sample0)?) % if c.integration_spectra.is_some(){c.spectrum_stride()}else{BASE} == 0
                                 && start > view.lock().latest,
                             "record start must be a future 100 ms boundary"
                         );
-                        let dump = cmd.body["dump_ms"].as_u64().context("dump_ms")?;
+                        let dump = if c.integration_spectra.is_some(){100}else{cmd.body["dump_ms"].as_u64().context("dump_ms")?};
                         ensure!([100, 200, 500, 1000].contains(&dump), "dump_ms");
                         let mut rc = c.clone();
                         rc.observation_id = id.clone();
                         rc.start_sample0 = start.to_string();
                         rc.end_sample0 = end.to_string();
                         rc.dump_ms = dump as u32;
+                        if c.integration_spectra.is_some(){let mut v=view.lock();rc.integration_spectra=Some(v.integration_spectra.to_string());rc.science["integration_revision"]=json!(v.integration_revision.to_string());v.record_start=Some(start);v.record_end=Some(end);}
                         rc.science["metadata"] =
                             cmd.body.get("metadata").cloned().unwrap_or(json!({}));
                         rc.science["receiver_observation_id"] = json!(c.observation_id);
@@ -1315,7 +1348,7 @@ where
                         {
                             let mut v = view.lock();
                             v.writer_active = true;
-                            v.recording = json!({"recording_id":id,"state":"RECORDING","start_sample0":start.to_string(),"deadline_sample0":end.to_string(),"acquisition_result":"PENDING"});
+                            v.recording = json!({"recording_id":id,"state":"RECORDING","integration_spectra":rc.integration_spectra,"start_sample0":start.to_string(),"deadline_sample0":end.to_string(),"acquisition_result":"PENDING"});
                         }
                         record = Some(WriteHandle::start_on_cpu(
                             config.data_root.join("observations"),
@@ -1326,6 +1359,7 @@ where
                         Ok(view.lock().recording.clone())
                     }
                     "record/stop" => {
+                        if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&record,&view,"stopped")?;}}
                         if let Some(w) = record.take() {
                             w.finish("stopped")?;
                         }
@@ -1361,15 +1395,16 @@ where
                         }
                         // RX workers have stopped before this command. Drain all accepted packets,
                         // then publish only complete base intervals; a sub-base tail is explicit.
+                        if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&record,&view,"stopped")?;}}
                         let watermark = view.lock().latest.saturating_add(probe.stride);
                         if let Some(a) = &mut assembler {
                             let frames = a.drain_before(watermark)?;
                             if let Some(l) = &mut live {
-                                l.ingest(frames, compute)?;
+                                if c.integration_spectra.is_none() {l.ingest(frames, compute)?;}
                                 let origin = decimal(&c.start_sample0)?;
                                 let cutoff =
                                     origin + watermark.saturating_sub(origin) / BASE * BASE;
-                                l.advance(cutoff, compute)?;
+                                if c.integration_spectra.is_none() {l.advance(cutoff, compute)?;}
                             }
                             products(&mut live, &record, &view)?;
                         }
@@ -1534,7 +1569,7 @@ where
 
         if live.is_none() && !frames.is_empty() {
             let mut lc = c.clone();
-            lc.dump_ms = 100;
+            if lc.integration_spectra.is_none() {lc.dump_ms = 100;}
             let origin = decimal(&c.start_sample0)?;
             lc.start_sample0 = (origin + (frames[0].sample0 - origin) / BASE * BASE).to_string();
             *live = Some(Recorder::live(lc, config.gpu_batch)?);
@@ -1628,17 +1663,22 @@ async fn live(State(e): State<Arc<Engine>>, Query(q): Query<BTreeMap<String, Str
     let owned = c.bins();
     let values=bins.iter().map(|b|{let bi=owned.iter().position(|x|x==b).context("bin not owned by this node")?;let k=bi*pairs.len()+pair;let count=r.count[k];let sign=if reference>target{-1.}else{1.};let mean=if count>0{Some([r.sum[2*k]as f64/count as f64,sign*r.sum[2*k+1]as f64/count as f64])}else{None};Ok(json!({"raw_bin_index":b,"sum":[r.sum[2*k].to_string(),(r.sum[2*k+1]as i128*if reference>target{-1}else{1}).to_string()],"valid_count":count.to_string(),"flags":r.flags[k],"mean":mean}))}).collect::<Result<Vec<_>>>().map_err(err)?;
     Ok(Json(
-        json!({"schema":"xengine.node-live.v1","node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"base_dump_ms":100,"start_sample0":r.start.to_string(),"end_sample0":r.end.to_string(),"reference":reference,"target":target,"products":values,"age_ms":v.last.elapsed().as_millis() as u64}),
+        json!({"schema":"xengine.node-live.v1","node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":r.provenance["integration_spectra"],"integration_revision":r.provenance["integration_revision"],"start_sample0":r.start.to_string(),"end_sample0":r.end.to_string(),"reference":reference,"target":target,"products":values,"age_ms":v.last.elapsed().as_millis() as u64}),
     ))
 }
 fn router(e: Arc<Engine>) -> Router {
     Router::new()
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
+        .route("/api/managed/v4/status", get(status))
+        .route("/api/managed/v4/probing", get(probing))
+        .route("/api/managed/v4/live", get(live))
+        .route("/api/managed/v4/operations/{id}", get(operation))
+        .route("/api/managed/v4/{*op}", post(action))
         .route("/api/managed/v3/status", get(status))
         .route("/api/managed/v3/probing", get(probing))
         .route("/api/managed/v3/live", get(live))
         .route("/api/managed/v3/operations/{id}", get(operation))
-        .route("/api/managed/v3/{*op}", post(action))
+        .route("/api/managed/v3/{*op}", post(retired))
         .route("/api/status", get(status))
         .route("/api/live", get(live))
         .route("/api/record/status", get(status))
@@ -1893,6 +1933,7 @@ mod tests {
             center_hz: 200_000_000.,
             fft_length: 4096,
             dump_ms: 100,
+            integration_spectra: None,
             start_sample0: "3416".into(),
             end_sample0: u64::MAX.to_string(),
             time_kind: "relative".into(),

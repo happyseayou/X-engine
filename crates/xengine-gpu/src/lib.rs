@@ -31,6 +31,8 @@ mod ffi {
             error: *mut c_char,
             capacity: usize,
         ) -> i32;
+        pub fn xengine_cuda_correlate_windows(context:*mut c_void,rings:*const super::SpecRingView,valid:*const u8,boards:u32,inputs:*const super::RingInput,spectra:u32,staged:u32,accumulate:u32,slots:*const u32,segments:*const u32,segment_count:u32,error:*mut c_char,capacity:usize)->i32;
+        pub fn xengine_cuda_window_products(context:*mut c_void,index:u32,sum:*mut *const i64,count:*mut *const u64,error:*mut c_char,capacity:usize)->i32;
         pub fn xengine_cuda_node_products(
             context: *mut c_void,
             sum: *mut *const i64,
@@ -423,6 +425,28 @@ impl GpuCorrelator {
             let _ = (memory, reset,frame_slots);
             Err(GpuError::Disabled)
         }
+    }
+    /// One batch may close multiple exact integer-spectrum windows.
+    pub unsafe fn accumulate_windows(&mut self,rings:&[SpecRingView],valid:&[u8],boards:usize,inputs:&[RingInput],spectra:usize,memory:RingMemory,reset:bool,slots:Option<&[u32]>,segments:&[[u32;2]])->Result<(),GpuError> {
+        if spectra==0 || spectra>self.max_spectra || segments.is_empty() || segments.len()>spectra || rings.len()!=self.channels/256*boards || valid.len()!=rings.len() || inputs.len()!=self.inputs || slots.is_some_and(|s|s.len()!=spectra*rings.len()) {
+            return Err(GpuError::Shape("window batch geometry".into()));
+        }
+        #[cfg(feature="cuda")] {
+            let mut error=[0u8;512];
+            let code=ffi::xengine_cuda_correlate_windows(self.context.as_ptr(),rings.as_ptr(),valid.as_ptr(),boards as u32,inputs.as_ptr(),spectra as u32,u32::from(memory==RingMemory::Staged),u32::from(!reset),slots.map_or(std::ptr::null(),|s|s.as_ptr()),segments.as_ptr().cast(),segments.len() as u32,error.as_mut_ptr().cast(),error.len());
+            if code!=0 {return Err(GpuError::Cuda{code,message:error_message(&error)});} Ok(())
+        }
+        #[cfg(not(feature="cuda"))] {let _=(memory,reset);Err(GpuError::Disabled)}
+    }
+    pub fn window_products(&mut self,index:usize)->Result<(&[i64],&[u64]),GpuError> {
+        #[cfg(feature="cuda")] {
+            let mut error=[0u8;512];let mut sum=std::ptr::null();let mut count=std::ptr::null();
+            let code=unsafe{ffi::xengine_cuda_window_products(self.context.as_ptr(),index as u32,&mut sum,&mut count,error.as_mut_ptr().cast(),error.len())};
+            if code!=0{return Err(GpuError::Cuda{code,message:error_message(&error)});}
+            let cells=self.channels*self.inputs*(self.inputs+1)/2;
+            Ok(unsafe{(std::slice::from_raw_parts(sum,cells*2),std::slice::from_raw_parts(count,cells))})
+        }
+        #[cfg(not(feature="cuda"))] {let _=index;Err(GpuError::Disabled)}
     }
     pub unsafe fn correlate_node_rings(
         &mut self,

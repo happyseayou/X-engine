@@ -16,6 +16,17 @@ impl Coverage {
     pub fn new(blocks:usize,pairs:usize,window:usize,minimum:f64)->Self {
         Self {blocks,pairs,window,minimum,expected:0,counts:vec![0;blocks*pairs],rows:VecDeque::new()}
     }
+    pub fn observe_frames(&mut self,expected:u64,counts:Vec<u64>)->Result<Value> {
+        ensure!(counts.len()==self.counts.len(),"coverage summary dimensions");
+        self.expected+=expected;for (total,n) in self.counts.iter_mut().zip(&counts){*total+=*n;}
+        self.rows.push_back((expected,counts));
+        while self.rows.len()>4096 || self.rows.front().is_some_and(|(n,_)|self.expected.saturating_sub(*n)>=self.window as u64) {
+            let (n,counts)=self.rows.pop_front().unwrap();self.expected-=n;for (total,n) in self.counts.iter_mut().zip(counts){*total-=n;}
+        }
+        let fraction=if self.expected==0{0.}else{self.counts.iter().min().copied().unwrap_or(0) as f64/self.expected as f64};
+        let ready=self.expected>=self.window as u64;
+        Ok(json!({"schema":"xengine.rolling-coverage.v2","covered_spectra":self.expected.to_string(),"target_spectra":self.window.to_string(),"window_ready":ready,"minimum_block_baseline_fraction":fraction,"coverage_alert":ready && fraction+1e-12<self.minimum,"state":if fraction<1.{"DEGRADED"}else{"COMPLETE"}}))
+    }
     pub fn observe(&mut self,row:&Row)->Result<Value> {
         ensure!(row.count.len()==self.blocks*256*self.pairs,"rolling coverage shape");
         let expected=row.provenance["expected_spectra"].as_u64().context("row expected spectrum coverage")?;

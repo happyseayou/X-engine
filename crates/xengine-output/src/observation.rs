@@ -34,6 +34,8 @@ pub struct Writer {
     commit_rows: usize,
     pending_commits: Vec<u64>,
     profiling: bool,
+    last_commit: std::time::Instant,
+    pending_bytes: usize,
     timing_ns: [u128;4],
 }
 fn dataset<T: H5Type>(f: &hdf5::File, name: &str, tail: &[usize]) -> Result<()> {
@@ -154,15 +156,21 @@ fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
 fn validate_row_indexed(c:&Contract,r:&Row,previous:u64,dump_index:u64)->Result<()> {
     let start = decimal(&c.start_sample0)?;
     let end = decimal(&c.end_sample0)?;
-    let width = u64::from(c.dump_ms) * 320000;
+    let width = c.integration_ticks()?;
     ensure!(
         r.start == previous && r.end > r.start && r.end <= end,
         "noncontiguous/out-of-window product"
     );
     ensure!(
-        dump_index == (r.start - start) / width && (r.end - 1 - start) / width == dump_index,
+        c.integration_spectra.is_some() || (dump_index == (r.start - start) / width && (r.end - 1 - start) / width == dump_index),
         "product crosses integration boundary"
     );
+    if c.integration_spectra.is_some() {
+        let n=decimal(r.provenance["integration_spectra"].as_str().context("row integration_spectra")?)?;
+        ensure!(n>0 && n<=u64::from(u32::MAX),"row numeric bound");
+        ensure!((r.end-r.start)%c.spectrum_stride()==0 && r.end-r.start<=n*c.spectrum_stride(),"invalid frame window");
+        if r.end-r.start<n*c.spectrum_stride() {ensure!(r.provenance["close_reason"]!="complete","unlabelled partial window");}
+    }
     let cells = c.bins().len() * c.pairs().len();
     ensure!(
         r.sum.len() == cells * 2 && r.count.len() == cells && r.flags.len() == cells,
@@ -231,9 +239,9 @@ impl Writer {
     pub fn create(root: &Path, c: Contract) -> Result<Self> {
         c.validate()?;
         let commit_ms=c.science.get("archive_commit_ms").map(|v|v.as_u64().context("archive_commit_ms must be integer")).transpose()?.unwrap_or(u64::from(c.dump_ms));
-        ensure!(commit_ms>=u64::from(c.dump_ms) && commit_ms<=1000 && commit_ms%u64::from(c.dump_ms)==0,
+        ensure!(c.integration_spectra.is_some() || commit_ms>=u64::from(c.dump_ms) && commit_ms<=1000 && commit_ms%u64::from(c.dump_ms)==0,
             "archive commit interval must be a dump multiple up to 1000 ms");
-        let commit_rows=(commit_ms/u64::from(c.dump_ms)) as usize;
+        let commit_rows=if c.integration_spectra.is_some() {usize::MAX} else {(commit_ms/u64::from(c.dump_ms)) as usize};
         let dir = root.join(&c.observation_id);
         fs::create_dir_all(&dir)?;
         let final_path = dir.join(format!("{}.h5", c.node_id));
@@ -258,7 +266,7 @@ impl Writer {
         }
         let bytes = serde_json::to_vec(&c)?;
         fixed(&file, "observation/contract", &bytes)?;
-        fixed(&file, "observation/schema", SCHEMA.as_bytes())?;
+        fixed(&file, "observation/schema", if c.integration_spectra.is_some() {b"xengine.node-observation.v2"} else {SCHEMA.as_bytes()})?;
         fixed(&file, "axes/inputs", &serde_json::to_vec(&c.inputs)?)?;
         fixed(
             &file,
@@ -289,6 +297,10 @@ impl Writer {
         for n in ["start_sample0", "end_sample0", "dump_index"] {
             dataset::<u64>(&file, &format!("time/{n}"), &[])?;
         }
+        if c.integration_spectra.is_some() {
+            for n in ["start_frame","end_frame","requested_frames","span_frames","integration_revision"] {dataset::<u64>(&file,&format!("time/{n}"),&[])?;}
+            dataset::<u8>(&file,"time/close_reason",&[])?;
+        }
         for n in ["provenance/bytes", "events/bytes", "observation/result"] {
             dataset::<u8>(&file, n, &[])?;
         }
@@ -313,7 +325,9 @@ impl Writer {
             root: root_hash,
             acquisition_failed: false,
             commit_rows,
-            pending_commits: Vec::with_capacity(commit_rows*3),
+            pending_commits: Vec::new(),
+            last_commit: std::time::Instant::now(),
+            pending_bytes: 0,
             profiling: std::env::var_os("XENGINE_WRITER_PROFILE").is_some(),
             timing_ns: [0;4],
         })
@@ -353,13 +367,25 @@ impl Writer {
         ] {
             append(&self.file, &format!("time/{name}"), &[value], 1)?;
         }
+        if self.contract.integration_spectra.is_some() {
+            let origin=decimal(self.contract.science["spectrum_origin_sample0"].as_str().context("spectrum origin")?)?;
+            let stride=self.contract.spectrum_stride();
+            for (name,value) in [("start_frame",(r.start-origin)/stride),("end_frame",(r.end-origin)/stride),
+                ("requested_frames",decimal(r.provenance["integration_spectra"].as_str().context("integration spectra")?)?),
+                ("span_frames",(r.end-r.start)/stride),("integration_revision",decimal(r.provenance["integration_revision"].as_str().unwrap_or("0"))?)] {
+                append(&self.file,&format!("time/{name}"),&[value],1)?;
+            }
+            let reason=match r.provenance["close_reason"].as_str().unwrap_or("complete") {"complete"=>0,"reconfigured"=>1,"stopped"=>2,_=>3};
+            append(&self.file,"time/close_reason",&[reason as u8],1)?;
+        }
         append(&self.file, "integrity/block_sha256", &hash, 1)?;
         if let Some(t)=began {self.timing_ns[2]+=t.elapsed().as_nanos();}
         self.pending_commits.extend_from_slice(&[self.rows as u64,r.start,r.end]);
         self.rows += 1;
         self.end = r.end;
         self.root.update(hash);
-        if self.pending_commits.len()/3>=self.commit_rows || self.end==decimal(&self.contract.end_sample0)? {
+        self.pending_bytes+=r.sum.len()*8+r.count.len()*8+r.flags.len()*4+bytes.len();
+        if self.last_commit.elapsed()>=std::time::Duration::from_secs(1) && self.contract.integration_spectra.is_some() || self.pending_bytes>=64*1024*1024 && self.contract.integration_spectra.is_some() || self.pending_commits.len()/3>=self.commit_rows || self.end==decimal(&self.contract.end_sample0)? {
             self.commit_pending()?;
         }
         Ok(())
@@ -374,6 +400,7 @@ impl Writer {
         append(&self.file,"integrity/commits",&self.pending_commits,self.pending_commits.len()/3)?;
         durable(&self.file,&self.partial)?;
         self.pending_commits.clear();
+        self.pending_bytes=0;self.last_commit=std::time::Instant::now();
         if let Some(t)=began {self.timing_ns[3]+=t.elapsed().as_nanos();}
         Ok(())
     }
@@ -437,7 +464,7 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
         },
     )?;
     ensure!(
-        f.dataset("observation/schema")?.read_raw::<u8>()? == SCHEMA.as_bytes(),
+        [SCHEMA.as_bytes(),b"xengine.node-observation.v2".as_slice()].contains(&f.dataset("observation/schema")?.read_raw::<u8>()?.as_slice()),
         "schema mismatch"
     );
     let bytes = f.dataset("observation/contract")?.read_raw::<u8>()?;
@@ -522,6 +549,16 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
             )?)?,
         };
         validate_row(&c, &r, end)?;
+        ensure!(r.dump_index==i as u64,"row sequence mismatch");
+        if c.integration_spectra.is_some() {
+            let reason=match r.provenance["close_reason"].as_str().unwrap_or("complete"){ "complete"=>0u8,"reconfigured"=>1,"stopped"=>2,_=>3};
+            ensure!(read::<u8>(&f,"time/close_reason",i,1)?==[reason],"closure reason mismatch");
+            let origin=decimal(c.science["spectrum_origin_sample0"].as_str().context("origin")?)?;let stride=c.spectrum_stride();
+            for (name,value) in [("start_frame",(r.start-origin)/stride),("end_frame",(r.end-origin)/stride),("span_frames",(r.end-r.start)/stride),
+                ("requested_frames",decimal(r.provenance["integration_spectra"].as_str().context("spectra")?)?),("integration_revision",decimal(r.provenance["integration_revision"].as_str().context("revision")?)?)] {
+                ensure!(read::<u64>(&f,&format!("time/{name}"),i,1)?==[value],"v2 metadata mismatch: {name}");
+            }
+        }
         let hash = hash_row(&r)?;
         ensure!(
             read::<u8>(&f, "integrity/block_sha256", i, 1)? == hash,

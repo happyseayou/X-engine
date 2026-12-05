@@ -326,7 +326,7 @@ impl Display {
 }
 fn catalog(c: &Contract) -> Value {
     let bins = c.bins();
-    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"base_dump_ms":100,"render_hz":30,"fast_window_spectra":8})
+    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":c.integration_spectra,"render_hz":30,"fast_window_spectra":8})
 }
 fn pair(n: usize, a: usize, b: usize) -> usize {
     let (a, b) = (a.min(b), a.max(b));
@@ -436,7 +436,7 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
         }
     }
     Ok(
-        json!({"sequence":row.dump_index.to_string(),"start_sample0":row.start.to_string(),"end_sample0":row.end.to_string(),"expected_spectra":row.provenance["expected_spectra"],"reference":s.reference,"targets":targets,"focus_bin":focus,"bins":bins,"auto_db":autos,"traces":traces,"matrix":matrix,"contexts":stringify_u64(row.provenance.clone())}),
+        json!({"sequence":row.dump_index.to_string(),"integration_spectra":row.provenance["integration_spectra"],"integration_revision":row.provenance["integration_revision"],"duration_ms":(row.end-row.start) as f64/320000.,"start_sample0":row.start.to_string(),"end_sample0":row.end.to_string(),"expected_spectra":row.provenance["expected_spectra"],"reference":s.reference,"targets":targets,"focus_bin":focus,"bins":bins,"auto_db":autos,"traces":traces,"matrix":matrix,"contexts":stringify_u64(row.provenance.clone())}),
     )
 }
 // Preserve every integer in packet/model identities through JavaScript.

@@ -1,3 +1,15 @@
+# Integer-spectrum candidate (managed v4)
+
+The new candidate uses `integration_spectra` as a decimal string (1..4294967295), default 8192. This is an exact IQ16/int64 bound, not a preferred-length list. The spectrum stride remains 4096 raw ticks at 320 MS/s and 8192 at 160 MS/s; the shared raw clock remains 320 MHz. Default duration is 104.8576 ms at 320 MS/s.
+
+The managed API is `/api/managed/v4`. POST `integration` schedules an owner-fenced, idempotent change with `integration_spectra`, optional `expected_integration_revision` and optional `effective_frame`. Default scheduling selects the next complete window beyond queued GPU work. The receipt states the exact effective sample0; `status` distinguishes pending and applied revisions. IQ descriptors have no frozen integration grid. GPU segmentation assigns them to windows during serialized consumption. Short windows share a kernel launch; long windows retain device sums across batches.
+
+Recordings inherit current scientific windows. `record/start` supports exact `start_sample0` and `end_sample0`; stop preserves an explicitly truncated tail. Output v2 preserves integer arrays, valid runs, requested/span frame counts, revision and closure reason. Commit thresholds are independent of science duration (one second or 64 MiB). Read-only v3 status aliases remain for reconciliation; v3 writes are retired. Historical v1 files retain their original interpretation.
+
+`scripts/build_live_candidate.sh` creates an explicitly limited native live-trial package, with a short segmented GPU/CPU oracle and synthetic archive check. It does not confer capacity, soak or hardware scientific qualification. The complete Hub-owned deployment and live-handoff queue is `Center-HUB/scripts/deploy_integration.py`; it starts no archive recording.
+
+The following sections document the previous v3 implementation and historical qualification.
+
 # Current managed v3 node API
 
 Current is a Hub-controlled node process, started by Processor Agent through

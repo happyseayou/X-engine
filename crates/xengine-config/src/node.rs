@@ -71,6 +71,8 @@ pub struct Contract {
     pub fft_length: u32,
     #[serde(default = "base_dump")]
     pub dump_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_spectra: Option<String>,
     #[serde(default = "zero")]
     pub start_sample0: String,
     #[serde(default = "maximum")]
@@ -103,8 +105,26 @@ pub fn decimal(v: &str) -> Result<u64> {
     Ok(v.parse()?)
 }
 impl Contract {
+    pub fn spectrum_stride(&self) -> u64 {
+        if self.sample_rate_hz == 320_000_000 {4096} else {8192}
+    }
+    pub fn integration_frames(&self) -> Result<Option<u64>> {
+        self.integration_spectra.as_deref().map(|v| {
+            let n=decimal(v)?;
+            ensure!((1..=u64::from(u32::MAX)).contains(&n), "integration_spectra exceeds exact IQ16/int64 range");
+            Ok(n)
+        }).transpose()
+    }
+    pub fn integration_ticks(&self) -> Result<u64> {
+        Ok(match self.integration_frames()? {
+            Some(n)=>n.checked_mul(self.spectrum_stride()).ok_or_else(||anyhow::anyhow!("integration time overflow"))?,
+            None=>u64::from(self.dump_ms)*320000,
+        })
+    }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.contract_version == 3, "unsupported node contract");
+        ensure!([3,4].contains(&self.contract_version), "unsupported node contract");
+        self.integration_frames()?;
+        ensure!(self.contract_version!=4 || self.integration_spectra.is_some(), "v4 requires integration_spectra");
         ensure!(
             [&self.observation_id, &self.node_id, &self.instance_id]
                 .iter()
@@ -121,7 +141,7 @@ impl Contract {
             "RF center"
         );
         ensure!(
-            [100, 200, 500, 1000].contains(&self.dump_ms),
+            self.integration_spectra.is_some() || [100, 200, 500, 1000].contains(&self.dump_ms),
             "unsupported dump interval"
         );
         ensure!(

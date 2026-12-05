@@ -502,3 +502,45 @@ pub(super) fn full_pipeline_profiles() {
         );
     }
 }
+
+#[test]
+#[ignore = "short native integer-spectrum segmented/carry oracle; synthetic IQ, no NIC"]
+fn integer_windows_gpu_exact_oracle() {
+    let cpu=std::env::var("XENGINE_GPU_CHECK_CPU").ok().map(|x|x.parse().unwrap()).unwrap_or(18);
+    affinity::pin_current(cpu).unwrap();
+    let (mut c,_)=super::tests::fixture(2,1,0,false);
+    c.selected_blocks=vec![0];c.assignments[0].blocks=vec![0];
+    let rings=mapped::allocate(&c,8192).unwrap();
+    assert_eq!(rings.len(),2);
+    for r in rings.iter() {for t in 0..129 {
+        let mut bytes=vec![0u8;8192];
+        for ch in 0..256 {for lane in 0..8 {for part in 0..2 {let k=(ch*16+lane*2+part)*2;bytes[k..k+2].copy_from_slice(&value(t,0,r.route.board_id as usize,lane,ch,part).to_le_bytes());}}}
+        r.ring.push(Header::new_with_sample_rate(r.route.board_id,0,t as u64,320_000_000).unwrap(),&bytes).unwrap();
+    }}
+    let mapped=rings.iter().map(|r|r.ring.map_gpu().unwrap()).collect::<Vec<_>>();
+    let inputs=(0..16).rev().map(|i|RingInput{board:i/8,lane:i%8}).collect::<Vec<_>>();
+    for memory in [RingMemory::Mapped,RingMemory::Staged] {for n in [1usize,3,33,129] {
+        let mut gpu=GpuCorrelator::new(129,256,16).unwrap();
+        for (begin,end) in [(0,17),(17,89),(89,129)] {
+            let views=rings.iter().zip(&mapped).map(|(r,m)|{let mut v=r.ring.gpu_view_at(m,begin as u64);if memory==RingMemory::Staged{v.base=m.host_address();}v}).collect::<Vec<_>>();
+            let slots=(begin..end).flat_map(|t|[t as u32,if t==7 {u32::MAX}else{t as u32}]).collect::<Vec<_>>();
+            let mut descriptors=Vec::new();let mut cursor=begin;
+            while cursor<end {let next=end.min((cursor/n+1)*n);descriptors.push([(cursor-begin) as u32,(next-cursor) as u32]);cursor=next;}
+            unsafe{gpu.accumulate_windows(&views,&[1,1],2,&inputs,end-begin,memory,begin%n==0,Some(&slots),&descriptors).unwrap();}
+            for (index,[offset,length]) in descriptors.into_iter().enumerate() {
+                let last=begin+offset as usize+length as usize;if last%n!=0 {continue;}
+                let first=last-n;let (sum,count)=gpu.window_products(index).unwrap();
+                for (p,[a,b]) in c.pairs().into_iter().enumerate() {let a=inputs[a as usize];let b=inputs[b as usize];
+                    for ch in 0..256 {let mut expected=[0i64;2];let mut valid=0;
+                        for t in first..last {if t==7 && (a.board==1 || b.board==1){continue;}
+                            let ar=i64::from(value(t,0,a.board as usize,a.lane as usize,ch,0));let ai=i64::from(value(t,0,a.board as usize,a.lane as usize,ch,1));
+                            let br=i64::from(value(t,0,b.board as usize,b.lane as usize,ch,0));let bi=i64::from(value(t,0,b.board as usize,b.lane as usize,ch,1));
+                            expected[0]+=ar*br+ai*bi;expected[1]+=ai*br-ar*bi;valid+=1;
+                        }
+                        let k=ch*136+p;assert_eq!(count[k],valid,"N={n} end={last}");assert_eq!(&sum[k*2..k*2+2],&expected,"N={n} end={last}");
+                    }
+                }
+            }
+        }
+    }}
+}

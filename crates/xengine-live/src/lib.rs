@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 //! Independent current eight-input data plane. No dependency on time_rx.
 mod drain;
 mod integrity;

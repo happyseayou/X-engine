@@ -213,7 +213,12 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
     const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,
     uint32_t spectra, uint32_t channels, uint32_t dynamic_inputs,
     int64_t *out, uint64_t *counts, bool accumulate,
-    const uint32_t *frame_slots=nullptr,uint32_t routes=0) {
+    const uint32_t *frame_slots=nullptr,uint32_t routes=0,uint32_t window_size=0,uint32_t window_first=0,const uint32_t *segments=nullptr) {
+    uint32_t offset=0;
+    if(window_size){offset=segments[blockIdx.z*2];
+        spectra=segments[blockIdx.z*2+1];
+        const size_t cells=(size_t)channels*(N?N:dynamic_inputs)*((N?N:dynamic_inputs)+1)/2;
+        out+=blockIdx.z*cells*2;counts+=blockIdx.z*cells;accumulate=accumulate && blockIdx.z==0;}
     constexpr uint32_t T=32;
     const uint32_t n=N ? N : dynamic_inputs;
     const uint32_t pairs=n*(n+1)/2;
@@ -240,8 +245,8 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
             if(ch<channels && valid[route]){
                 const auto r=rings[route];
                 uint64_t slot;
-                if constexpr(GATHER)slot=frame_slots[(first+t)*routes+route];
-                else {slot=r.first+first+t;if(slot>=r.slots)slot-=r.slots;}
+                if constexpr(GATHER)slot=frame_slots[(offset+first+t)*routes+route];
+                else {slot=r.first+offset+first+t;if(slot>=r.slots)slot-=r.slots;}
                 if(!GATHER || slot!=UINT32_MAX){
                     const auto *payload=reinterpret_cast<const int16_t *>(r.base+slot*r.slot_bytes+r.payload_offset);
                     const uint32_t offset=(ch%256)*16+mapping.lane*2;
@@ -254,8 +259,8 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
         if(active && pair_valid)for(uint32_t t=0;t<nt;t++){
             if constexpr(GATHER){
                 const uint32_t block=channel/256;
-                if(frame_slots[(first+t)*routes+block*boards+inputs[a].board]==UINT32_MAX
-                   ||frame_slots[(first+t)*routes+block*boards+inputs[b].board]==UINT32_MAX)continue;
+                if(frame_slots[(offset+first+t)*routes+block*boards+inputs[a].board]==UINT32_MAX
+                   ||frame_slots[(offset+first+t)*routes+block*boards+inputs[b].board]==UINT32_MAX)continue;
             }
             const auto *v=tile+(t*C+local)*n*2;
             const int64_t ar=v[a*2],ai=v[a*2+1],br=v[b*2],bi=v[b*2+1];
@@ -275,7 +280,12 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
 template<uint32_t N>
 __global__ void cmac_node_matrix_kernel(const xengine_spec_ring *rings,
     const uint8_t *valid,uint32_t boards,const xengine_ring_input *inputs,
-    uint32_t spectra,int64_t *out,uint64_t *counts,bool accumulate) {
+    uint32_t spectra,int64_t *out,uint64_t *counts,bool accumulate,uint32_t window_size=0,uint32_t window_first=0,const uint32_t *segments=nullptr) {
+    uint32_t offset=0;
+    if(window_size){offset=segments[blockIdx.z*2];
+        spectra=segments[blockIdx.z*2+1];
+        const size_t cells=(size_t)gridDim.x*N*(N+1)/2;
+        out+=blockIdx.z*cells*2;counts+=blockIdx.z*cells;accumulate=accumulate && blockIdx.z==0;}
     constexpr uint32_t A=16,T=64,NT=(N+A-1)/A;
     uint32_t ta,tb;baseline_pair(blockIdx.y,NT,ta,tb);
     const uint32_t ia=ta*A+threadIdx.x/A,ib=tb*A+threadIdx.x%A;
@@ -293,7 +303,7 @@ __global__ void cmac_node_matrix_kernel(const xengine_spec_ring *rings,
             if(input<N){
                 const auto map=inputs[input];const uint32_t route=block*boards+map.board;
                 if(valid[route]){
-                    const auto r=rings[route];uint64_t slot=r.first+first+t;if(slot>=r.slots)slot-=r.slots;
+                    const auto r=rings[route];uint64_t slot=r.first+offset+first+t;if(slot>=r.slots)slot-=r.slots;
                     const auto *p=reinterpret_cast<const int16_t *>(r.base+slot*r.slot_bytes+r.payload_offset);
                     const uint32_t offset=(channel%256)*16+map.lane*2;x=p[offset];y=p[offset+1];
                 }
@@ -330,7 +340,13 @@ struct Context {
     xengine_ring_input *node_inputs = nullptr;
     uint8_t *node_staging = nullptr;
     size_t node_staging_bytes = 0;
-    uint32_t node_spectra = 0, node_staged = 0;
+    uint64_t node_spectra = 0;
+    uint32_t node_staged = 0;
+    uint32_t window_size=0,window_first=0,window_segments=1,window_last=0;
+    uint32_t *window_descriptors=nullptr;
+    size_t window_capacity=0;
+    int64_t *window_sum=nullptr;
+    uint64_t *window_count=nullptr;
     int64_t *node_sum_host = nullptr, *node_sum_device = nullptr;
     uint64_t *node_count_host = nullptr, *node_count_device = nullptr;
     cudaStream_t stream = nullptr;
@@ -343,6 +359,7 @@ int fail(cudaError_t code, char *error, size_t capacity, const char *where) {
 
 void release(Context *ctx) {
     if (!ctx) return;
+    cudaFree(ctx->window_sum);cudaFree(ctx->window_count);cudaFree(ctx->window_descriptors);
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     cudaFree(ctx->iq);
     cudaFree(ctx->valid);
@@ -461,7 +478,7 @@ extern "C" int xengine_cuda_host_map(void *pointer,size_t bytes,void **device,ch
     if(rc!=cudaSuccess){cudaHostUnregister(pointer);return fail(rc,error,capacity,"cudaHostGetDevicePointer");}
     return 0;
 }
-extern "C" int xengine_cuda_correlate_node_rings(void *opaque,
+static int correlate_node_impl(void *opaque,
     const xengine_spec_ring *rings,const uint8_t *valid,uint32_t boards,
     const xengine_ring_input *inputs,uint32_t spectra,uint32_t staged,uint32_t accumulate,
     const uint32_t *frame_slots,char *error,size_t capacity) {
@@ -469,10 +486,9 @@ extern "C" int xengine_cuda_correlate_node_rings(void *opaque,
     if(!ctx||!rings||!valid||!inputs||!spectra||spectra>ctx->max_spectra||staged>1
        ||!boards||boards>32||!ctx->inputs||ctx->inputs>256
        ||ctx->channels%256||ctx->channels>4096)return -1;
-    // 100 ms contains at most 7813 spectra. The conservative 8192 bound
-    // makes every IQ16 accumulation fit exactly inside signed 64 bits.
+    // At most UINT32_MAX IQ16 products fit conservatively in exact int64 sums.
     if(accumulate>1 || (accumulate && (!ctx->node_spectra || ctx->node_staged!=staged))
-       || spectra+(accumulate?ctx->node_spectra:0)>8192)return -1;
+       || (!ctx->window_size && spectra+(accumulate?ctx->node_spectra:0)>UINT32_MAX))return -1;
     const uint32_t routes=ctx->channels/256*boards;
     for(uint32_t i=0;i<ctx->inputs;i++)if(inputs[i].board>=boards||inputs[i].lane>=8)return -1;
     for(uint32_t r=0;r<routes;r++)if(valid[r]>1 || (valid[r] &&
@@ -535,36 +551,87 @@ extern "C" int xengine_cuda_correlate_node_rings(void *opaque,
     NODE_TRY(cudaMemcpyAsync(ctx->node_inputs,inputs,ctx->inputs*sizeof(*inputs),cudaMemcpyHostToDevice,ctx->stream));
     if(frame_slots)NODE_TRY(cudaMemcpyAsync(ctx->node_frame_slots,frame_slots,(size_t)spectra*routes*sizeof(uint32_t),cudaMemcpyHostToDevice,ctx->stream));
     const uint32_t pairs=ctx->inputs*(ctx->inputs+1)/2;
-    auto *out=staged?reinterpret_cast<int64_t *>(ctx->visibility):ctx->node_sum_device;
-    auto *counts=staged?ctx->counts:ctx->node_count_device;
+    auto *out=ctx->window_size?ctx->window_sum:(staged?reinterpret_cast<int64_t *>(ctx->visibility):ctx->node_sum_device);
+    auto *counts=ctx->window_size?ctx->window_count:(staged?ctx->counts:ctx->node_count_device);
     if(frame_slots){
         if(ctx->inputs==16)
-            cmac_node_rings_kernel<16,4,544,true><<<ctx->channels/4,544,32*4*16*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,16,out,counts,accumulate!=0,ctx->node_frame_slots,routes);
+            cmac_node_rings_kernel<16,4,544,true><<<dim3(ctx->channels/4,1,ctx->window_segments),544,32*4*16*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,16,out,counts,accumulate!=0,ctx->node_frame_slots,routes,ctx->window_size,ctx->window_first,ctx->window_descriptors);
         else{
-            const dim3 grid(ctx->channels,(pairs+255)/256);
-            cmac_node_rings_kernel<0,1,256,true><<<grid,256,32*ctx->inputs*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,ctx->inputs,out,counts,accumulate!=0,ctx->node_frame_slots,routes);
+            const dim3 grid(ctx->channels,(pairs+255)/256,ctx->window_segments);
+            cmac_node_rings_kernel<0,1,256,true><<<grid,256,32*ctx->inputs*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,ctx->inputs,out,counts,accumulate!=0,ctx->node_frame_slots,routes,ctx->window_size,ctx->window_first,ctx->window_descriptors);
         }
     }else if(ctx->inputs==8){
-        cmac_node_rings_kernel<8,4,144><<<ctx->channels/4,144,32*4*8*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,8,out,counts,accumulate!=0);
+        cmac_node_rings_kernel<8,4,144><<<dim3(ctx->channels/4,1,ctx->window_segments),144,32*4*8*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,8,out,counts,accumulate!=0,nullptr,0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else if(ctx->inputs==16){
-        cmac_node_rings_kernel<16,4,544><<<ctx->channels/4,544,32*4*16*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,16,out,counts,accumulate!=0);
+        cmac_node_rings_kernel<16,4,544><<<dim3(ctx->channels/4,1,ctx->window_segments),544,32*4*16*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,16,out,counts,accumulate!=0,nullptr,0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else if(ctx->inputs==32){
-        cmac_node_rings_kernel<32,1,544><<<ctx->channels,544,32*32*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,32,out,counts,accumulate!=0);
+        cmac_node_rings_kernel<32,1,544><<<dim3(ctx->channels,1,ctx->window_segments),544,32*32*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,32,out,counts,accumulate!=0,nullptr,0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else if(ctx->inputs==64){
-        cmac_node_matrix_kernel<64><<<dim3(ctx->channels,10),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+        cmac_node_matrix_kernel<64><<<dim3(ctx->channels,10,ctx->window_segments),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else if(ctx->inputs==128){
-        cmac_node_matrix_kernel<128><<<dim3(ctx->channels,36),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+        cmac_node_matrix_kernel<128><<<dim3(ctx->channels,36,ctx->window_segments),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else if(ctx->inputs==256){
-        cmac_node_matrix_kernel<256><<<dim3(ctx->channels,136),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0);
+        cmac_node_matrix_kernel<256><<<dim3(ctx->channels,136,ctx->window_segments),256,0,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,out,counts,accumulate!=0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }else{
-        const dim3 grid(ctx->channels,(pairs+255)/256);
-        cmac_node_rings_kernel<0,1,256><<<grid,256,32*ctx->inputs*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,ctx->inputs,out,counts,accumulate!=0);
+        const dim3 grid(ctx->channels,(pairs+255)/256,ctx->window_segments);
+        cmac_node_rings_kernel<0,1,256><<<grid,256,32*ctx->inputs*4,ctx->stream>>>(ctx->node_rings,ctx->node_valid,boards,ctx->node_inputs,spectra,ctx->channels,ctx->inputs,out,counts,accumulate!=0,nullptr,0,ctx->window_size,ctx->window_first,ctx->window_descriptors);
     }
     NODE_TRY(cudaGetLastError());
     NODE_TRY(cudaStreamSynchronize(ctx->stream));
 #undef NODE_TRY
     ctx->node_spectra=spectra+(accumulate?ctx->node_spectra:0);ctx->node_staged=staged;
     return 0;
+}
+
+extern "C" int xengine_cuda_correlate_node_rings(void *opaque,
+    const xengine_spec_ring *rings,const uint8_t *valid,uint32_t boards,
+    const xengine_ring_input *inputs,uint32_t spectra,uint32_t staged,uint32_t accumulate,
+    const uint32_t *slots,char *error,size_t capacity) {
+    auto *ctx=static_cast<Context *>(opaque);if(!ctx)return -1;
+    ctx->window_size=0;ctx->window_segments=1;
+    return correlate_node_impl(opaque,rings,valid,boards,inputs,spectra,staged,accumulate,slots,error,capacity);
+}
+extern "C" int xengine_cuda_correlate_windows(void *opaque,
+    const xengine_spec_ring *rings,const uint8_t *valid,uint32_t boards,
+    const xengine_ring_input *inputs,uint32_t spectra,uint32_t staged,uint32_t accumulate,
+    const uint32_t *slots,const uint32_t *descriptors,uint32_t segments,char *error,size_t capacity) {
+    auto *ctx=static_cast<Context *>(opaque);
+    if(!ctx || !descriptors || !segments || segments>spectra || !spectra)return -1;
+    uint32_t cursor=0;
+    for(uint32_t k=0;k<segments;k++){if(descriptors[2*k]!=cursor || !descriptors[2*k+1] || descriptors[2*k+1]>spectra-cursor)return -1;cursor+=descriptors[2*k+1];}
+    if(cursor!=spectra)return -1;
+    const size_t sum_bytes=ctx->cells*2*sizeof(int64_t),count_bytes=ctx->cells*sizeof(uint64_t);
+    if((sum_bytes+count_bytes)*segments>512ull*1024*1024)return -1;
+    auto *sum=ctx->window_sum;auto *count=ctx->window_count;
+    if(segments>ctx->window_capacity){
+        int64_t *ns=nullptr;uint64_t *nc=nullptr;
+        auto rc=cudaMalloc(&ns,sum_bytes*segments);if(rc!=cudaSuccess)return fail(rc,error,capacity,"window sums");
+        rc=cudaMalloc(&nc,count_bytes*segments);if(rc!=cudaSuccess){cudaFree(ns);return fail(rc,error,capacity,"window counts");}
+        if(accumulate && sum){
+            rc=cudaMemcpy(ns,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice);
+            if(rc==cudaSuccess)rc=cudaMemcpy(nc,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice);
+            if(rc!=cudaSuccess){cudaFree(ns);cudaFree(nc);return fail(rc,error,capacity,"window carry");}
+        }
+        cudaFree(sum);cudaFree(count);ctx->window_sum=ns;ctx->window_count=nc;ctx->window_capacity=segments;
+    }else if(accumulate && ctx->window_last){
+        auto rc=cudaMemcpy(sum,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice);
+        if(rc==cudaSuccess)rc=cudaMemcpy(count,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice);
+        if(rc!=cudaSuccess)return fail(rc,error,capacity,"window carry");
+    }
+    if(!ctx->window_descriptors){auto rc=cudaMalloc(&ctx->window_descriptors,ctx->max_spectra*2*sizeof(uint32_t));if(rc!=cudaSuccess)return fail(rc,error,capacity,"window descriptors");}
+    auto copy=cudaMemcpy(ctx->window_descriptors,descriptors,segments*2*sizeof(uint32_t),cudaMemcpyHostToDevice);
+    if(copy!=cudaSuccess)return fail(copy,error,capacity,"window descriptors upload");
+    ctx->window_size=1;ctx->window_first=0;ctx->window_segments=segments;
+    const int rc=correlate_node_impl(opaque,rings,valid,boards,inputs,spectra,staged,accumulate,slots,error,capacity);
+    ctx->window_last=segments-1;
+    return rc;
+}
+extern "C" int xengine_cuda_window_products(void *opaque,uint32_t index,const int64_t **sum,const uint64_t **count,char *error,size_t capacity) {
+    auto *ctx=static_cast<Context *>(opaque);if(!ctx)return -1;if(index==UINT32_MAX)index=ctx->window_last;if(index>=ctx->window_segments)return -1;
+    auto rc=cudaMemcpy(ctx->node_sum_host,ctx->window_sum+index*ctx->cells*2,ctx->cells*2*sizeof(int64_t),cudaMemcpyDeviceToHost);
+    if(rc==cudaSuccess)rc=cudaMemcpy(ctx->node_count_host,ctx->window_count+index*ctx->cells,ctx->cells*sizeof(uint64_t),cudaMemcpyDeviceToHost);
+    if(rc!=cudaSuccess)return fail(rc,error,capacity,"window readback");
+    *sum=ctx->node_sum_host;*count=ctx->node_count_host;return 0;
 }
 extern "C" int xengine_cuda_node_products(void *opaque,const int64_t **sum,const uint64_t **count,char *error,size_t capacity){
     auto *ctx=static_cast<Context *>(opaque);

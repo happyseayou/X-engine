@@ -1,14 +1,14 @@
 {
   "schema": "centerhub.component-contracts.v1",
-  "revision": 1,
+  "revision": 2,
   "authority": "Center-HUB/contracts/current.json",
   "control": {
     "hub_api": "/api/v3/interferometer",
     "hub_agent_protocol": 4,
     "board_api": "/api/v2",
-    "x_api": "/api/managed/v3",
+    "x_api": "/api/managed/v4",
     "topology_schema_version": 3,
-    "x_contract_version": 3,
+    "x_contract_version": 4,
     "operation_identity": "UUID",
     "uint64_json": "decimal_string",
     "owner": "one environment controller; independent source and receiver sessions",
@@ -20,12 +20,32 @@
     "header_bytes": 256,
     "payload_bytes": 8192,
     "sample_counter_hz": 320000000,
-    "sample_rates_hz": [160000000, 320000000],
+    "sample_rates_hz": [
+      160000000,
+      320000000
+    ],
     "fft_length": 4096,
     "adc_inputs_per_board": 8,
     "blocks_per_board": 16,
     "bins_per_block": 256,
-    "spec_endpoint_ids": [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+    "spec_endpoint_ids": [
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23
+    ],
     "port_rule": "explicit per-board per-block source/destination ports; arbitrary nonzero UDP ports",
     "selection": "X filters selected blocks; every F SPEC endpoint stays enabled",
     "assignment": "a selected block from every participating board goes to the same X node",
@@ -43,34 +63,106 @@
     "refill": "approve with X before F load/publish; never recommit an active queue"
   },
   "science": {
-    "schema": "xengine.node-observation.v1",
+    "schema": "xengine.node-observation.v2",
     "file_scope": "one HDF5 per recording per node",
     "path": "<recording_id>/<node_id>.h5",
-    "base_dump_ms": 100,
-    "record_dump_ms": [100, 200, 500, 1000],
     "grid": "explicit Hub bind after at least two consecutive approved spectra for every selected board/block",
     "completeness": "selected frequency set, requested recording interval, declared nodes",
-    "result_axes": ["content_integrity", "cluster_completeness", "acquisition_result", "scientific_qualification"],
-    "legacy": "read-only; no automatic conversion, merge, or deletion"
+    "result_axes": [
+      "content_integrity",
+      "cluster_completeness",
+      "acquisition_result",
+      "scientific_qualification"
+    ],
+    "legacy": "read-only; no automatic conversion, merge, or deletion",
+    "integration_unit": "spectrum",
+    "default_integration_spectra": "8192",
+    "integration_range": [
+      "1",
+      "4294967295"
+    ]
   },
   "time": {
-    "data_origins": ["hardware", "simulator", "replay"],
-    "time_kinds": ["relative", "simulated", "tai"],
+    "data_origins": [
+      "hardware",
+      "simulator",
+      "replay"
+    ],
+    "time_kinds": [
+      "relative",
+      "simulated",
+      "tai"
+    ],
     "hardware_multiboard_qualified": false,
     "hardware_tai_qualified": false,
     "simulated_sky_is_hardware_synchronization": false
   },
   "components": [
-    {"id": "centerhub-api", "repository": "Center-HUB", "role": "catalogue, ownership, topology, model scheduling, evidence index"},
-    {"id": "centerhub-web", "repository": "Center-HUB", "role": "single operator interface"},
-    {"id": "centerhub-mcp", "repository": "Center-HUB", "role": "audited Hub API client"},
-    {"id": "postgres", "repository": "Center-HUB", "role": "durable definitions, member intents, receipts and evidence index"},
-    {"id": "processor-agent", "repository": "Center-HUB", "role": "node-local allowlisted systemd and X API adapter", "protocol": 4},
-    {"id": "fengine-rtl", "repository": "F-engine", "role": "ADC/DAC, independent model executors, channelizer, SPEC packet source", "core": "0x0001003a"},
-    {"id": "board-agent", "repository": "F-engine", "role": "PYNQ control, register readback, durable receipts", "api": 2},
-    {"id": "time-rx-diagnostic", "repository": "F-engine", "role": "controlled diagnostic receiver", "conflicts": ["xengine"]},
-    {"id": "xengine", "repository": "X-engine", "role": "receive, assemble, correlate, live products, node HDF5 writer", "execution": "systemd_service", "unit": "xengine.service", "instances_per_node": 1, "gpus_per_instance": 1},
-    {"id": "xengine-monitor", "repository": "X-engine", "role": "read-only local evidence/status", "unit": "xengine-monitor.service"},
-    {"id": "science-tools", "repository": "Center-HUB", "role": "global model compiler and independent archive/ERFA review"}
+    {
+      "id": "centerhub-api",
+      "repository": "Center-HUB",
+      "role": "catalogue, ownership, topology, model scheduling, evidence index"
+    },
+    {
+      "id": "centerhub-web",
+      "repository": "Center-HUB",
+      "role": "single operator interface"
+    },
+    {
+      "id": "centerhub-mcp",
+      "repository": "Center-HUB",
+      "role": "audited Hub API client"
+    },
+    {
+      "id": "postgres",
+      "repository": "Center-HUB",
+      "role": "durable definitions, member intents, receipts and evidence index"
+    },
+    {
+      "id": "processor-agent",
+      "repository": "Center-HUB",
+      "role": "node-local allowlisted systemd and X API adapter",
+      "protocol": 4
+    },
+    {
+      "id": "fengine-rtl",
+      "repository": "F-engine",
+      "role": "ADC/DAC, independent model executors, channelizer, SPEC packet source",
+      "core": "0x0001003a"
+    },
+    {
+      "id": "board-agent",
+      "repository": "F-engine",
+      "role": "PYNQ control, register readback, durable receipts",
+      "api": 2
+    },
+    {
+      "id": "time-rx-diagnostic",
+      "repository": "F-engine",
+      "role": "controlled diagnostic receiver",
+      "conflicts": [
+        "xengine"
+      ]
+    },
+    {
+      "id": "xengine",
+      "repository": "X-engine",
+      "role": "receive, assemble, correlate, live products, node HDF5 writer",
+      "execution": "systemd_service",
+      "unit": "xengine.service",
+      "instances_per_node": 1,
+      "gpus_per_instance": 1
+    },
+    {
+      "id": "xengine-monitor",
+      "repository": "X-engine",
+      "role": "read-only local evidence/status",
+      "unit": "xengine-monitor.service"
+    },
+    {
+      "id": "science-tools",
+      "repository": "Center-HUB",
+      "role": "global model compiler and independent archive/ERFA review"
+    }
   ]
 }

@@ -7,6 +7,14 @@ evidence="${2:?immutable installation evidence directory required}"
 python3 - "$package" <<'PY'
 import json,hashlib,pathlib,sys,platform
 p=pathlib.Path(sys.argv[1]);m=json.loads((p/'release.json').read_text())
+if m.get('validation',{}).get('profile')=='live_preview':
+ assert m['validation']['status']=='PASS' and m['managed_contract_version']==4 and m['science_schema']=='xengine.node-observation.v2'
+ assert m['build_machine']==platform.machine()=='aarch64'
+ for name in ['integer-gpu.log','integer-archive.log']:
+  assert name in m['validation']['tests'] and '1 passed; 0 failed' in (p/'evidence'/name).read_text()
+ for n,h in m['files'].items():assert hashlib.sha256((p/n).read_bytes()).hexdigest()==h,n
+ assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
+ sys.exit(0)
 assert m['gpu_gate']['status']=='PASS' and m['gpu_gate']['schema']=='xengine.node-gpu-gate.v2'
 assert m['build_machine']==platform.machine(),'package architecture differs from host'
 gate=m['gpu_gate'];cfg=json.loads((p/'evidence/config.txt').read_text())

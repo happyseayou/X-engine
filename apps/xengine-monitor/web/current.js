@@ -5,7 +5,7 @@ const histories={science:new History(3000),fast:new History(1800,16*1024*1024)};
 const falls={amplitudeWaterfall:new Waterfall($('amplitudeWaterfall'),600),phaseWaterfall:new Waterfall($('phaseWaterfall'),600,'phase'),fastWaterfall:new Waterfall($('fastWaterfall'),1800)};
 const matrix=new Heatmap($('matrix'));
 let frame=null,catalog=null,status=null,identity='',tab='science',paused=false,dirty=true,socket=null,reconnect=null,received=0,lastData=0;
-let selection={reference:0,targets:'',bin:null,spectrum_target:null,view:tab,flow_control:true,paused:false},revision=0,workerBusy=false,pending=null,localCoalesced=0;
+let selection={reference:0,targets:'8',bin:3840,spectrum_target:null,view:tab,flow_control:true,paused:false},revision=0,workerBusy=false,pending=null,localCoalesced=0;
 let scienceSequence='',fastSequence='',autoSequence='',drawnKey='',counterSample=null,phaseRowKey='',phaseRows=new Map();
 const meters={render:0,science:0,fast:0,at:performance.now()};
 const workerURL=URL.createObjectURL(new Blob([`onmessage=e=>{try{postMessage({revision:e.data.revision,value:JSON.parse(new TextDecoder().decode(e.data.bytes))})}catch(err){postMessage({error:String(err)})}}`],{type:'text/javascript'}));
@@ -33,17 +33,18 @@ function configure(c){
  put('frequency',frequencyLabel());
  put('measurementPoint','F 输出 SPEC · 目标 − 参考');put('skyTime',c.sky_time?.mapping_id?`UTC：系统时间与外部 PPS 配对 · 映射 ${c.sky_time.mapping_id}`:'UTC 映射尚未确认');send();
 }
+function scienceBudget(science=frame?.science){const start=status?.window_start_sample0,end=status?.window_end_sample0;const expected=start&&end?Number(BigInt(end)-BigInt(start))/320000:0;return Math.max(3000,(science?.duration_ms||0)*2+1000,expected*2+1000);}
 function accept(v){
  if(paused||document.hidden||!v?.catalog)return;configure(v.catalog);
  if(v.science&&(v.science.reference!==selection.reference||v.science.focus_bin!==selection.bin||v.science.targets&&v.science.targets.join(',')!==selection.targets))return;
  if(v.fast&&(v.fast.reference!==selection.reference||v.fast.focus_bin!==selection.bin||v.fast.phases.map(p=>p.target).join(',')!==selection.targets))return;
- if(v.science_age_ms>=3000)v.science=null;if(v.fast_age_ms>=1000)v.fast=null;
+ if(v.science_age_ms>=scienceBudget(v.science))v.science=null;if(v.fast_age_ms>=1000)v.fast=null;
  frame=v;received=performance.now();if(v.science||v.fast)lastData=received;const key=identity+JSON.stringify(selection),s=v.science,f=v.fast;
  if(s&&s.sequence!==scienceSequence){if(tab==='science'&&scienceSequence&&BigInt(s.sequence)>BigInt(scienceSequence)+1n)localCoalesced+=Number(BigInt(s.sequence)-BigInt(scienceSequence)-1n);scienceSequence=s.sequence;meters.science++;histories.science.push({start_sample0:s.start_sample0,end_sample0:s.end_sample0,matrix:s.matrix.filter(p=>targets().some(t=>p.i===Math.min(selection.reference,t)&&p.j===Math.max(selection.reference,t))),model_key:JSON.stringify([...new Set((s.contexts?.valid_runs||[]).map(r=>JSON.stringify([r.contexts,r.output_scales])))])},key);
   const t=s.traces.find(t=>t.target===selection.spectrum_target);if(t){falls.amplitudeWaterfall.push(s.sequence,t.real.map((x,k)=>finite(x)&&finite(t.imag[k])?Math.hypot(x,t.imag[k]):null));falls.phaseWaterfall.push(s.sequence,t.real.map((x,k)=>phase(x,t.imag[k])));}
  }
  if(f&&f.sequence!==fastSequence){if(tab==='fengine'&&fastSequence&&BigInt(f.sequence)>BigInt(fastSequence)+1n)localCoalesced+=Number(BigInt(f.sequence)-BigInt(fastSequence)-1n);fastSequence=f.sequence;meters.fast++;histories.fast.push({start_sample0:f.start_sample0,end_sample0:f.end_sample0,phases:f.phases},key);falls.fastWaterfall.push(f.sequence,f.power.find(p=>p.input===selection.reference)?.db||[]);}
- dirty=true;put('connection','实时显示');notice('F 与 X 均测量 F 输出 SPEC；短窗为抽样预览，X 为完整 100 ms 积分。');
+ dirty=true;put('connection','实时显示');notice(`F 与 X 均测量 F 输出 SPEC；短窗为抽样预览，X 当前积分 ${v.science?.duration_ms?.toFixed(6) || '—'} ms / ${v.science?.integration_spectra || '—'} 谱。`);
 }
 function health(v){
  put('networkSummary',Object.entries(v.network||{}).map(([name,n])=>`${name}：OS累计收包 ${n.rx_packets||'—'}，丢弃 ${n.rx_dropped||0}，错误 ${n.rx_errors||0}，漏收 ${n.rx_missed_errors||0}`).join('；')||'OS 网口累计尚不可用；这些计数与本次观测分开。');status=v.backend;put('state',status?.state||'—');put('recording',status?.recording?.recording_id||status?.recording?.state||'未录制');put('blocks',(status?.owned_blocks||[]).join(', ')||'—');put('details',JSON.stringify(v,null,2));
@@ -75,7 +76,7 @@ function draw(){const s=frame?.science,f=frame?.fast,key=JSON.stringify([tab,s?.
  }
  return true;
 }
-let lastPaint=0;function animate(now){requestAnimationFrame(animate);if(document.hidden||now-lastPaint<1000/30)return;lastPaint=now;if(!paused&&lastData&&now-lastData>3000){clear();lastData=0;notice('数据超过 3 秒未更新；已停止实时显示。',true);}if(dirty&&!paused){if(draw())meters.render++;dirty=false;}put('age',paused?'视图已冻结':finite(frame?.science_age_ms)?`${Math.round(frame.science_age_ms+now-received)} ms`:'—');put('drops',`显示产品 ${frame?.dropped_products||0} / 预览包 ${frame?.dropped_packets||0} / 浏览器合并 ${localCoalesced}`);if(now-meters.at>=1000){const seconds=(now-meters.at)/1000;put('fps',`${(meters.render/seconds).toFixed(1)} / 30 Hz`);put('productHz',`${(meters.science/seconds).toFixed(1)} Hz`);put('fastHz',`${(meters.fast/seconds).toFixed(1)} Hz`);Object.assign(meters,{render:0,science:0,fast:0,at:now});}}
+let lastPaint=0;function animate(now){requestAnimationFrame(animate);if(document.hidden||now-lastPaint<1000/30)return;lastPaint=now;if(!paused&&lastData&&now-lastData>scienceBudget()){clear();lastData=0;notice('数据超过 3 秒未更新；已停止实时显示。',true);}if(dirty&&!paused){if(draw())meters.render++;dirty=false;}put('age',paused?'视图已冻结':finite(frame?.science_age_ms)?`${Math.round(frame.science_age_ms+now-received)} ms`:'—');put('drops',`显示产品 ${frame?.dropped_products||0} / 预览包 ${frame?.dropped_packets||0} / 浏览器合并 ${localCoalesced}`);if(now-meters.at>=1000){const seconds=(now-meters.at)/1000;put('fps',`${(meters.render/seconds).toFixed(1)} / 30 Hz`);put('productHz',`${(meters.science/seconds).toFixed(1)} Hz`);put('fastHz',`${(meters.fast/seconds).toFixed(1)} Hz`);Object.assign(meters,{render:0,science:0,fast:0,at:now});}}
 $('apply').onclick=()=>{const ts=$('targets').value.split(',').map(v=>v.trim());if(!catalog||!ts.length||new Set(ts).size!==ts.length||ts.some(v=>!/^\d+$/.test(v)||Number(v)>=catalog.inputs.length)){notice('请输入当前输入轴上的不同目标编号。',true);return;}const range=$('range').value.trim();let from,to;if(range){const m=range.match(/^(\d+)\s*[-:,]\s*(\d+)$/);if(!m||Number(m[1])>Number(m[2])){notice('频谱范围格式为 起始bin-结束bin。',true);return;}from=Number(m[1]);to=Number(m[2]);if(!catalog.raw_bins.some(b=>b>=from&&b<=to)){notice('范围内没有本节点频率 bin。',true);return;}}
  selection={reference:Number($('reference').value),targets:ts.map(Number).join(','),bin:Number($('bin').value),spectrum_target:Number($('spectrumTarget').value),view:tab,flow_control:true,...(from!==undefined?{from,to}:{})};spectrumOptions();revision++;pending=null;clear();put('frequency',frequencyLabel());send();};
 $('spectrumTarget').onchange=()=>$('apply').click();
