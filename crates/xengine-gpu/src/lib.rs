@@ -27,6 +27,7 @@ mod ffi {
             spectra: u32,
             staged: u32,
             accumulate: u32,
+            frame_slots: *const u32,
             error: *mut c_char,
             capacity: usize,
         ) -> i32;
@@ -347,6 +348,20 @@ impl GpuCorrelator {
         memory: RingMemory,
         reset: bool,
     ) -> Result<(), GpuError> {
+        self.accumulate_node_slots(rings,valid,boards,inputs,spectra,memory,reset,None)
+    }
+    /// Slots are [spectrum, route], physical slot indices or u32::MAX for
+    /// missing/invalid input. All referenced slots stay leased until return.
+    ///
+    /// # Safety
+    /// Every referenced payload must be initialized and immutable until return,
+    /// within the leased span beginning at ring.first (at most spectra slots).
+    /// Mapped allocations must remain alive for the entire call.
+    pub unsafe fn accumulate_node_slots(
+        &mut self,rings:&[SpecRingView],valid:&[u8],boards:usize,
+        inputs:&[RingInput],spectra:usize,memory:RingMemory,reset:bool,
+        frame_slots:Option<&[u32]>,
+    )->Result<(),GpuError> {
         if !(1..=32).contains(&boards)
             || !(1..=256).contains(&self.inputs)
             || self.channels == 0
@@ -373,6 +388,12 @@ impl GpuCorrelator {
         {
             return Err(GpuError::Shape("mapped node ring geometry".into()));
         }
+        if let Some(slots)=frame_slots {
+            if slots.len()!=spectra*rings.len() || slots.iter().enumerate().any(|(i,&slot)|
+                slot!=u32::MAX && (valid[i%rings.len()]==0 || u64::from(slot)>=rings[i%rings.len()].slots)) {
+                return Err(GpuError::Shape("per-spectrum ring slot map".into()));
+            }
+        }
         #[cfg(feature = "cuda")]
         {
             let mut error = [0u8; 512];
@@ -385,6 +406,7 @@ impl GpuCorrelator {
                 spectra as u32,
                 u32::from(memory == RingMemory::Staged),
                 u32::from(!reset),
+                frame_slots.map_or(std::ptr::null(),|s|s.as_ptr()),
                 error.as_mut_ptr().cast(),
                 error.len(),
             );
@@ -398,7 +420,7 @@ impl GpuCorrelator {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (memory, reset);
+            let _ = (memory, reset,frame_slots);
             Err(GpuError::Disabled)
         }
     }

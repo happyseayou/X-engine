@@ -1,3 +1,5 @@
+当前受管v3录制支持100/200/500/1000ms科学dump及1秒成批持久化，单文件格式和实际计数/flag见[node-output-contract.md](node-output-contract.md)。下文描述保留的旧观测格式与旧接口，不能用于判断当前v3的能力。
+
 
 ## 500 ms有限长观测
 

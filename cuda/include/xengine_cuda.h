@@ -42,10 +42,13 @@ typedef struct {
 } xengine_spec_ring;
 typedef struct { uint32_t board, lane; } xengine_ring_input;
 // Rings and validity are in [owned frequency block, board] order. A batch
-// has one execution/validity context per ring and consecutive spectrum slots.
+// has consecutive spectrum slots unless frame_slots supplies [spectrum, route]
+// physical slot indices (UINT32_MAX means missing/invalid). All referenced
+// payloads remain leased until this synchronous call returns.
 int xengine_cuda_correlate_node_rings(void *context, const xengine_spec_ring *rings,
     const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,
-    uint32_t spectra, uint32_t staged, uint32_t accumulate, char *error, size_t capacity);
+    uint32_t spectra, uint32_t staged, uint32_t accumulate,
+    const uint32_t *frame_slots, char *error, size_t capacity);
 int xengine_cuda_node_products(void *context, const int64_t **sum, const uint64_t **count, char *error, size_t capacity);
 int xengine_cuda_memory_capabilities(int device, uint32_t *flags, char *error, size_t capacity);
 int xengine_cuda_host_map(void *pointer, size_t bytes, void **device, char *error, size_t capacity);

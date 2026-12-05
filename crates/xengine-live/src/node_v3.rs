@@ -88,6 +88,7 @@ use xengine_xdp::{
 mod affinity;
 mod capacity;
 mod mapped;
+mod quality;
 #[cfg(all(test, feature = "cuda"))]
 mod mapped_tests;
 const BASE: u64 = 32_000_000;
@@ -96,6 +97,7 @@ const BASE: u64 = 32_000_000;
 // bounded 52.4288 ms at 320 MS/s (104.8576 ms at 160 MS/s) before declaring loss.
 const REORDER: u64 = 4096;
 const AFFINITY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const KERNEL_STATISTICS_INTERVAL: Duration = Duration::from_millis(10);
 fn digest(v: &Value) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(v).unwrap()))
 }
@@ -138,11 +140,19 @@ struct View {
     receive_startup: Value,
     late_packets: u64,
     reorder_duplicates_or_late: u64,
+    kernel_drops: u64,
+    kernel_freezes: u64,
+    kernel_drops_before_science: u64,
+    kernel_freezes_before_science: u64,
+    discarded_preroll: u64,
+    user_ring_drops: u64,
+    packet_loss_policy: String,
     quarantined_packets: u64,
     board_high: BTreeMap<u16, u64>,
     board_seen: BTreeMap<u16, Instant>,
     compute: Value,
     thread_affinity: BTreeMap<String, affinity::Evidence>,
+    coverage: Option<quality::Coverage>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -163,12 +173,32 @@ impl Default for View {
             receive_startup: json!([]),
             late_packets: 0,
             reorder_duplicates_or_late: 0,
+            kernel_drops: 0,
+            kernel_freezes: 0,
+            kernel_drops_before_science: 0,
+            kernel_freezes_before_science: 0,
+            discarded_preroll: 0,
+            user_ring_drops: 0,
+            packet_loss_policy: "strict".into(),
             quarantined_packets: 0,
             board_high: BTreeMap::new(),
             board_seen: BTreeMap::new(),
             compute: Value::Null,
             thread_affinity: BTreeMap::new(),
+            coverage: None,
         }
+    }
+}
+impl View {
+    fn kernel_statistics(&mut self,drops:u64,freezes:u64,science_seen:bool)->Result<()> {
+        self.kernel_drops+=drops;self.kernel_freezes+=freezes;
+        if !science_seen {
+            self.kernel_drops_before_science+=drops;
+            self.kernel_freezes_before_science+=freezes;
+        }
+        ensure!(!science_seen || drops==0 && freezes==0 || self.packet_loss_policy=="bounded_missing",
+            "kernel receive loss: drops={drops} freeze={freezes}");
+        Ok(())
     }
 }
 struct Engine {
@@ -247,7 +277,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"closed_time_policy":"diagnostic_only"},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":"xengine.managed.v3","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":100,"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -398,6 +428,29 @@ fn fault(view: &Arc<Mutex<View>>, message: &str) {
         v.error = Some(message.into());
     }
 }
+fn check_kernel_loss(socket: &PacketMmapRx, view: &Arc<Mutex<View>>, science_seen: bool) -> Result<()> {
+    let s = socket.statistics().context("read kernel receive loss counters")?;
+    // PACKET_STATISTICS resets its counters on read. Preserve every nonzero
+    // delta, but do not make all RX workers contend on View for a clean block.
+    if s.drops != 0 || s.freeze_queue != 0 {
+        view.lock().kernel_statistics(s.drops, s.freeze_queue, science_seen)?;
+    }
+    Ok(())
+}
+fn first_product_deadline(now: Instant, origin: u64, received: u64) -> Result<Instant> {
+    // All common sample0 values are in the 320 MHz raw clock, at either F rate.
+    let ticks = origin.saturating_sub(received);
+    let lead = Duration::from_secs(ticks / 320_000_000)
+        + Duration::from_nanos((ticks % 320_000_000) * 25 / 8);
+    now.checked_add(lead + Duration::from_secs(3))
+        .context("declared start exceeds the host's monotonic clock range")
+}
+fn product_progress_stalled(now: Instant, last: Instant, first_deadline: Option<Instant>) -> bool {
+    match first_deadline {
+        Some(deadline) => now >= deadline,
+        None => now.saturating_duration_since(last) > Duration::from_secs(3),
+    }
+}
 impl Pipeline {
     fn shutdown(&mut self, body: Value) -> Result<Value> {
         self.rx_stop.store(true, Ordering::Release);
@@ -449,9 +502,15 @@ impl Pipeline {
         view: Arc<Mutex<View>>,
     ) -> Result<Self> {
         // Validate against the host's actual permitted CPUs before opening any NIC.
+        let science_start=decimal(&c.start_sample0)?;
+        // Scientific dumps stay 100/200/500/1000 ms. Durability may lag by one
+        // second, explicitly recorded in the immutable observation contract.
+        c.science["archive_commit_ms"]=json!(1000);
         let mut io_cpus = config.rx_cpus.clone();
         io_cpus.push(config.writer_cpu);
+        io_cpus.extend(config.prepare_cpu);
         affinity::validate_placement(&io_cpus, config.gpu_cpu)?;
+        view.lock().packet_loss_policy=config.packet_loss_policy.clone();
         let blocks = c
             .assignments
             .iter()
@@ -472,13 +531,16 @@ impl Pipeline {
             .iter()
             .map(|r| (r.route.board_id, r.route.block_index))
             .collect::<Vec<_>>();
-        let workers = rings.len().min(config.rx_cpus.len()).max(1);
+        let workers = receive_workers(config, rings.len())?;
         let group = (std::process::id() % 60000 + 1000) as u16;
         let ingresses = receive_ingresses(&c, config)?;
+        let ingress_owners=ingresses.iter().map(|(_,boards)|ingress_fanout(&route_keys,boards,workers)).collect::<Vec<_>>();
         let mut sockets = Vec::new();
-        for _ in 0..workers {
+        for worker in 0..workers {
             let mut worker_sockets = Vec::new();
             for (port_index, (interface, boards)) in ingresses.iter().enumerate() {
+                let (members,owners)=&ingress_owners[port_index];
+                if !members.contains(&worker) {continue;}
                 let socket = PacketMmapRx::open_selected_gated(
                     interface,
                     PacketMmapOptions {
@@ -486,16 +548,18 @@ impl Pipeline {
                         block_bytes: 1024 * 1024,
                         frame_bytes: 16384,
                         batch_size: 64,
-                        poll_timeout_ms: if ingresses.len() > 1 { 1 } else { 25 },
+                        // Block retirement is independent of the 1 ms poll of
+                        // multiple ingresses. Full blocks already wake RX.
+                        poll_timeout_ms: 25,
                     },
                     &ports,
                     &blocks,
                     group
                         .checked_add(u16::try_from(port_index)?)
                         .context("fanout group overflow")?,
-                    workers,
+                    members.len(),
                 )?;
-                socket.set_route_fanout(&route_keys, workers)?;
+                socket.set_route_owners(owners,members.len())?;
                 worker_sockets.push((interface.clone(), boards.clone(), socket));
             }
             sockets.push(worker_sockets);
@@ -552,8 +616,12 @@ impl Pipeline {
                 let device = xengine_gpu::device_identity(cfg.gpu_device)?;
                 let capabilities=xengine_gpu::memory_capabilities(cfg.gpu_device)?;
                 let memory=xengine_gpu::RingMemory::select(&cfg.gpu_memory_mode,capabilities)?;
-                c.science["compute"] = json!({"backend":"cuda_integer","memory_mode":memory.name(),"memory_capability_flags":capabilities,"device_index":cfg.gpu_device,"device_name":device.name,"device_uuid":device.uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"pci_bus_id":device.pci_bus_id,"evidence":"cuda_runtime_readback","science_qualification":"not_assessed"});
-                let data=mapped::DataPlane::new(&c,compute_rings,cfg.gpu_batch,memory)?;
+                for ring in compute_rings.iter() {ring.ring.prepare_host_pages()?;}
+                c.science["compute"] = json!({"backend":"cuda_integer","memory_mode":memory.name(),"memory_capability_flags":capabilities,"device_index":cfg.gpu_device,"device_name":device.name,"device_uuid":device.uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"pci_bus_id":device.pci_bus_id,"evidence":"cuda_runtime_readback","science_qualification":"not_assessed","packet_loss_policy":cfg.packet_loss_policy,"prepare_cpu":cfg.prepare_cpu,"prepared_batches":cfg.prepared_batches,"gpu_batch":cfg.gpu_batch,"lateness_allowance_ms":cfg.pipeline_lag_ms});
+                let mut data=mapped::DataPlane::new(&c,compute_rings,cfg.gpu_batch,memory)?;
+                data.configure_streaming(&cfg);
+                c.science["compute"]["startup_warmup"] = json!({"data_origin":"synthetic","valid_inputs":0,"before_rx_admission":true,"science_credited":false});
+                c.science["compute"]["host_pages"] = json!({"writable_prefault_before_admission":true,"headers_locked":true,"iq_pinned_by_cuda":true,"header_layout":"separate_contiguous_cpu_array"});
                 v.lock().compute = c.science["compute"].clone();
                 ready_tx.send(Ok(())).ok();
                 worker(cfg, c, a, v.clone(), s.clone(), WorkerChannels { packets: rx, commands, rx_stop: receiver_stop.clone(), mapped:Some(data) },
@@ -567,7 +635,7 @@ impl Pipeline {
             s.store(true, Ordering::Release);
             receiver_stop.store(true, Ordering::Release);
         })?);
-        match ready_rx.recv_timeout(Duration::from_secs(15)) {
+        match ready_rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Ok(())) => (),
             other => {
                 bail!("GPU startup failed: {other:?}")
@@ -584,8 +652,9 @@ impl Pipeline {
             let ready = rx_ready_tx.clone();
             let admission = admission.clone();
             let ports = ports.clone();
-            let cpu = config.rx_cpus[index];
+            let cpu = config.rx_cpus[index % config.rx_cpus.len()];
             let role = format!("rx-{index}");
+            let drop_on_full=config.packet_loss_policy=="bounded_missing";
 
             threads
                 .handles
@@ -601,6 +670,8 @@ impl Pipeline {
                         if receiver_stop.load(Ordering::Acquire) { return Ok(()); }
                         for (_, _, socket) in &sockets { socket.enable_selected(&ports)?; }
                         let mut last_affinity_check = Instant::now();
+                        let mut last_statistics = Instant::now();
+                        let mut science_seen=false;
                         let indices = rx_rings
                             .iter()
                             .enumerate()
@@ -609,7 +680,7 @@ impl Pipeline {
                             .collect::<BTreeMap<_, _>>();
                         let mut reorder = indices
                             .values()
-                            .map(|&i| (i, crate::net::Reorder::default()))
+                            .map(|&i| (i, crate::net::Reorder::with_overflow_dropping(drop_on_full)))
                             .collect::<BTreeMap<_, _>>();
                         while !receiver_stop.load(Ordering::Acquire) {
                             if last_affinity_check.elapsed() >= AFFINITY_CHECK_INTERVAL {
@@ -617,9 +688,11 @@ impl Pipeline {
                                 view.lock().thread_affinity.insert(role.clone(), evidence);
                                 last_affinity_check = Instant::now();
                             }
+                            let mut received=0usize;
+                            let read_statistics = last_statistics.elapsed() >= KERNEL_STATISTICS_INTERVAL;
                             for (interface, ingress_boards, socket) in &mut sockets {
                                 let mut failure = None;
-                                let result = socket.receive_batch(|wire| {
+                                let result = socket.drain_available(|wire| {
                                     if failure.is_some() {
                                         return Ok(());
                                     }
@@ -637,6 +710,7 @@ impl Pipeline {
                                             .get(&(h.board_id, h.block_index))
                                             .context("unapproved route or RX ownership mismatch")?;
                                         let r = &rx_rings[i];
+                                        if !science_seen && r.common(h)? >= science_start {science_seen=true;}
                                         ensure!(
                                             r.route.source_ip == p.source_ip
                                                 && r.route.source_port == p.source_port
@@ -646,7 +720,11 @@ impl Pipeline {
                                         );
                                         let q = reorder.get_mut(&i).unwrap();
                                         let duplicates_before = q.duplicates;
+                                        let drops_before=q.overflow_drops;
                                         q.push(h, payload, &r.ring, stride)?;
+                                        if q.overflow_drops!=drops_before {
+                                            view.lock().user_ring_drops+=q.overflow_drops-drops_before;
+                                        }
                                         if q.duplicates != duplicates_before {
                                             view.lock().reorder_duplicates_or_late +=
                                                 q.duplicates - duplicates_before;
@@ -661,28 +739,42 @@ impl Pipeline {
                                     }
                                     Ok(())
                                 });
-                                if let Err(e) = result {
-                                    failure = Some(format!("receive: {e:#}"));
+                                match result {
+                                    Ok(n) => received += n,
+                                    Err(e) => failure=Some(format!("receive: {e:#}")),
                                 }
-                                let s = socket
-                                    .statistics()
-                                    .context("read kernel receive loss counters")?;
-                                if s.drops > 0 || s.freeze_queue > 0 {
-                                    failure = Some(format!(
-                                        "kernel receive loss: drops={} freeze={}",
-                                        s.drops, s.freeze_queue
-                                    ));
+                                // A delta spanning the declared start is charged
+                                // to science once any science frame was seen.
+                                // Sampling cannot relabel a loss as preroll.
+                                if read_statistics || failure.is_some() {
+                                    if let Err(e) = check_kernel_loss(socket, &view, science_seen) {
+                                        failure = Some(e.to_string());
+                                    }
                                 }
                                 if let Some(e) = failure {
                                     bail!("{interface}: {e}");
                                 }
                             }
+                            if read_statistics { last_statistics = Instant::now(); }
+                            if received==0 {
+                                let ready=sockets.iter().map(|(_,_,s)|s).collect::<Vec<_>>();
+                                PacketMmapRx::wait_readable_any(&ready,1)?;
+                            }
                             for (&i, q) in &mut reorder {
+                                let before=q.overflow_drops;
                                 q.expire(&rx_rings[i].ring, stride)?;
+                                if q.overflow_drops!=before {view.lock().user_ring_drops+=q.overflow_drops-before;}
                             }
                         }
+                        // Flush counters even if STOP arrives between samples.
+                        // A late loss must still fault the final stop receipt.
+                        for (_, _, socket) in &sockets {
+                            check_kernel_loss(socket, &view, science_seen)?;
+                        }
                         for (&i, q) in &mut reorder {
+                            let before=q.overflow_drops;
                             q.finish(&rx_rings[i].ring, stride)?;
+                            if q.overflow_drops!=before {view.lock().user_ring_drops+=q.overflow_drops-before;}
                         }
                         Ok(())
                     })();
@@ -716,6 +808,20 @@ impl Pipeline {
             threads: threads.finish(),
         })
     }
+}
+// PACKET_FANOUT indices refer to sockets on this one physical ingress. Compact
+// those indices without changing which global worker owns each SPSC ring.
+fn receive_workers(config: &Config, routes: usize) -> Result<usize> {
+    ensure!(!config.rx_cpus.is_empty() && (1..=4).contains(&config.rx_workers_per_cpu),
+        "invalid receive worker placement");
+    Ok(routes.min(config.rx_cpus.len().checked_mul(config.rx_workers_per_cpu)
+        .context("receive worker count overflow")?).max(1))
+}
+
+fn ingress_fanout(routes:&[(u16,u16)],boards:&BTreeSet<u16>,workers:usize)->(Vec<usize>,Vec<(u16,u16,usize)>) {
+    let members=routes.iter().enumerate().filter(|(_,r)|boards.contains(&r.0)).map(|(i,_)|i%workers).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let owners=routes.iter().enumerate().filter(|(_,r)|boards.contains(&r.0)).map(|(i,&(b,f))|(b,f,members.binary_search(&(i%workers)).unwrap())).collect();
+    (members,owners)
 }
 #[derive(Clone)]
 struct ProbePair {
@@ -826,7 +932,10 @@ impl WriteHandle {
         cpu: Option<usize>,
     ) -> Result<Self> {
         let end = decimal(&c.end_sample0)?;
-        let (tx, rx) = bounded(8);
+        // Absorb storage jitter without an unbounded allocation queue. At the
+        // 16x4096 working point this holds up to 3.2 s of 100 ms products.
+        let row_bytes=c.bins().len().checked_mul(c.pairs().len()).and_then(|n|n.checked_mul(28)).context("writer row bytes overflow")?;
+        let (tx, rx) = bounded((512*1024*1024/row_bytes.max(1)).clamp(1,32));
         let (ready_tx, ready_rx) = bounded(1);
         let thread = thread::spawn(move || {
             let result = (|| -> Result<()> {
@@ -851,6 +960,7 @@ impl WriteHandle {
                 let mut last = decimal(&c.start_sample0)?;
                 let mut next = 0;
                 let mut failed = false;
+                let mut non_missing_flags=false;
                 let mut last_affinity = Instant::now();
                 let reason = loop {
                     if let Some(cpu) =
@@ -873,6 +983,14 @@ impl WriteHandle {
                             );
                             last = r.end;
                             failed |= r.flags.iter().any(|f| *f != 0);
+                            non_missing_flags|=r.flags.iter().any(|f|*f & !xengine_core::node::MISSING !=0);
+                            if c.dump_ms==100 {
+                                ensure!(acc.is_none(),"unexpected base-dump accumulator");
+                                writer.append_reindexed(&r)?;
+                                next+=1;
+                                if last==end {break "completed".to_owned();}
+                                continue;
+                            }
                             if let Some(a) = &mut acc {
                                 ensure!(
                                     a.end == r.start && a.sum.len() == r.sum.len(),
@@ -932,6 +1050,10 @@ impl WriteHandle {
                 let mut v = view.lock();
                 v.writer_active = false;
                 v.recording = json!({"recording_id":c.observation_id,"state":"SEALED","deadline_sample0":c.end_sample0,"actual_end_sample0":last.to_string(),"acquisition_result":if failed{"FAIL"}else if reason=="completed"{"PASS"}else{"ABORTED"},"path":path,"files":[{"path":path,"schema":"xengine.node-observation.v1"}],"reason":reason,"missing_boards":v.missing_boards});
+                v.recording["operational_result"]=json!(if reason!="completed" {"ABORTED"}
+                    else if !failed {"COMPLETE"}
+                    else if c.science["compute"]["packet_loss_policy"]=="bounded_missing" && !non_missing_flags {"COMPLETE_WITH_MISSING"}
+                    else {"FAILED"});
                 Ok(())
             })();
             if let Err(e) = result {
@@ -956,15 +1078,18 @@ impl WriteHandle {
     }
     fn event(&self, value: Value) -> Result<()> {
         self.tx
-            .try_send(WriteMessage::Event(value))
-            .map_err(|_| anyhow!("scientific writer event queue unavailable/full"))
+            .send_timeout(WriteMessage::Event(value),Duration::from_secs(2))
+            .map_err(|_| anyhow!("scientific writer event queue unavailable/stalled"))
     }
     fn row(&self, r: Arc<Row>) -> Result<()> {
         if r.start >= self.end {
             return Ok(());
         }
-        self.tx.try_send(WriteMessage::Row(r)).map_err(|_| {
-            anyhow!("scientific writer queue unavailable/full; no product may be dropped")
+        // GPU may temporarily outrun storage. Keep a bounded queue and wait
+        // for its consumer; never drop a scientific product just because that
+        // queue momentarily fills. An unavailable/stalled writer remains fatal.
+        self.tx.send_timeout(WriteMessage::Row(r),Duration::from_secs(2)).map_err(|_| {
+            anyhow!("scientific writer queue unavailable/stalled; no product may be dropped")
         })
     }
     fn finish(self, reason: &str) -> Result<()> {
@@ -996,6 +1121,10 @@ fn products(
                 w.row(row.clone())?;
             }
             let mut v = view.lock();
+            if let Some(coverage)=&mut v.coverage {
+                let status=coverage.observe(&row)?;
+                v.compute["coverage"]=status;
+            }
             if v.writer_active
                 && row.flags.iter().any(|f| *f != 0)
                 && v.recording["start_sample0"]
@@ -1043,6 +1172,7 @@ where
     let mut record: Option<WriteHandle> = None;
     let mut last_packet = Instant::now();
     let mut received = false;
+    let mut first_deadline = None;
     let mut last_affinity_check = Instant::now();
     let verify_affinity = view.lock().thread_affinity.contains_key("compute");
     loop {
@@ -1056,8 +1186,11 @@ where
         if view.lock().state == "FAULT" {
             bail!("node subsystem fault")
         }
-        if assembler.is_some() && view.lock().last.elapsed() > Duration::from_secs(3) {
-            bail!("no advancing base products for three seconds")
+        if assembler.is_some() {
+            let v = view.lock();
+            if v.rows > 0 { first_deadline = None; }
+            ensure!(!product_progress_stalled(Instant::now(), v.last, first_deadline),
+                "no advancing base products for three seconds after the declared start");
         }
         if stop.load(Ordering::Acquire) {
             if let Some(w) = record.take() {
@@ -1093,6 +1226,7 @@ where
                         let next_packet_approvals = approvals::PacketApprovals::new(&c, &staged)?;
                         approved = staged;
                         packet_approvals = next_packet_approvals;
+                        if let Some(m)=&mut mapped {m.update_approvals(&packet_approvals);}
                         Ok(json!({"approved":true}))
                     }
                     "bind_grid" => {
@@ -1106,7 +1240,15 @@ where
                             approved.clone(),
                             REORDER,
                         )?);
+                        if mapped.is_some() {
+                            let mut lc=c.clone();lc.dump_ms=100;
+                            live=Some(Recorder::live(lc,config.gpu_batch)?);
+                        }
                         let mut v = view.lock();
+                        if config.packet_loss_policy=="bounded_missing" {
+                            v.coverage=Some(quality::Coverage::new(c.bins().len()/256,c.pairs().len(),100,0.99));
+                        }
+                        first_deadline = Some(first_product_deadline(Instant::now(), origin, v.latest)?);
                         v.origin = Some(origin);
                         v.last = Instant::now();
                         v.state = "RECEIVING".into();
@@ -1144,7 +1286,7 @@ where
                             "record start must be a future 100 ms boundary"
                         );
                         let dump = cmd.body["dump_ms"].as_u64().context("dump_ms")?;
-                        ensure!([100, 500, 1000].contains(&dump), "dump_ms");
+                        ensure!([100, 200, 500, 1000].contains(&dump), "dump_ms");
                         let mut rc = c.clone();
                         rc.observation_id = id.clone();
                         rc.start_sample0 = start.to_string();
@@ -1505,9 +1647,13 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
     );
     ensure!(
         !c.rx_cpus.is_empty()
+            && (1..=4).contains(&c.rx_workers_per_cpu)
             && c.gpu_batch > 0
-            && c.gpu_batch <= 512
-            && c.ring_slots >= REORDER as usize + 512,
+            && c.gpu_batch <= 4096
+            && (1..=64).contains(&c.prepared_batches)
+            && (25..=2000).contains(&c.pipeline_lag_ms)
+            && ["strict","bounded_missing"].contains(&c.packet_loss_policy.as_str())
+            && c.ring_slots >= REORDER as usize + c.gpu_batch,
         "invalid receive geometry"
     );
     ensure!(
@@ -1521,7 +1667,7 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
     if validate {
         println!(
             "{}",
-            json!({"status":"PASS","control_mode":"managed","contract_version":3,"protocol_version":6,"science_schema":"xengine.node-observation.v1","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"gpu_cpu":c.gpu_cpu},"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false})
+            json!({"status":"PASS","control_mode":"managed","contract_version":3,"protocol_version":6,"science_schema":"xengine.node-observation.v1","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false})
         );
         return Ok(());
     }
@@ -1625,6 +1771,70 @@ mod tests {
         node::correlate_exact,
     };
     use xengine_protocol::IndependentIdentity;
+    #[test]
+    fn future_grid_binding_keeps_a_bounded_deadline_without_relabelling_the_origin() {
+        let now=Instant::now();let origin=10*320_000_000;
+        let deadline=first_product_deadline(now,origin,6*320_000_000).unwrap();
+        assert_eq!(deadline.duration_since(now),Duration::from_secs(7));
+        assert!(!product_progress_stalled(now+Duration::from_secs(6),now,Some(deadline)));
+        assert!(product_progress_stalled(deadline,now,Some(deadline)));
+        let first=now+Duration::from_secs(5);
+        assert!(!product_progress_stalled(first+Duration::from_secs(3),first,None));
+        assert!(product_progress_stalled(first+Duration::from_secs(4),first,None));
+        assert_eq!(first_product_deadline(now,origin,origin+4096).unwrap().duration_since(now),Duration::from_secs(3));
+    }
+    #[test]
+    fn kernel_loss_counters_survive_the_science_fence_and_science_loss_still_fails() {
+        let mut v=View::default();
+        v.kernel_statistics(3,2,false).unwrap();
+        v.kernel_statistics(0,0,true).unwrap();
+        assert_eq!((v.kernel_drops,v.kernel_freezes),(3,2));
+        assert_eq!((v.kernel_drops_before_science,v.kernel_freezes_before_science),(3,2));
+        assert!(v.kernel_statistics(1,0,true).is_err());
+        assert_eq!(v.kernel_drops,4);assert_eq!(v.kernel_drops_before_science,3);
+    }
+    #[test]
+    fn tolerant_kernel_loss_retains_every_counter_without_setting_a_fault() {
+        let mut v=View {packet_loss_policy:"bounded_missing".into(),..View::default()};
+        v.kernel_statistics(3,2,false).unwrap();v.kernel_statistics(1,1,true).unwrap();
+        assert_eq!((v.kernel_drops,v.kernel_freezes),(4,3));
+        assert_eq!((v.kernel_drops_before_science,v.kernel_freezes_before_science),(3,2));
+        assert!(v.error.is_none());
+    }
+    #[test]
+    fn ingress_local_fanout_omits_idle_sockets_without_changing_ring_ownership() {
+        for (boards,blocks,workers) in [(2,16,16),(2,16,32),(4,5,16),(3,3,7),(1,16,16)] {
+            let routes=(0..blocks).flat_map(|f|(0..boards).map(move |b|(b as u16,f as u16))).collect::<Vec<_>>();
+            let mut sockets=0;
+            for b in 0..boards {
+                let (members,owners)=ingress_fanout(&routes,&BTreeSet::from([b as u16]),workers);
+                sockets+=members.len();assert_eq!(owners.len(),blocks);
+                for (board,block,local) in owners {
+                    let global=routes.iter().position(|r|*r==(board,block)).unwrap()%workers;
+                    assert_eq!(members[local],global);
+                }
+            }
+            if boards==2 && blocks==16 {assert_eq!(sockets,workers,"one useful NIC per worker");}
+        }
+    }
+    #[test]
+    fn per_route_receive_workers_can_share_only_explicitly_selected_cpus() {
+        let mut config=Config {rx_cpus:vec![5,6,7,8,9,15,16,17],rx_workers_per_cpu:4,..Config::default()};
+        let workers=receive_workers(&config,32).unwrap();assert_eq!(workers,32);
+        let routes=(0..16).flat_map(|f|[(1,f),(130,f)]).collect::<Vec<_>>();
+        for board in [1,130] {
+            let (members,owners)=ingress_fanout(&routes,&BTreeSet::from([board]),workers);
+            assert_eq!(members.len(),16);
+            for (b,block,local) in &owners {
+                let worker=members[*local];
+                assert_eq!(routes[worker],(*b,*block));
+                assert_eq!(owners.iter().filter(|r|r.2==*local).count(),1);
+                assert!(config.rx_cpus.contains(&config.rx_cpus[worker%config.rx_cpus.len()]));
+            }
+        }
+        config.rx_workers_per_cpu=0;assert!(receive_workers(&config,32).is_err());
+        config.rx_workers_per_cpu=5;assert!(receive_workers(&config,32).is_err());
+    }
     fn root(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "x-v3-{label}-{}-{}",

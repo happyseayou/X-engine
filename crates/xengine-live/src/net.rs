@@ -9,29 +9,41 @@ use std::{
 };
 use xengine_protocol::{T510SpecHeader as Header, PAYLOAD_BYTES};
 
-#[repr(C)]
-struct Slot {
-    header: Header,
-    payload: [u8; PAYLOAD_BYTES],
+// RX and compute own separate cursors. Keep their cache lines independent;
+// neither side should invalidate the other's cursor on every packet/batch.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct Cursor(AtomicU64);
+impl std::ops::Deref for Cursor {
+    type Target=AtomicU64;
+    fn deref(&self)->&AtomicU64 {&self.0}
 }
+
 pub struct Ring {
-    base: NonNull<Slot>,
+    base: NonNull<u8>,
+    headers: NonNull<Header>,
     slots: usize,
     bytes: usize,
-    pub producer: AtomicU64,
-    pub consumer: AtomicU64,
-    pub high_water: AtomicU64,
+    header_bytes: usize,
+    pub producer: Cursor,
+    pub consumer: Cursor,
+    pub high_water: Cursor,
 }
 // Each slot has exactly one producer, and is inaccessible to the consumer
 // until producer's Release. Consumer's Release protects reuse after copying.
 unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 impl Ring {
+    pub fn capacity(&self)->usize {self.slots}
     pub fn new(slots: usize) -> Result<Self> {
+        if slots == 0 { bail!("empty SPEC ring"); }
         let bytes = slots
-            .checked_mul(std::mem::size_of::<Slot>())
+            .checked_mul(PAYLOAD_BYTES)
             .ok_or_else(|| anyhow::anyhow!("ring size overflow"))?;
-        let p = unsafe {
+        let header_bytes=slots.checked_mul(std::mem::size_of::<Header>())
+            .ok_or_else(|| anyhow::anyhow!("header ring size overflow"))?;
+        let allocate = |bytes| -> Result<NonNull<u8>> {
+            let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 bytes,
@@ -40,76 +52,112 @@ impl Ring {
                 -1,
                 0,
             )
+            };
+            if p==libc::MAP_FAILED {return Err(std::io::Error::last_os_error().into());}
+            Ok(NonNull::new(p.cast()).unwrap())
         };
-        if p == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let base=allocate(bytes)?;
+        let headers=match allocate(header_bytes) {
+            Ok(p)=>p.cast(),
+            Err(e)=>{unsafe {libc::munmap(base.as_ptr().cast(),bytes);};return Err(e);}
+        };
         Ok(Self {
-            base: NonNull::new(p.cast()).unwrap(),
+            base,
+            headers,
             slots,
             bytes,
-            producer: AtomicU64::new(0),
-            consumer: AtomicU64::new(0),
-            high_water: AtomicU64::new(0),
+            header_bytes,
+            producer: Cursor(AtomicU64::new(0)),
+            consumer: Cursor(AtomicU64::new(0)),
+            high_water: Cursor(AtomicU64::new(0)),
         })
+    }
+    /// Managed startup only: fault writable pages before admitting packets.
+    /// CPU headers stay resident; the subsequent CUDA registration pins IQ.
+    pub fn prepare_host_pages(&self) -> Result<()> {
+        for (p,bytes) in [(self.base.as_ptr().cast(),self.bytes),(self.headers.as_ptr().cast(),self.header_bytes)] {
+            if unsafe {libc::madvise(p,bytes,libc::MADV_POPULATE_WRITE)} != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        if unsafe {libc::mlock(self.headers.as_ptr().cast(),self.header_bytes)} != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
     }
     pub fn map_gpu(&self) -> Result<xengine_gpu::MappedHostRegion> {
         // Ring owns this mmap through the processor's Arc until GPU drain.
         Ok(unsafe { xengine_gpu::MappedHostRegion::new(self.base.as_ptr().cast(), self.bytes)? })
     }
     pub fn gpu_view(&self, region: &xengine_gpu::MappedHostRegion) -> xengine_gpu::SpecRingView {
+        self.gpu_view_at(region,self.consumer.load(Ordering::Relaxed))
+    }
+    pub fn gpu_view_at(&self, region: &xengine_gpu::MappedHostRegion, first:u64) -> xengine_gpu::SpecRingView {
         xengine_gpu::SpecRingView {
             base: region.device,
-            first: self.consumer.load(Ordering::Relaxed) % self.slots as u64,
+            first: first % self.slots as u64,
             slots: self.slots as u64,
-            slot_bytes: std::mem::size_of::<Slot>() as u64,
-            payload_offset: std::mem::offset_of!(Slot, payload) as u64,
+            slot_bytes: PAYLOAD_BYTES as u64,
+            payload_offset: 0,
         }
     }
     pub fn push(&self, h: Header, payload: &[u8]) -> Result<()> {
+        if !self.try_push(h,payload)? {bail!("bounded SPEC ring full");}
+        Ok(())
+    }
+    /// A full ring can drop new input, but never overwrite an outstanding GPU
+    /// lease. The caller retains scientific loss accounting and sequence time.
+    pub fn try_push(&self, h: Header, payload: &[u8]) -> Result<bool> {
+        if payload.len() != PAYLOAD_BYTES { bail!("payload shape"); }
         let p = self.producer.load(Ordering::Relaxed);
         let c = self.consumer.load(Ordering::Acquire);
         if p - c >= self.slots as u64 {
-            bail!("bounded SPEC ring full")
+            return Ok(false);
         }
-        if payload.len() != PAYLOAD_BYTES {
-            bail!("payload shape")
-        };
         unsafe {
-            let s = self.base.as_ptr().add(p as usize % self.slots);
-            std::ptr::write(std::ptr::addr_of_mut!((*s).header), h);
+            let slot=p as usize % self.slots;
+            std::ptr::write(self.headers.as_ptr().add(slot),h);
             std::ptr::copy_nonoverlapping(
                 payload.as_ptr(),
-                std::ptr::addr_of_mut!((*s).payload).cast::<u8>(),
+                self.base.as_ptr().add(slot*PAYLOAD_BYTES),
                 PAYLOAD_BYTES,
             )
         }
-        self.high_water.fetch_max(p - c + 1, Ordering::Relaxed);
+        // push has exactly one producer. Avoid an atomic RMW for every packet
+        // when the historical high-water mark did not increase.
+        if p-c+1>self.high_water.load(Ordering::Relaxed) {
+            self.high_water.store(p-c+1,Ordering::Relaxed);
+        }
         self.producer.store(p + 1, Ordering::Release);
-        Ok(())
+        Ok(true)
     }
     pub fn len(&self) -> u64 {
         self.producer.load(Ordering::Acquire) - self.consumer.load(Ordering::Relaxed)
     }
     pub fn header(&self, offset: usize) -> Option<Header> {
         let c = self.consumer.load(Ordering::Relaxed);
-        if self.producer.load(Ordering::Acquire) <= c + offset as u64 {
+        self.header_at(c+offset as u64)
+    }
+    /// Absolute positions allow CPU preparation to run ahead while the GPU
+    /// still owns earlier payloads. Reading never releases or reuses a slot.
+    pub fn header_at(&self, index:u64) -> Option<Header> {
+        if index<self.consumer.load(Ordering::Acquire)
+            || self.producer.load(Ordering::Acquire)<=index {
             return None;
         }
         Some(unsafe {
-            std::ptr::read(std::ptr::addr_of!(
-                (*self.base.as_ptr().add((c as usize + offset) % self.slots)).header
-            ))
+            std::ptr::read(self.headers.as_ptr().add(index as usize%self.slots))
         })
     }
     pub fn copy(&self, offset: usize, to: &mut [i16]) {
+        self.copy_at(self.consumer.load(Ordering::Relaxed)+offset as u64,to)
+    }
+    pub fn copy_at(&self, index:u64, to:&mut[i16]) {
         assert_eq!(to.len(), PAYLOAD_BYTES / 2);
-        let c = self.consumer.load(Ordering::Relaxed);
-        assert!(self.producer.load(Ordering::Acquire) > c + offset as u64);
+        assert!(self.header_at(index).is_some());
         unsafe {
-            let s = self.base.as_ptr().add((c as usize + offset) % self.slots);
             std::ptr::copy_nonoverlapping(
-                std::ptr::addr_of!((*s).payload).cast::<u8>(),
+                self.base.as_ptr().add((index as usize%self.slots)*PAYLOAD_BYTES),
                 to.as_mut_ptr().cast::<u8>(),
                 PAYLOAD_BYTES,
             )
@@ -118,11 +166,20 @@ impl Ring {
     pub fn advance(&self, n: usize) {
         self.consumer.fetch_add(n as u64, Ordering::Release);
     }
+    pub fn release_through(&self,index:u64) -> Result<()> {
+        let current=self.consumer.load(Ordering::Relaxed);
+        if index<current || index>self.producer.load(Ordering::Acquire) {
+            bail!("GPU ring release is nonmonotonic or beyond published input");
+        }
+        self.consumer.store(index,Ordering::Release);
+        Ok(())
+    }
 }
 impl Drop for Ring {
     fn drop(&mut self) {
         unsafe {
             libc::munmap(self.base.as_ptr().cast(), self.bytes);
+            libc::munmap(self.headers.as_ptr().cast(),self.header_bytes);
         }
     }
 }
@@ -146,6 +203,10 @@ pub struct Reorder {
     gap_first: Option<SequenceGap>,
     gap_last: Option<SequenceGap>,
     pub duplicates: u64,
+    pub overflow_drops: u64,
+    drop_on_full: bool,
+    pending_horizon: u64,
+    pending_wait: std::time::Duration,
 }
 impl Default for Reorder {
     fn default() -> Self {
@@ -157,10 +218,22 @@ impl Default for Reorder {
             gap_first: None,
             gap_last: None,
             duplicates: 0,
+            overflow_drops: 0,
+            drop_on_full: false,
+            pending_horizon: 4096,
+            pending_wait: std::time::Duration::from_secs(1),
         }
     }
 }
 impl Reorder {
+    pub fn with_overflow_dropping(drop_on_full:bool)->Self {
+        // A missing packet must not allocate/copy thousands of new IQ buffers
+        // while waiting for it. Preparation has a separate, much larger lag
+        // allowance; closed reorder gaps remain explicit sample-time holes.
+        Self {drop_on_full,pending_horizon:if drop_on_full {256} else {4096},
+            pending_wait:if drop_on_full {std::time::Duration::from_millis(25)} else {std::time::Duration::from_secs(1)},
+            ..Self::default()}
+    }
     pub fn push(&mut self, h: Header, payload: &[u8], ring: &Ring, stride: u64) -> Result<()> {
         if let Some((sample, frame, seq)) = self.next {
             if h.sample0 < sample {
@@ -218,7 +291,9 @@ impl Reorder {
                 bail!("reordered frame/sequence identity mismatch")
             }
         }
-        ring.push(h, p)?;
+        if self.drop_on_full {
+            if !ring.try_push(h,p)? {self.overflow_drops+=1;}
+        } else {ring.push(h,p)?;}
         self.next = Some((
             h.sample0 + stride,
             h.frame_id + 16,
@@ -245,8 +320,8 @@ impl Reorder {
         if !self.pending.is_empty()
             && (self.pending.last_key_value().unwrap().0
                 - self.next.expect("pending requires a preceding frame").0
-                >= 4096 * stride
-                || self.since.elapsed().as_secs() >= 1)
+                >= self.pending_horizon * stride
+                || self.since.elapsed() >= self.pending_wait)
         {
             let (_, (h, p)) = self.pending.pop_first().unwrap();
             if let Some((n, _, seq)) = self.next {
@@ -296,6 +371,54 @@ pub fn pin(cpu: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absolute_gpu_leases_survive_wrap_and_soft_overflow_without_overwrite() {
+        let ring=Ring::new(4).unwrap();
+        for i in 0..4 {ring.push(Header::new(1,0,i),&vec![i as u8;PAYLOAD_BYTES]).unwrap();}
+        assert!(!ring.try_push(Header::new(1,0,4),&vec![4;PAYLOAD_BYTES]).unwrap());
+        assert_eq!(ring.header_at(0).unwrap().frame_id,0);
+        ring.release_through(2).unwrap();
+        for i in 4..6 {ring.push(Header::new(1,0,i),&vec![i as u8;PAYLOAD_BYTES]).unwrap();}
+        for i in 2..6 {
+            let mut iq=vec![0;PAYLOAD_BYTES/2];ring.copy_at(i,&mut iq);
+            assert!(iq.iter().all(|v|v.to_ne_bytes()==[i as u8;i16::BITS as usize/8]));
+        }
+        assert!(ring.header_at(1).is_none());
+        assert!(ring.release_through(1).is_err());
+        assert!(ring.release_through(7).is_err());
+    }
+    #[test]
+    fn tolerant_overflow_drops_new_input_and_preserves_sequence_after_recovery() {
+        let ring=Ring::new(1).unwrap();let mut q=Reorder::with_overflow_dropping(true);
+        let p=vec![0;PAYLOAD_BYTES];let mut h=Header::new_with_sample_rate(1,0,0,320_000_000).unwrap();
+        q.push(h,&p,&ring,4096).unwrap();
+        h.sample0+=4096;h.frame_id+=16;h.seq_no=h.seq_no.wrapping_add(16);
+        q.push(h,&p,&ring,4096).unwrap();assert_eq!(q.overflow_drops,1);
+        assert_eq!(ring.header_at(0).unwrap().sample0,h.sample0-4096);
+        ring.release_through(1).unwrap();
+        h.sample0+=4096;h.frame_id+=16;h.seq_no=h.seq_no.wrapping_add(16);
+        q.push(h,&p,&ring,4096).unwrap();assert_eq!(ring.header(0).unwrap().sample0,h.sample0);
+    }
+    #[test]
+    fn split_header_and_iq_storage_preserves_pairing_through_wrap() {
+        let r=Ring::new(4).unwrap();
+        for start in [0,4,8] {
+            for i in start..start+4 {
+                let mut h=Header::new(1,0,i);h.model_tag=100+i;
+                let mut p=vec![0u8;PAYLOAD_BYTES];
+                for (k,b) in p.iter_mut().enumerate() {*b=(i as usize+k) as u8;}
+                r.push(h,&p).unwrap();
+            }
+            for offset in 0..4 {
+                let h=r.header(offset).unwrap();assert_eq!(h.model_tag,100+start+offset as u64);
+                let mut iq=vec![0i16;PAYLOAD_BYTES/2];r.copy(offset,&mut iq);
+                for (k,v) in iq.iter().enumerate() {
+                    assert_eq!(v.to_ne_bytes(),[(start as usize+offset+2*k) as u8,(start as usize+offset+2*k+1) as u8]);
+                }
+            }
+            r.advance(4);assert!(r.header(0).is_none());
+        }
+    }
     #[test]
     fn ring_wrap_and_reorder_sequence_wrap() {
         let r = Ring::new(4).unwrap();

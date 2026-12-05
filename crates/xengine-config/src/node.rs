@@ -121,7 +121,7 @@ impl Contract {
             "RF center"
         );
         ensure!(
-            [100, 500, 1000].contains(&self.dump_ms),
+            [100, 200, 500, 1000].contains(&self.dump_ms),
             "unsupported dump interval"
         );
         ensure!(

@@ -3,6 +3,104 @@ use super::*;
 use crate::net::Ring;
 use xengine_gpu::{RingInput, RingMemory};
 
+#[test]
+#[ignore = "native CUDA masked streaming oracle; synthetic input, no NIC"]
+fn streaming_missing_data_matches_masked_cpu_reference() {
+    let cpu=std::env::var("XENGINE_GPU_CHECK_CPU").ok().map(|s|s.parse().unwrap()).unwrap_or(18);
+    let prepare_cpu=std::env::var("XENGINE_PREPARE_CPU").ok().filter(|s|!s.is_empty()).map(|s|s.parse().unwrap())
+        .unwrap_or_else(||affinity::current_mask().unwrap().into_iter().find(|c|*c!=cpu).unwrap());
+    affinity::validate_placement(&[prepare_cpu],cpu).unwrap();affinity::pin_current(cpu).unwrap();
+    let device=std::env::var("XENGINE_GPU_CHECK_DEVICE").ok().map(|s|s.parse().unwrap()).unwrap_or(0);
+    xengine_gpu::memory_info(device).unwrap();
+    let (mut c,a)=super::tests::fixture(2,1,0,false);
+    c.selected_blocks=vec![15];c.assignments[0].blocks=vec![15];
+    let wiring=c.inputs.iter().rev().map(|i|(i.board_id,i.board_input)).collect::<Vec<_>>();
+    for (input,(board,lane)) in c.inputs.iter_mut().zip(wiring) {input.board_id=board;input.board_input=lane;}
+    let missing=|board:usize,t:usize|match board {0=>t%64==0 || [512,4096,7812].contains(&t),_=>t%97==31 || [32,513,4097].contains(&t)};
+    let invalid=|board:usize,t:usize|board==0 && t==1000;
+    for memory in [RingMemory::Mapped,RingMemory::Staged] {
+    let rings=mapped::allocate(&c,8192).unwrap();
+    for r in rings.iter() {
+        let board=r.route.board_id as usize;
+        let p=super::tests::packet(&c,&a[board],r.route.block_index,3416);
+        let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();
+        for _ in 0..8175 {r.ring.push(h,payload).unwrap();}
+        r.ring.release_through(8175).unwrap();
+        for t in 0..8192 {
+            if missing(board,t) {continue;}
+            let p=super::tests::packet(&c,&a[board],r.route.block_index,3416+t as u64*4096);
+            let (mut h,_)=Header::decode_datagram(&p.bytes).unwrap();
+            if invalid(board,t) {h.correction_flags=2;}
+            let mut payload=vec![0u8;8192];
+            for ch in 0..256 {for lane in 0..8 {for part in 0..2 {
+                let at=(ch*16+lane*2+part)*2;
+                payload[at..at+2].copy_from_slice(&value(t,0,board,lane,ch,part).to_le_bytes());
+            }}}
+            r.ring.push(h,&payload).unwrap();
+        }
+    }
+    let mut data=mapped::DataPlane::new(&c,rings.clone(),4096,memory).unwrap();
+    data.configure_streaming(&Config {prepare_cpu:Some(prepare_cpu),gpu_cpu:cpu,gpu_batch:4096,..Config::default()});
+    let view=Arc::new(Mutex::new(View::default()));view.lock().state="RECEIVING".into();
+    let mut live=None;let mut probe=Probe::new(&c);let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
+    while data.poll(&c,&approved,&mut probe,true,&mut live,&None,&view,true).unwrap() {}
+    let v=view.lock();assert_eq!(v.rows,1);let row=v.product.as_ref().unwrap();
+    assert_eq!((row.start,row.end),(3416,3416+BASE));
+    for (pi,[left,right]) in c.pairs().into_iter().enumerate() {
+        let l=&c.inputs[left as usize];let r=&c.inputs[right as usize];
+        let valid=|t|!missing(l.board_id as usize,t) && !missing(r.board_id as usize,t)
+            && !invalid(l.board_id as usize,t) && !invalid(r.board_id as usize,t);
+        let count=(0..7813).filter(|t|valid(*t)).count() as u64;
+        let flags=xengine_core::node::MISSING | if l.board_id==0 || r.board_id==0 {xengine_core::node::INVALID} else {0};
+        for ch in 0..256 {assert_eq!(row.count[ch*136+pi],count);assert_eq!(row.flags[ch*136+pi],flags);}
+        for ch in [0,127,255] {
+            let (mut re,mut im)=(0i64,0i64);
+            for t in (0..7813).filter(|t|valid(*t)) {
+                let ar=i64::from(value(t,0,l.board_id as usize,l.board_input as usize,ch,0));
+                let ai=i64::from(value(t,0,l.board_id as usize,l.board_input as usize,ch,1));
+                let br=i64::from(value(t,0,r.board_id as usize,r.board_input as usize,ch,0));
+                let bi=i64::from(value(t,0,r.board_id as usize,r.board_input as usize,ch,1));
+                re+=ar*br+ai*bi;im+=ai*br-ar*bi;
+            }
+            let cell=ch*136+pi;assert_eq!(&row.sum[cell*2..cell*2+2],&[re,im]);
+        }
+    }
+    assert!(rings.iter().all(|r|r.ring.len()==0));
+    assert_eq!(data.batches,3,"missing data must not fragment GPU launches");
+    }
+}
+
+#[test]
+#[ignore = "native CUDA empty-window and non-overlapping validity oracle; no NIC"]
+fn streaming_empty_window_keeps_zero_joint_count_and_missing_flags() {
+    let cpu=std::env::var("XENGINE_GPU_CHECK_CPU").ok().map(|s|s.parse().unwrap()).unwrap_or(18);
+    let prepare=std::env::var("XENGINE_PREPARE_CPU").unwrap().parse().unwrap();
+    affinity::pin_current(cpu).unwrap();
+    let (mut c,a)=super::tests::fixture(2,1,0,false);
+    c.selected_blocks=vec![15];c.assignments[0].blocks=vec![15];
+    for memory in [RingMemory::Mapped,RingMemory::Staged] {
+        let rings=mapped::allocate(&c,8192).unwrap();
+        for r in rings.iter() {
+            // The boards each supply one different time in window zero,
+            // nothing in window one, then a future packet closes both windows.
+            for time in [3416+u64::from(r.route.board_id)*4096,3416+2*BASE] {
+                let p=super::tests::packet(&c,&a[r.route.board_id as usize],15,time);
+                let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();r.ring.push(h,payload).unwrap();
+            }
+        }
+        let mut data=mapped::DataPlane::new(&c,rings.clone(),4096,memory).unwrap();
+        data.configure_streaming(&Config {prepare_cpu:Some(prepare),gpu_cpu:cpu,gpu_batch:4096,..Config::default()});
+        let view=Arc::new(Mutex::new(View::default()));view.lock().state="RECEIVING".into();
+        let mut probe=Probe::new(&c);let mut live=None;
+        let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
+        while data.poll(&c,&approved,&mut probe,true,&mut live,&None,&view,true).unwrap() {}
+        let v=view.lock();assert_eq!(v.rows,2);
+        let row=v.product.as_ref().unwrap();assert_eq!((row.start,row.end),(3416+BASE,3416+2*BASE));
+        assert!(row.count.iter().all(|n|*n==0));assert!(row.sum.iter().all(|n|*n==0));
+        assert!(row.flags.iter().all(|n|*n==xengine_core::node::MISSING));
+    }
+}
+
 fn value(t: usize, block: usize, board: usize, lane: usize, ch: usize, part: usize) -> i16 {
     match (t + block + board + lane + ch + part) % 11 {
         0 => i16::MIN,
@@ -16,7 +114,7 @@ fn value(t: usize, block: usize, board: usize, lane: usize, ch: usize, part: usi
 #[cfg(feature = "cuda")]
 #[ignore = "explicit native CUDA mapped/staged exactness and capacity matrix"]
 fn node_ring_gpu_profiles() {
-    ring_gpu_profiles(&[(1, 16), (8, 16), (32, 4), (64, 2), (128, 1)], true);
+    ring_gpu_profiles(&[(1, 16), (8, 16), (16, 16), (32, 4), (64, 2), (128, 1)], true);
 }
 
 #[test]
@@ -221,6 +319,8 @@ pub(super) fn full_pipeline_profiles() {
             .unwrap_or("[2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]".into()),
     )
     .unwrap();
+    let prepare_cpu=std::env::var("XENGINE_PREPARE_CPU").ok().filter(|s|!s.is_empty()).map(|s|s.parse::<usize>().unwrap());
+    let gpu_batch=std::env::var("XENGINE_GPU_BATCH").ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(512);
     let writer_cpu = std::env::var("XENGINE_WRITER_CPU")
         .ok()
         .map(|s| s.parse::<usize>().unwrap())
@@ -229,14 +329,14 @@ pub(super) fn full_pipeline_profiles() {
         &rx_cpus
             .iter()
             .copied()
-            .chain([writer_cpu])
+            .chain([writer_cpu]).chain(prepare_cpu)
             .collect::<Vec<_>>(),
         cpu,
     )
     .unwrap();
     assert!(
-        rx_cpus.len() >= 16,
-        "full-port qualification requires sixteen configured RX workers"
+        !rx_cpus.is_empty(),
+        "packet qualification requires RX workers"
     );
     affinity::pin_current(cpu).unwrap();
     let device = std::env::var("XENGINE_GPU_CHECK_DEVICE")
@@ -251,7 +351,7 @@ pub(super) fn full_pipeline_profiles() {
     )
     .unwrap();
     let mut reports = Vec::new();
-    for (inputs, blocks) in [(1, 16), (8, 16), (32, 4), (64, 2), (128, 1)] {
+    for (inputs, blocks) in [(1, 16), (8, 16), (16, 8), (32, 4), (64, 2), (128, 1)] {
         let boards = (inputs + 7) / 8;
         let (mut c, a) = super::tests::fixture(boards, 1, 0, inputs == 1);
         // Non-contiguous frequency ownership and reversed antenna wiring.
@@ -274,7 +374,9 @@ pub(super) fn full_pipeline_profiles() {
         c.validate().unwrap();
         let approved = approvals::PacketApprovals::new(&c, &a).unwrap();
         let rings = mapped::allocate(&c, 8192).unwrap();
-        let mut data = mapped::DataPlane::new(&c, rings.clone(), 512, memory).unwrap();
+        let mut data = mapped::DataPlane::new(&c, rings.clone(), gpu_batch, memory).unwrap();
+        let stream_config=Config {prepare_cpu,gpu_batch,rx_cpus:rx_cpus.clone(),writer_cpu,gpu_cpu:cpu,..Config::default()};
+        data.configure_streaming(&stream_config);
         let view = Arc::new(Mutex::new(View::default()));
         view.lock().state = "RECEIVING".into();
         view.lock().compute = c.science["compute"].clone();
@@ -292,28 +394,38 @@ pub(super) fn full_pipeline_profiles() {
             memory.name()
         ));
         let mut rc = c.clone();
-        rc.end_sample0 = (3416 + 10 * BASE).to_string();
-        rc.dump_ms = 500;
+        rc.end_sample0 = (3416 + 50 * BASE).to_string();
+        rc.dump_ms = 100;
+        rc.science["archive_commit_ms"]=json!(1000);
         rc.science["approval_constraints"] = json!(a);
         let record = Some(
             WriteHandle::start_on_cpu(root.clone(), rc, view.clone(), Some(writer_cpu)).unwrap(),
         );
         view.lock().writer_active = true;
-        let spectra = 81920usize;
-        let barrier = Arc::new(std::sync::Barrier::new(rings.len() + 1));
+        // Five seconds, rounded up to one producer burst; includes full drain.
+        let spectra = 390656usize;
+        let finished=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let abort=Arc::new(AtomicBool::new(false));
+        struct AbortOnDrop(Arc<AtomicBool>);
+        impl Drop for AbortOnDrop {fn drop(&mut self) {self.0.store(true,Ordering::Release);}}
         let start = Instant::now();
         thread::scope(|scope| {
+            let _guard=AbortOnDrop(abort.clone());
             let mut producers = Vec::new();
             for (i, mut p) in templates.into_iter().enumerate() {
                 let rings = rings.clone();
-                let barrier = barrier.clone();
-                let rx_cpu = rx_cpus[i];
+                let finished=finished.clone();let abort=abort.clone();
+                let rx_cpu = rx_cpus[i % rx_cpus.len()];
                 producers.push(scope.spawn(move || {
                     affinity::pin_prevalidated(rx_cpu).unwrap();
                     let r = &rings[i];
                     let mut reorder = crate::net::Reorder::default();
                     for burst in (0..spectra).step_by(512) {
                         for t in burst..burst + 512 {
+                            while r.ring.len()>=8191 {
+                                if abort.load(Ordering::Acquire) {return;}
+                                thread::yield_now();
+                            }
                             let local = 3416 + (r.route.board_id as u64 + t as u64) * 4096;
                             p.bytes[32..40].copy_from_slice(&local.to_le_bytes());
                             let seq = t as u64 * 16 + u64::from(r.route.block_index);
@@ -326,19 +438,17 @@ pub(super) fn full_pipeline_profiles() {
                             assert_eq!(p.destination_port, r.route.destination_port);
                             reorder.push(h, payload, &r.ring, 4096).unwrap();
                         }
-                        barrier.wait();
                     }
                     reorder.finish(&r.ring, 4096).unwrap();
+                    finished.fetch_add(1,Ordering::Release);
                 }));
             }
-            for _ in (0..spectra).step_by(512) {
-                barrier.wait();
-                while data
-                    .poll(
-                        &c, &approved, &mut probe, true, &mut live, &record, &view, false,
-                    )
-                    .unwrap()
-                {}
+            let deadline=Instant::now()+Duration::from_secs(30);
+            while finished.load(Ordering::Acquire)<rings.len() {
+                assert!(Instant::now()<deadline,"offline streaming producers/consumer stopped progressing");
+                if !data.poll(&c,&approved,&mut probe,true,&mut live,&record,&view,false).unwrap() {
+                    thread::sleep(Duration::from_micros(50));
+                }
             }
             for producer in producers {
                 producer.join().unwrap();
@@ -354,7 +464,7 @@ pub(super) fn full_pipeline_profiles() {
         let elapsed = start.elapsed().as_secs_f64();
         let v = view.lock();
         assert_eq!(v.packets, spectra as u64 * rings.len() as u64);
-        assert_eq!(v.rows, 10);
+        assert_eq!(v.rows, 50);
         assert_eq!(v.recording["acquisition_result"], "PASS");
         assert_eq!(v.compute["raw_iq_oracle"]["status"], "PASS");
         let row = v.product.as_ref().unwrap();
@@ -372,7 +482,7 @@ pub(super) fn full_pipeline_profiles() {
                 assert_eq!(row.sum[cell * 2 + 1], 0);
             }
         }
-        let report = json!({"scope":"offline_SPEC_decode_reorder_ring_CPU_headers_CUDA_integration_HDF5","inputs":inputs,"boards":boards,"channels":blocks*256,"memory_mode":memory.name(),"timing":data.timing(),"seconds":elapsed,"realtime_multiple":spectra as f64/elapsed/78125.,"exact_products":"PASS","recording":v.recording,"network_qualified":false});
+        let report = json!({"scope":"offline_SPEC_decode_reorder_ring_CPU_headers_CUDA_integration_HDF5","inputs":inputs,"boards":boards,"channels":blocks*256,"memory_mode":memory.name(),"processed_spectra":spectra,"data_seconds":spectra as f64/78125.,"record_dump_ms":100,"archive_commit_ms":1000,"timing":data.timing(),"seconds":elapsed,"realtime_multiple":spectra as f64/elapsed/78125.,"exact_products":"PASS","recording":v.recording,"network_qualified":false});
         eprintln!("{report}");
         reports.push(report);
         drop(v);
@@ -380,15 +490,15 @@ pub(super) fn full_pipeline_profiles() {
         fs::remove_dir_all(root).unwrap();
     }
     if let Ok(path) = std::env::var("XENGINE_PIPELINE_REPORT") {
-        durable(Path::new(&path),&json!({"schema":"xengine.node-pipeline-gate.v1","memory_mode":memory.name(),"compute_cpu":cpu,"rx_cpus":rx_cpus,"writer_cpu":writer_cpu,"gpu_uuid":xengine_gpu::device_identity(device).unwrap().uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"profiles":reports})).unwrap();
+        durable(Path::new(&path),&json!({"schema":"xengine.node-pipeline-gate.v2","memory_mode":memory.name(),"compute_cpu":cpu,"rx_cpus":rx_cpus,"writer_cpu":writer_cpu,"prepare_cpu":prepare_cpu,"gpu_batch":gpu_batch,"record_dump_ms":100,"archive_commit_ms":1000,"gpu_uuid":xengine_gpu::device_identity(device).unwrap().uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"profiles":reports})).unwrap();
     }
     for r in reports
         .iter()
         .filter(|r| r["inputs"].as_u64().unwrap() <= 64)
     {
         assert!(
-            r["realtime_multiple"].as_f64().unwrap() >= 1.2,
-            "complete node packet path below 1.2x realtime: {r}"
+            r["realtime_multiple"].as_f64().unwrap() >= 1.5,
+            "complete node packet path below 1.5x realtime: {r}"
         );
     }
 }

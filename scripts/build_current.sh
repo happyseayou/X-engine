@@ -20,6 +20,8 @@ target/release/xengine --current-config "$XENGINE_CURRENT_CONFIG" --validate-con
 export XENGINE_GPU_CHECK_CPU="$(python3 -c 'import json;print(json.load(open("build/current-evidence/config.txt"))["requested_affinity"]["gpu_cpu"])')"
 export XENGINE_GPU_CHECK_DEVICE="$(python3 -c 'import json;print(json.load(open("build/current-evidence/config.txt"))["gpu_device"])')"
 export XENGINE_GPU_MEMORY_MODE="$(python3 -c 'import json;print(json.load(open("build/current-evidence/config.txt"))["gpu_memory_mode"])')"
+export XENGINE_PREPARE_CPU="$(python3 -c 'import json;v=json.load(open("build/current-evidence/config.txt"))["requested_affinity"].get("prepare_cpu");print("" if v is None else v)')"
+export XENGINE_GPU_BATCH="$(python3 -c 'import json;print(json.load(open("build/current-evidence/config.txt"))["gpu_batch"])')"
 export XENGINE_PIPELINE_REPORT="$root/build/current-evidence/pipeline.json"
 export XENGINE_WRITER_CPU="$(python3 -c 'import json;print(json.load(open("build/current-evidence/config.txt"))["writer_cpu"])')"
 export XENGINE_RX_CPUS="$(python3 -c 'import json;print(json.dumps(json.load(open("build/current-evidence/config.txt"))["requested_affinity"]["rx_cpus"]))')"
@@ -28,6 +30,8 @@ cuda_test=node_v3::mapped_tests::node_ring_gpu_profiles
 cargo test --locked --release -p xengine-live --lib node_v3::mapped::tests -- --nocapture > build/current-evidence/admission.log 2>&1
 cargo test --locked --release -p xengine-live --lib "$cuda_test" -- --exact --ignored --nocapture > build/current-evidence/memory-backends.log 2>&1
 cargo test --locked --release -p xengine-live --lib node_v3::mapped_tests::arbitrary_input_counts_match_both_memory_backends -- --exact --ignored --nocapture > build/current-evidence/arbitrary-inputs.log 2>&1
+cargo test --locked --release -p xengine-live --lib node_v3::mapped_tests::streaming_missing_data_matches_masked_cpu_reference -- --exact --ignored --nocapture > build/current-evidence/streaming-missing.log 2>&1
+cargo test --locked --release -p xengine-live --lib node_v3::mapped_tests::streaming_empty_window_keeps_zero_joint_count_and_missing_flags -- --exact --ignored --nocapture > build/current-evidence/streaming-empty.log 2>&1
 # The GPU-only gate excludes admission, assembly, CPU copies and integration.
 # Exercise the current packet path too; a candidate below real time must never
 # reach package publication. This remains offline evidence, not NIC qualification.
@@ -52,6 +56,8 @@ if mode=='managed':
  unit=p/'deploy/xengine.service';unit.write_text(unit.read_text().replace('configs/current.yaml','configs/current-managed.yaml'))
 for f in (r/'build/current-evidence').iterdir():
  if f.is_file():shutil.copy2(f,p/'evidence'/f.name)
+assert 'streaming_missing_data_matches_masked_cpu_reference ... ok' in (p/'evidence/streaming-missing.log').read_text()
+assert 'streaming_empty_window_keeps_zero_joint_count_and_missing_flags ... ok' in (p/'evidence/streaming-empty.log').read_text()
 files={str(f.relative_to(p)):hashlib.sha256(f.read_bytes()).hexdigest() for f in p.rglob('*') if f.is_file() and f.name!='release.json'}
 (p/'release.json').write_text(json.dumps({'product':'xengine-current','build_machine':platform.machine(),'protocol_version':6,'supported_protocol_versions':[6],'managed_contract_version':3,'science_schema':'xengine.node-observation.v1','component_contracts_sha256':hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest(),'control_mode':mode,'pfb_taps':8,'input_range':[1,256],'bins':4096,'baseline_definition':'Xi*conj(Xj)','gpu_gate':json.loads((p/'evidence/gpu.json').read_text()),'pipeline_gate':json.loads((p/'evidence/pipeline.json').read_text()),'files':files},indent=2)+'\n')
 print('Current package ready:',p)

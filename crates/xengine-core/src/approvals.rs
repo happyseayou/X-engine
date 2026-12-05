@@ -9,9 +9,11 @@ use xengine_protocol::T510SpecHeader as Header;
 /// Numeric admission data compiled when an approved model history changes.
 /// Wire contracts retain decimal strings; the packet path never scans or
 /// reparses the accumulated observation history.
+#[derive(Clone)]
 pub struct PacketApprovals {
     boards: HashMap<u16, PacketApproval>,
 }
+#[derive(Clone)]
 struct PacketApproval {
     version: u16,
     rate: u32,

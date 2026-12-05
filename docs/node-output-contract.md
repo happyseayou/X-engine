@@ -1,6 +1,6 @@
-# X节点输出与交互合同：current v3，未部署
+# X节点输出与交互合同：current v3
 
-三仓库共同维护current合同。Center-HUB统一管理观测，通过各SPARK的Processor Agent启动／控制X；Agent是Hub仓库中的通用进程管理器，不属于X。X不协调同伴、不写F硬件。线上current不替换。
+三仓库共同维护current合同。Center-HUB统一管理观测，通过各SPARK的Processor Agent启动／控制X；Agent是Hub仓库中的通用进程管理器，不属于X。X不协调同伴、不写F硬件。当前已部署双板直连16输入、2048通道；资格范围见[当前状态](../reports/stages/x_node_00_status.md)。
 
 ```text
 Center-HUB ── Board Agent ── F-engine们
@@ -11,7 +11,7 @@ Center-HUB ── Board Agent ── F-engine们
 
 contract_version=3：观测、节点、实例及控制者身份；全局输入表；各板协议、时间映射与provenance；全部节点频率分配；采样率、RF中心、FFT长度、积分起止、科学合同。节点频率表以RF升频排序，并保留原始bin。多板要求已资格的共同时间；模拟资格必须明确标记simulated，不能充当实板资格。容器范围最多256输入，属于格式上限，非GPU已资格能力。
 
-合同类型在xengine-config::node；逐板预约上下文、有限乱序拼接和整数参考在xengine-core::node；积分链在xengine-output::node_pipeline；writer／review在xengine-output::observation。候选CLI可以将SPEC包经上述路径生成本格式，CUDA接口直接返回int64，CPU仅在显式选择参考模式时使用。生产TPACKET接收、受管v3 API和只读面板已接入这条路径；尚未部署或通过真实多板/实时吞吐资格，详见[managed-v3.md](managed-v3.md)。
+合同类型在xengine-config::node；逐板预约上下文、有限乱序拼接和整数参考在xengine-core::node；积分链在xengine-output::node_pipeline；writer／review在xengine-output::observation。CLI可以将SPEC包经上述路径生成本格式，CUDA接口直接返回int64，CPU仅在显式选择参考模式时使用。生产TPACKET接收、受管v3 API和只读面板已接入这条路径；已通过限定双板16×2048、最长300秒直连资格，详见[managed-v3.md](managed-v3.md)。
 
 ## 科学输出
 
@@ -25,11 +25,11 @@ events/{bytes,index[E,2]}
 integrity/{commits[R,3],block_sha256[R,32],seal[32]}
 ```
 
-N为全部输入数，B=N(N+1)/2，C为本节点频点数。4板×4节点时每文件1024频点、528项。只保存所选积分（100/500/1000 ms），均值为sum/valid_count；零计数必须有无效标记，不代表零测量。live计算基格固定100 ms；录制由调用方选择100/500/1000 ms。
+N为全部输入数，B=N(N+1)/2，C为本节点频点数。4板×4节点时每文件1024频点、528项。只保存所选积分（100/200/500/1000 ms），均值为sum/valid_count；零计数必须有无效标记，不代表零测量。live计算基格固定100 ms；录制由调用方选择100/200/500/1000 ms。
 
 节点积分链保存xengine.valid-runs.v1有效时间记录：每个频率块的起始sample0、连续谱数、输入有效掩码、逐输入质量及各板独立执行身份。`output_scales` 按合同板顺序保存实际包头的 `{scale_id,scale_mode,fft_shift}`，缺板为null；尺度变化会拆分run，不能用预批准值补造实际证据。旧文件缺此字段仍可检查内容完整性，但不能据此授予当前科学资格。复读按这些记录重新计算全部基线计数，与GPU报告逐项核对。缺一块板不会抹去其他板之间的结果；完全缺失的谱由冻结时间栅格计入缺测，不生成伪零数据。源epoch、时间映射或科学尺度变化要求新观测，正常批准模型续段不改变积分栅格。基础writer允许自定义provenance的低层调用；只有走节点积分链才能获得上述有效时间检查，不将容器校验当作科学资格。
 
-所有对象在SWMR启动前创建，只扩展数据集。每次append先刷科学数据和SHA，再刷commit；当前每记录一次持久化（500 ms模式为每秒两次）。结束只封存与rename，不复制数组、不生成科学分片和最终旁文件。异常保留.partial；review-node-committed只读取经校验的commit前缀，忽略未提交尾部，报告UNSEALED，不修改文件、不自动续写。真实断电/磁盘故障资格仍待验证。旧格式读取仍由原current-review负责。
+所有对象在SWMR启动前创建，只扩展数据集。`science.archive_commit_ms` 明确提交间隔，当前受管节点为1000ms，与100/200/500/1000ms科学dump分开。每个批次先持久化所有科学行及SHA，再写入对应commit并持久化；正常收尾提交不足1秒的尾批。旧合同缺此字段时仍逐dump提交，文件格式兼容。结束只封存与rename，不复制数组、不生成科学分片和最终旁文件。异常保留.partial；review-node-committed只读取经校验的commit前缀，忽略未提交尾部，报告UNSEALED，不修改文件、不自动续写。真实断电/磁盘故障资格仍待验证。旧格式读取仍由原current-review负责。
 
 内容校验为：SHA256(contract原始JSON字节 + 顺序row哈希 + events/index的u64小端字节 + events字节 + result字节)。row哈希前缀xengine.node-row.v1；依次包括start/end/dump_index的u64小端、sum的i64小端、count的u64小端、flags的u32小端、规范序列化provenance字节长度及字节。不是HDF5整文件字节SHA。复读同时核对索引连续性、轴、有效范围及封存结论。
 
@@ -48,4 +48,4 @@ capture.spec每条记录为u32小端UDP长度、u16小端源端口、u16小端�
 
 ## 当前验收边界
 
-Hub负责v3拓扑、F/X控制编排和完整证据快照；Processor Agent以systemd管理X；F保留全部16个可配置SPEC端点。真实共同时间仍需要独立资格，本版拒绝真实多板启动。文件完整性、数据采集结果与科学资格分别报告；CUDA/NIC/吞吐/掉盘/断电/soak本轮没有执行。旧xengine.observation.v1只读兼容，不再产生新的旧格式文件。
+Hub负责v3拓扑、F/X控制编排和完整证据快照；Processor Agent以systemd管理X；F保留全部16个可配置SPEC端点。共同PPS试运行证明支持有界双板真实链路，当前合同总窗口上限310秒，最长实际录制300秒；不能据此授予真实UTC或任意扩板资格。文件完整性、数据采集结果与科学资格分别报告；掉盘、物理断电、宽带及天空资格仍待执行。旧xengine.observation.v1只读兼容，不再产生新的旧格式文件。

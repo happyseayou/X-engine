@@ -10,11 +10,19 @@ grpc: 127.0.0.1:50051
 telemetry: 127.0.0.1:50052
 metrics: 127.0.0.1:9100
 data_root: /var/lib/xengine
-ring_slots: 32768
-kernel_ring_mb_per_worker: 1024
-gpu_batch: 512
-rx_cpus: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+ring_slots: 131072
+kernel_ring_mb_per_worker: 512
+gpu_batch: 4096
+rx_cpus: [5, 6, 7, 8, 9, 15, 16]
 gpu_cpu: 18
 gpu_device: 0
 gpu_memory_mode: mapped
 writer_cpu: 19
+
+# CPU preparation overlaps GPU work; packet loss remains explicit in counts/flags.
+prepare_cpu: 17
+prepared_batches: 8
+pipeline_lag_ms: 1000
+packet_loss_policy: bounded_missing
+
+additional_interfaces: [enP2p1s0f1np1]

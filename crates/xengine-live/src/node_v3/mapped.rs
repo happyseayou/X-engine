@@ -5,6 +5,7 @@ use crate::net::Ring;
 use xengine_core::node::{INVALID, MISSING};
 use xengine_gpu::{MappedHostRegion, RingInput};
 use xengine_output::node_pipeline::{OutputScale, ValidRun};
+mod prepared;
 
 pub(super) struct RouteRing {
     pub route: xengine_config::node::Route,
@@ -16,6 +17,27 @@ pub(super) struct RouteRing {
 mod tests {
     use super::super::tests::{fixture, packet};
     use super::*;
+    #[test]
+    fn bulk_preroll_retains_the_exact_predeclared_grid_and_raw_header() {
+        let (c,a)=fixture(2,1,0,false);let rings=allocate(&c,8192).unwrap();
+        let start=3416+7*4096;
+        for r in rings.iter() {
+            let mut expected=None;
+            for t in 0..20 {
+                if t==3 || t==4 {continue;}
+                let p=packet(&c,&a[r.route.board_id as usize],r.route.block_index,3416+t*4096);
+                let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();
+                if t==7 {expected=Some(h);}
+                r.ring.push(h,payload).unwrap();
+            }
+            assert_eq!(r.prune_before(start).unwrap(),5);
+            assert_eq!(r.ring.header(0),expected);
+            assert_eq!(r.common(r.ring.header(0).unwrap()).unwrap(),start);
+            assert_eq!(r.prune_before(start).unwrap(),0);
+            assert_eq!(r.prune_before(start+100*4096).unwrap(),13);
+            assert_eq!(r.ring.len(),0);
+        }
+    }
     #[test]
     fn batch_splits_on_missing_invalid_and_unapproved_packet_contexts() {
         for rate in [160_000_000, 320_000_000] {
@@ -168,8 +190,13 @@ mod tests {
             let (h,payload)=Header::decode_datagram(&p.bytes).unwrap();rings[0].ring.push(h,payload).unwrap();
             let b=select_batch(&rings,stride,&c,&approved,origin,1,origin+stride,&BTreeSet::new()).unwrap();
             assert_eq!(b.spectra,1);assert!(b.headers.iter().all(Option::is_some));
-            // Stale science inside the bound grid remains an integrity error.
-            assert!(select_batch(&rings,stride,&c,&approved,origin+stride,1,origin+2*stride,&BTreeSet::new()).is_err());
+            // A frame arriving behind the committed cursor is diagnosed and
+            // excluded. It cannot repair an already closed missing cell.
+            let late=select_batch(&rings,stride,&c,&approved,origin+stride,1,origin+2*stride,&BTreeSet::new()).unwrap();
+            assert_eq!(late.spectra,0);assert!(late.consumed.iter().all(|n|*n==0));
+            for r in rings.iter() {assert_eq!(r.prune_before(origin+stride).unwrap(),1);}
+            let missing=select_batch(&rings,stride,&c,&approved,origin+stride,1,origin+2*stride,&BTreeSet::new()).unwrap();
+            assert_eq!(missing.spectra,1);assert!(missing.headers.iter().all(Option::is_none));
         }
     }
     #[test]
@@ -233,21 +260,43 @@ pub(super) fn allocate(c: &Contract, slots: usize) -> Result<Rings> {
     Ok(Arc::new(rings))
 }
 impl RouteRing {
-    fn common(&self, h: Header) -> Result<u64> {
+    pub(super) fn common(&self, h: Header) -> Result<u64> {
         Ok(u64::try_from(i128::from(h.sample0) + self.delta)
             .context("normalized sample0 overflow")?)
+    }
+    fn prune_before(&self,bound:u64)->Result<usize> {
+        let n=self.ring.len() as usize;
+        if n==0 || self.common(self.ring.header(0).context("preroll head")?)? >= bound {return Ok(0);}
+        if self.common(self.ring.header(n-1).context("preroll tail")?)? < bound {self.ring.advance(n);return Ok(n);}
+        let (mut lo,mut hi)=(0,n);
+        while lo<hi {
+            let mid=lo+(hi-lo)/2;
+            if self.common(self.ring.header(mid).context("preroll ring slot")?)?<bound {lo=mid+1;} else {hi=mid;}
+        }
+        self.ring.advance(lo);
+        Ok(lo)
+    }
+    fn prune_position(&self,first:u64,bound:u64)->Result<u64> {
+        let end=self.ring.producer.load(Ordering::Acquire);
+        let (mut lo,mut hi)=(first,end);
+        while lo<hi {
+            let mid=lo+(hi-lo)/2;
+            if self.common(self.ring.header_at(mid).context("reserved header lost before GPU release")?)?<bound {lo=mid+1;} else {hi=mid;}
+        }
+        Ok(lo)
     }
 }
 fn same_context(a: Option<Header>, b: Option<Header>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            a.correction_identity() == b.correction_identity()
-                && a.contract() == b.contract()
-                && a.correction_flags == b.correction_flags
+            packet_context(&a)==packet_context(&b)
         }
         _ => false,
     }
+}
+fn packet_context(h:&Header)->(xengine_protocol::CorrectionIdentity,xengine_protocol::StreamContract,u32) {
+    (h.correction_identity(),h.contract(),h.correction_flags)
 }
 fn select_batch(
     rings: &[RouteRing],
@@ -259,6 +308,14 @@ fn select_batch(
     until: u64,
     missing: &BTreeSet<u16>,
 ) -> Result<Batch> {
+    let starts=rings.iter().map(|r|r.ring.consumer.load(Ordering::Acquire)).collect::<Vec<_>>();
+    select_batch_from(rings,stride,c,approved,first,maximum,until,missing,&starts)
+}
+fn select_batch_from(
+    rings:&[RouteRing],stride:u64,c:&Contract,approved:&approvals::PacketApprovals,
+    first:u64,maximum:usize,until:u64,missing:&BTreeSet<u16>,starts:&[u64],
+) -> Result<Batch> {
+    ensure!(starts.len()==rings.len(),"prepared ring position shape");
     let mut result = Batch {
         first,
         spectra: 0,
@@ -266,6 +323,9 @@ fn select_batch(
         consumed: vec![0; rings.len()],
     };
     let mut current = vec![None; rings.len()];
+    // The reference context is fixed for the entire batch. Construct it once
+    // per route instead of rebuilding its full identity for every spectrum.
+    let mut first_context=vec![None;rings.len()];
     let origin=decimal(&c.start_sample0)?;
     for t in 0..maximum {
         let time = first
@@ -280,21 +340,19 @@ fn select_batch(
             if missing.contains(&r.route.board_id) {
                 continue;
             }
-            if let Some(h) = r.ring.header(result.consumed[i]) {
+            if let Some(h) = r.ring.header_at(starts[i]+result.consumed[i] as u64) {
                 let common = r.common(h)?;
-                if common<origin {
-                    // The SPSC producer can refill an empty ring with preroll
-                    // after poll() prunes it. Retry the pruning pass; none of
-                    // this uncommitted batch may reach the GPU or close time.
+                ensure!(common%stride==first%stride,
+                    "ring spectrum grid changed: board={} block={} received={common} expected={time} origin={origin}",r.route.board_id,r.route.block_index);
+                if common<time {
+                    // A producer can refill an empty route after selection
+                    // has inspected it. Retry this uncommitted batch; the next
+                    // pruning pass diagnoses frames older than the fixed cursor.
                     result.spectra=0;result.consumed.fill(0);result.headers.fill(None);
                     return Ok(result);
                 }
-                ensure!(
-                    common >= time && common % stride == first % stride,
-                    "ring spectrum order/grid changed"
-                );
                 if common == time {
-                    if t == 0 || !same_context(Some(h), result.headers[i]) {
+                    if t == 0 || Some(packet_context(&h)) != first_context[i] {
                         approved.validate_packet(&h)?;
                         changed = true;
                     } else {
@@ -339,6 +397,9 @@ fn select_batch(
         }
         if t == 0 {
             result.headers.clone_from(&current);
+            for (context,h) in first_context.iter_mut().zip(&current) {
+                *context=h.as_ref().map(packet_context);
+            }
         }
         for (n, h) in result.consumed.iter_mut().zip(&current) {
             if h.is_some() {
@@ -372,6 +433,13 @@ pub(super) struct DataPlane {
     timings_ns: [u64; 4],
     accumulating: bool,
     raw_oracle_done: bool,
+    last_batch: Instant,
+    pub(super) batches: u64,
+    spectra: u64,
+    batch_sizes: [u64; 4],
+    last_diagnostic: Instant,
+    streaming: Option<Config>,
+    prepared: Option<prepared::Stage>,
 }
 impl DataPlane {
     pub fn new(
@@ -380,12 +448,12 @@ impl DataPlane {
         batch: usize,
         memory: xengine_gpu::RingMemory,
     ) -> Result<Self> {
-        let gpu = GpuCorrelator::new(batch, c.bins().len(), c.inputs.len())?;
+        let mut gpu = GpuCorrelator::new(batch, c.bins().len(), c.inputs.len())?;
         let mapped = rings
             .iter()
             .map(|r| r.ring.map_gpu())
             .collect::<Result<Vec<_>>>()?;
-        let inputs = c
+        let inputs: Vec<RingInput> = c
             .inputs
             .iter()
             .map(|input| RingInput {
@@ -397,6 +465,16 @@ impl DataPlane {
                 lane: u32::from(input.board_input),
             })
             .collect();
+        // Allocate pinned output/staging buffers and launch the selected CUDA
+        // kernel before RX admission. Every validity bit is zero: no payload
+        // is read, no hardware sample is consumed, and no science is credited.
+        // The received-payload oracle below still runs on actual science data.
+        let views = rings.iter().zip(&mapped).map(|(r,m)|r.ring.gpu_view(m)).collect::<Vec<_>>();
+        let (warm_sum,warm_count) = unsafe {
+            gpu.correlate_node_rings(&views,&vec![0;rings.len()],c.boards.len(),&inputs,1,memory)?
+        };
+        ensure!(warm_sum.iter().all(|&v|v==0) && warm_count.iter().all(|&v|v==0),
+            "zero-validity startup warmup produced a scientific contribution");
         Ok(Self {
             gpu,
             mapped,
@@ -415,13 +493,38 @@ impl DataPlane {
             timings_ns: [0; 4],
             accumulating: false,
             raw_oracle_done: false,
+            last_batch: Instant::now(),
+            batches: 0,
+            spectra: 0,
+            batch_sizes: [0;4],
+            last_diagnostic: Instant::now(),
+            streaming: None,
+            prepared: None,
         })
     }
+    pub fn configure_streaming(&mut self,config:&Config) {
+        self.streaming=config.prepare_cpu.map(|_|config.clone());
+    }
+    pub fn update_approvals(&mut self,approved:&approvals::PacketApprovals) {
+        if let Some(stage)=&self.prepared {stage.update_approvals(approved);}
+    }
     pub fn timing(&self) -> Value {
-        json!({"observe_ms":self.timings_ns[0] as f64/1e6,"headers_ms":self.timings_ns[1] as f64/1e6,"gpu_ms":self.timings_ns[2] as f64/1e6,"integration_ms":self.timings_ns[3] as f64/1e6})
+        let headers=self.timings_ns[1]+self.prepared.as_ref().map(|s|s.headers_ns()).unwrap_or(0);
+        json!({"observe_ms":self.timings_ns[0] as f64/1e6,"headers_ms":headers as f64/1e6,"gpu_ms":self.timings_ns[2] as f64/1e6,"integration_ms":self.timings_ns[3] as f64/1e6})
     }
     fn observe(&mut self, c: &Contract, view: &Arc<Mutex<View>>, bound: bool) -> Result<()> {
         let mut v = view.lock();
+        if self.last_diagnostic.elapsed()>=Duration::from_secs(1) {
+            v.compute["pipeline"] = json!({"scope":"lifetime_science_batches_excluding_startup_warmup",
+                "batches":self.batches.to_string(),"spectra":self.spectra.to_string(),
+                "mean_batch_spectra":if self.batches==0 {0.} else {self.spectra as f64/self.batches as f64},
+                "batch_size_upper_bounds":[32,128,256,self.batch],"batch_size_counts":self.batch_sizes,
+                "timing":self.timing(),"maximum_pending_route_packets":self.rings.iter().map(|r|r.ring.len()).max().unwrap_or(0),
+                "maximum_route_high_water":self.rings.iter().map(|r|r.ring.high_water.load(Ordering::Relaxed)).max().unwrap_or(0),
+                "mode":if self.streaming.is_some() {"bounded_streaming"} else {"inline_preparation"},
+                "queued_prepared_batches":self.prepared.as_ref().map(|s|s.queued()).unwrap_or(0)});
+            self.last_diagnostic=Instant::now();
+        }
         for (i, r) in self.rings.iter().enumerate() {
             let producer = r.ring.producer.load(Ordering::Acquire);
             if producer == self.seen_producer[i] {
@@ -467,10 +570,19 @@ impl DataPlane {
         probe: &mut Probe,
         view: &Arc<Mutex<View>>,
     ) -> Result<bool> {
+        if probe.frozen.is_some() {
+            let origin=decimal(&c.start_sample0)?;
+            let mut discarded=0;
+            for r in self.rings.iter() {discarded+=r.prune_before(origin)? as u64;}
+            view.lock().discarded_preroll+=discarded;
+            return Ok(discarded>0);
+        }
         let (mut accepted, mut rejected) = (0u64, 0u64);
+        let mut discarded=0u64;
+        let origin=decimal(&c.start_sample0)?;
         let mut evidence = None;
         for r in self.rings.iter() {
-            let n = r.ring.len().min(4096) as usize;
+            let n = r.ring.len().min(2) as usize;
             for offset in 0..n {
                 let h = r.ring.header(offset).context("probe ring slot")?;
                 if approved.validate_packet(&h).is_err() || !h.correction_valid() {
@@ -482,11 +594,12 @@ impl DataPlane {
                     evidence = Some(v);
                 }
             }
-            r.ring.advance(n);
+            discarded+=r.prune_before(origin)? as u64;
         }
         let mut v = view.lock();
         v.packets += accepted;
         v.rejected_probe_packets += rejected;
+        v.discarded_preroll+=discarded;
         if let Some(e) = evidence {
             v.probe = e;
         }
@@ -561,6 +674,21 @@ impl DataPlane {
         if !bound {
             return self.probe(c, approved, probe, view);
         }
+        if let Some(config)=self.streaming.clone() {
+            if self.prepared.is_none() {
+                self.prepared=Some(prepared::Stage::start(c.clone(),self.rings.clone(),approved.clone(),config,view.clone())?);
+            }
+            let stage=self.prepared.as_ref().unwrap();
+            let Some(job)=stage.receive(draining)? else {return Ok(false);};
+            if job.preroll_discarded+job.late_discarded>0 {
+                let mut v=view.lock();v.discarded_preroll+=job.preroll_discarded;v.late_packets+=job.late_discarded;
+            }
+            if job.batch.spectra==0 {
+                for (r,end) in self.rings.iter().zip(job.release_through) {r.ring.release_through(end)?;}
+                return Ok(true);
+            }
+            return self.consume(c,job.batch,&job.starts,&job.release_through,live,record,view,job.group);
+        }
         let origin = decimal(&c.start_sample0)?;
         let missing = view.lock().missing_boards.clone();
         let mut discarded = 0u64;
@@ -572,27 +700,17 @@ impl DataPlane {
                 quarantined += n as u64;
                 continue;
             }
-            while let Some(h) = r.ring.header(0) {
-                if r.common(h)? >= self.next.unwrap_or(origin) {
-                    break;
-                }
-                r.ring.advance(1);
-                discarded += 1;
-            }
+            discarded+=r.prune_before(self.next.unwrap_or(origin))? as u64;
         }
         if discarded + quarantined > 0 {
             let mut v = view.lock();
-            v.late_packets += discarded;
+            if self.next.is_none() {v.discarded_preroll+=discarded;} else {v.late_packets+=discarded;}
             v.quarantined_packets += quarantined;
         }
         if self.next.is_none() {
-            self.next = self
-                .rings
-                .iter()
-                .filter_map(|r| r.ring.header(0).map(|h| r.common(h)))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .min();
+            // Arrival order must never choose a different science start.
+            // Missing first frames retain their declared times and validity.
+            self.next=Some(origin);
         }
         let Some(first) = self.next else {
             return Ok(false);
@@ -623,6 +741,14 @@ impl DataPlane {
             .as_mut()
             .unwrap()
             .mapped_batch_limit(first, self.batch)?;
+        let available=((until-first)/self.stride) as usize;
+        // Amortize launch, synchronization and provenance work over a full
+        // batch. This changes wall-clock latency only: the fixed sample grid,
+        // integration endpoints and execution-context splits remain exact.
+        if !draining && available<maximum
+            && self.last_batch.elapsed()<Duration::from_millis(8) {
+            return Ok(false);
+        }
         let began = Instant::now();
         let batch = select_batch(
             &self.rings,
@@ -638,28 +764,44 @@ impl DataPlane {
         if batch.spectra == 0 {
             return Ok(false);
         }
+        let starts=self.rings.iter().map(|r|r.ring.consumer.load(Ordering::Acquire)).collect::<Vec<_>>();
+        let release=self.rings.iter().zip(&batch.consumed).map(|(r,n)|r.ring.consumer.load(Ordering::Acquire)+*n as u64).collect::<Vec<_>>();
+        self.consume(c,batch,&starts,&release,live,record,view,None)
+    }
+    fn consume(&mut self,c:&Contract,batch:Batch,starts:&[u64],release:&[u64],
+        live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>,
+        group:Option<prepared::Group>) -> Result<bool> {
+        let first=batch.first;
+        if live.is_none() {
+            let mut lc=c.clone();lc.dump_ms=100;*live=Some(Recorder::live(lc,self.batch)?);
+        }
         let views = self
             .rings
             .iter()
             .zip(&self.mapped)
-            .map(|(r, m)| {
-                let mut v = r.ring.gpu_view(m);
+            .zip(starts)
+            .map(|((r, m),start)| {
+                let mut v = r.ring.gpu_view_at(m,*start);
                 if self.memory == xengine_gpu::RingMemory::Staged {
                     v.base = m.host_address();
                 }
                 v
             })
             .collect::<Vec<_>>();
-        let valid = batch
+        let mut valid = batch
             .headers
             .iter()
             .map(|h| u8::from(h.is_some_and(|h| h.correction_valid())))
             .collect::<Vec<_>>();
-        let runs = self.runs(c, &batch);
+        let frame_slots=group.as_ref().and_then(|g|g.slots.as_deref());
+        if let Some(g)=&group {for part in &g.parts {
+            for (dst,h) in valid.iter_mut().zip(&part.headers) {*dst|=u8::from(h.is_some_and(|h|h.correction_valid()));}
+        }}
         if !self.raw_oracle_done
             && !self.accumulating
             && batch.spectra >= 2
             && valid.iter().all(|v| *v == 1)
+            && frame_slots.is_none()
         {
             let check = batch.spectra.min(32);
             let actual = unsafe {
@@ -673,9 +815,9 @@ impl DataPlane {
                 )?
             };
             let mut iq = vec![vec![0i16; check * 4096]; self.rings.len()];
-            for (r, values) in self.rings.iter().zip(&mut iq) {
+            for ((r, values),start) in self.rings.iter().zip(&mut iq).zip(starts) {
                 for (t, frame) in values.chunks_exact_mut(4096).enumerate() {
-                    r.ring.copy(t, frame);
+                    r.ring.copy_at(*start+t as u64, frame);
                 }
             }
             let pairs = c.pairs();
@@ -717,7 +859,7 @@ impl DataPlane {
         // SPSC consumers advance only after CUDA has synchronously finished.
         let began = Instant::now();
         unsafe {
-            self.gpu.accumulate_node_rings(
+            self.gpu.accumulate_node_slots(
                 &views,
                 &valid,
                 c.boards.len(),
@@ -725,16 +867,27 @@ impl DataPlane {
                 batch.spectra,
                 self.memory,
                 !self.accumulating,
+                frame_slots,
             )?
         };
         self.accumulating = true;
+        self.last_batch=Instant::now();
+        self.batches+=1;
+        self.spectra+=batch.spectra as u64;
+        self.batch_sizes[match batch.spectra {0..=32=>0,33..=128=>1,129..=256=>2,_=>3}]+=1;
         self.timings_ns[2] += began.elapsed().as_nanos() as u64;
         let began = Instant::now();
-        live.as_mut()
-            .unwrap()
-            .ingest_mapped_metadata(first, batch.spectra, runs)?;
-        for (r, n) in self.rings.iter().zip(&batch.consumed) {
-            r.ring.advance(*n);
+        if let Some(g)=group {
+            for part in g.parts {
+                let runs=self.runs(c,&part);
+                live.as_mut().unwrap().ingest_mapped_metadata(part.first,part.spectra,runs)?;
+            }
+        } else {
+            let runs=self.runs(c,&batch);
+            live.as_mut().unwrap().ingest_mapped_metadata(first,batch.spectra,runs)?;
+        }
+        for (r, end) in self.rings.iter().zip(release) {
+            r.ring.release_through(*end)?;
         }
         view.lock().packets += batch.consumed.iter().sum::<usize>() as u64;
         self.next = Some(

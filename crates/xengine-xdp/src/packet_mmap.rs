@@ -145,6 +145,16 @@ impl PacketMmapRx {
         };
         set_packet_opt(self.fd.as_raw_fd(), PACKET_FANOUT_DATA, &program)
     }
+    /// Explicit ingress-local socket indices, preserving the caller's global
+    /// SPSC route ownership when an ingress uses only a subset of RX workers.
+    pub fn set_route_owners(&self, routes: &[(u16,u16,usize)], workers:usize)->Result<()> {
+        if routes.is_empty() || routes.len()>512 || workers==0 || routes.iter().any(|r|r.2>=workers) {
+            bail!("invalid ingress-local route owners");
+        }
+        let mut fanout=fanout_by_owners(routes);
+        let program=libc::sock_fprog {len:fanout.len() as u16,filter:fanout.as_mut_ptr()};
+        set_packet_opt(self.fd.as_raw_fd(),PACKET_FANOUT_DATA,&program)
+    }
     /// Exact destination-port set and frequency-block fanout. Port numbers are
     /// routing configuration; they never encode a scientific block identity.
     pub fn open_selected(
@@ -355,6 +365,25 @@ impl PacketMmapRx {
             drops: u64::from(stats.tp_drops),
             freeze_queue: u64::from(stats.tp_freeze_q_cnt),
         })
+    }
+
+    /// Wait once for any ingress after the caller has drained every ready ring.
+    /// Never let an empty interface block service of a different ready interface.
+    pub fn wait_readable_any(sockets: &[&Self], timeout_ms: i32) -> Result<bool> {
+        if sockets.is_empty() || timeout_ms < 0 { bail!("invalid receive wait"); }
+        let mut fds: Vec<_> = sockets.iter().map(|s| libc::pollfd {
+            fd:s.fd.as_raw_fd(), events:libc::POLLIN, revents:0,
+        }).collect();
+        let rc=unsafe {libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,timeout_ms)};
+        if rc<0 {
+            let error=std::io::Error::last_os_error();
+            if error.kind()==std::io::ErrorKind::Interrupted { return Ok(false); }
+            return Err(error).context("poll receive ingresses");
+        }
+        if fds.iter().any(|p| p.revents & (libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0) {
+            bail!("receive ingress poll error");
+        }
+        Ok(rc>0)
     }
 
     fn poll_readable(&self) -> Result<bool> {
@@ -630,7 +659,7 @@ fn map_ring(fd: i32, bytes: usize) -> Result<*mut u8> {
             ptr::null_mut(),
             bytes,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
+            libc::MAP_SHARED | libc::MAP_POPULATE,
             fd,
             0,
         )
@@ -738,8 +767,11 @@ fn fanout_by_blocks(blocks: &[u16], workers: usize) -> Vec<libc::sock_filter> {
     p
 }
 fn fanout_by_routes(routes: &[(u16, u16)], workers: usize) -> Vec<libc::sock_filter> {
+    fanout_by_owners(&routes.iter().enumerate().map(|(i,&(b,f))|(b,f,i%workers)).collect::<Vec<_>>())
+}
+fn fanout_by_owners(routes:&[(u16,u16,usize)]) -> Vec<libc::sock_filter> {
     let mut p = Vec::new();
-    for (i, &(board, block)) in routes.iter().enumerate() {
+    for &(board, block, owner) in routes {
         // Fanout sees IPv4: 20-byte IP + 8-byte UDP + SPEC word1[63:48].
         // SPEC is little-endian while classic BPF halfword loads are network order.
         p.push(stmt(BPF_LD | BPF_H | BPF_ABS, 42));
@@ -751,7 +783,7 @@ fn fanout_by_routes(routes: &[(u16, u16)], workers: usize) -> Vec<libc::sock_fil
         ));
         p.push(stmt(BPF_LD | BPF_B | BPF_ABS, 102));
         p.push(jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(block), 0, 1));
-        p.push(stmt(BPF_RET | BPF_K, (i % workers) as u32));
+        p.push(stmt(BPF_RET | BPF_K, owner as u32));
     }
     p.push(stmt(BPF_RET | BPF_K, 0));
     p
@@ -842,6 +874,17 @@ fn align(value: usize, alignment: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_ingress_owners_are_not_replaced_by_global_route_modulo() {
+        let routes=[(130,15,0),(130,4,2),(130,9,1),(130,0,2)];
+        let program=fanout_by_owners(&routes);
+        for (board,block,owner) in routes {
+            let h=xengine_protocol::T510SpecHeader::new_with_sample_rate(board,block,17,320_000_000).unwrap();
+            let mut network=vec![0u8;28];network.extend(h.encode());
+            assert_eq!(interpret(&program,&network),owner as u32);
+        }
+    }
 
     #[test]
     fn board_block_fanout_preserves_spsc_ownership_for_full_port_profiles() {
@@ -1007,6 +1050,26 @@ mod tests {
 #[cfg(test)]
 mod dormant_socket_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires CAP_NET_RAW; sends only loopback UDP"]
+    fn ready_second_ingress_is_serviced_while_first_remains_empty() {
+        let sink_a=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sink_b=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ports=[sink_a.local_addr().unwrap().port(),sink_b.local_addr().unwrap().port()];
+        let options=PacketMmapOptions {ring_bytes:4*1024*1024,block_bytes:1024*1024,
+            frame_bytes:16384,batch_size:64,poll_timeout_ms:1};
+        let group=(std::process::id()%50000+1000) as u16;
+        let mut idle=PacketMmapRx::open_selected_gated("lo",options,&ports[..1],&[0],group,1).unwrap();
+        let mut active=PacketMmapRx::open_selected_gated("lo",options,&ports[1..],&[1],group+1,1).unwrap();
+        idle.enable_selected(&ports[..1]).unwrap();active.enable_selected(&ports[1..]).unwrap();
+        sender.send_to(&[77;512],sink_b.local_addr().unwrap()).unwrap();
+        assert!(PacketMmapRx::wait_readable_any(&[&idle,&active],1000).unwrap());
+        assert_eq!(idle.drain_available(|_|panic!("unexpected empty-ingress data")).unwrap(),0);
+        let mut seen=0;active.drain_available(|_|{seen+=1;Ok(())}).unwrap();assert!(seen>0);
+        assert_eq!(idle.statistics().unwrap().drops,0);assert_eq!(active.statistics().unwrap().drops,0);
+    }
+
     #[test]
     #[ignore = "requires CAP_NET_RAW; sends only loopback UDP"]
     fn gated_socket_defers_traffic_until_consumer_activation() {

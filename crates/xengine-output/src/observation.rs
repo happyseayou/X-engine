@@ -31,6 +31,10 @@ pub struct Writer {
     end: u64,
     root: Sha256,
     acquisition_failed: bool,
+    commit_rows: usize,
+    pending_commits: Vec<u64>,
+    profiling: bool,
+    timing_ns: [u128;4],
 }
 fn dataset<T: H5Type>(f: &hdf5::File, name: &str, tail: &[usize]) -> Result<()> {
     let mut shape = vec![hdf5::Extent::from(0..)];
@@ -94,30 +98,60 @@ fn durable(file: &hdf5::File, path: &Path) -> Result<()> {
     Ok(())
 }
 fn hash_row(row: &Row) -> Result<[u8; 32]> {
+    hash_row_indexed(row,row.dump_index)
+}
+fn hash_row_indexed(row:&Row,dump_index:u64)->Result<[u8;32]> {
     let mut h = Sha256::new();
     h.update(b"xengine.node-row.v1");
-    for n in [row.start, row.end, row.dump_index] {
+    for n in [row.start, row.end, dump_index] {
         h.update(n.to_le_bytes());
     }
-    // Explicit little endian representation; no dependence on HDF5 layout.
-    for values in row.sum.chunks(8192) {
-        let b: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        h.update(b);
+    // These initialized primitive integer slices have no padding. On little
+    // endian hosts their native bytes are exactly the canonical wire bytes;
+    // avoid allocating/copying the entire scientific product before hashing.
+    macro_rules! hash_le {
+        ($values:expr)=>{{
+            let values=$values;
+            #[cfg(target_endian="little")]
+            {
+                // SAFETY: immutable initialized i64/u64/u32 slices only; the
+                // byte borrow has the same lifetime and cannot mutate values.
+                let bytes=unsafe {std::slice::from_raw_parts(values.as_ptr().cast::<u8>(),std::mem::size_of_val(values))};
+                h.update(bytes);
+            }
+            #[cfg(target_endian="big")]
+            for chunk in values.chunks(8192) {
+                let bytes:Vec<_>=chunk.iter().flat_map(|v|v.to_le_bytes()).collect();h.update(bytes);
+            }
+        }};
     }
-    for values in row.count.chunks(8192) {
-        let b: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        h.update(b);
-    }
-    for values in row.flags.chunks(8192) {
-        let b: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        h.update(b);
-    }
+    hash_le!(&row.sum[..]);hash_le!(&row.count[..]);hash_le!(&row.flags[..]);
     let bytes = serde_json::to_vec(&row.provenance)?;
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
     Ok(h.finalize().into())
 }
+
+#[cfg(test)]
+mod canonical_hash_tests {
+    use super::*;
+    #[test]
+    fn bulk_integer_hash_matches_the_canonical_scalar_little_endian_stream() {
+        let row=Row {start:7,end:99,dump_index:3,sum:vec![i64::MIN,-1,0,i64::MAX],
+            count:vec![0,u64::MAX],flags:vec![1,u32::MAX],provenance:json!({"test":"canonical"})};
+        let mut h=Sha256::new();h.update(b"xengine.node-row.v1");
+        for v in [row.start,row.end,row.dump_index] {h.update(v.to_le_bytes());}
+        for v in &row.sum {h.update(v.to_le_bytes());}
+        for v in &row.count {h.update(v.to_le_bytes());}
+        for v in &row.flags {h.update(v.to_le_bytes());}
+        let p=serde_json::to_vec(&row.provenance).unwrap();h.update((p.len() as u64).to_le_bytes());h.update(p);
+        let expected:[u8;32]=h.finalize().into();assert_eq!(hash_row(&row).unwrap(),expected);
+    }
+}
 fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
+    validate_row_indexed(c,r,previous,r.dump_index)
+}
+fn validate_row_indexed(c:&Contract,r:&Row,previous:u64,dump_index:u64)->Result<()> {
     let start = decimal(&c.start_sample0)?;
     let end = decimal(&c.end_sample0)?;
     let width = u64::from(c.dump_ms) * 320000;
@@ -126,7 +160,7 @@ fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
         "noncontiguous/out-of-window product"
     );
     ensure!(
-        r.dump_index == (r.start - start) / width && (r.end - 1 - start) / width == r.dump_index,
+        dump_index == (r.start - start) / width && (r.end - 1 - start) / width == dump_index,
         "product crosses integration boundary"
     );
     let cells = c.bins().len() * c.pairs().len();
@@ -196,6 +230,10 @@ fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
 impl Writer {
     pub fn create(root: &Path, c: Contract) -> Result<Self> {
         c.validate()?;
+        let commit_ms=c.science.get("archive_commit_ms").map(|v|v.as_u64().context("archive_commit_ms must be integer")).transpose()?.unwrap_or(u64::from(c.dump_ms));
+        ensure!(commit_ms>=u64::from(c.dump_ms) && commit_ms<=1000 && commit_ms%u64::from(c.dump_ms)==0,
+            "archive commit interval must be a dump multiple up to 1000 ms");
+        let commit_rows=(commit_ms/u64::from(c.dump_ms)) as usize;
         let dir = root.join(&c.observation_id);
         fs::create_dir_all(&dir)?;
         let final_path = dir.join(format!("{}.h5", c.node_id));
@@ -274,12 +312,29 @@ impl Writer {
             end,
             root: root_hash,
             acquisition_failed: false,
+            commit_rows,
+            pending_commits: Vec::with_capacity(commit_rows*3),
+            profiling: std::env::var_os("XENGINE_WRITER_PROFILE").is_some(),
+            timing_ns: [0;4],
         })
     }
     pub fn append(&mut self, r: &Row) -> Result<()> {
-        validate_row(&self.contract, r, self.end)?;
+        self.append_indexed(r,r.dump_index)
+    }
+    /// Borrow an immutable live row, changing only its file-local dump index.
+    /// Scientific arrays and valid-time provenance are not copied or modified.
+    pub fn append_reindexed(&mut self,r:&Row)->Result<()> {
+        self.append_indexed(r,self.rows as u64)
+    }
+    fn append_indexed(&mut self,r:&Row,dump_index:u64)->Result<()> {
+        let began=self.profiling.then(std::time::Instant::now);
+        validate_row_indexed(&self.contract, r, self.end,dump_index)?;
+        if let Some(t)=began {self.timing_ns[0]+=t.elapsed().as_nanos();}
+        let began=self.profiling.then(std::time::Instant::now);
         self.acquisition_failed |= r.flags.iter().any(|f| *f != 0);
-        let hash = hash_row(r)?;
+        let hash = hash_row_indexed(r,dump_index)?;
+        if let Some(t)=began {self.timing_ns[1]+=t.elapsed().as_nanos();}
+        let began=self.profiling.then(std::time::Instant::now);
         let bytes = serde_json::to_vec(&r.provenance)?;
         let offset = append(&self.file, "provenance/bytes", &bytes, bytes.len())?;
         append(
@@ -294,22 +349,32 @@ impl Writer {
         for (name, value) in [
             ("start_sample0", r.start),
             ("end_sample0", r.end),
-            ("dump_index", r.dump_index),
+            ("dump_index", dump_index),
         ] {
             append(&self.file, &format!("time/{name}"), &[value], 1)?;
         }
         append(&self.file, "integrity/block_sha256", &hash, 1)?;
-        durable(&self.file, &self.partial)?;
-        append(
-            &self.file,
-            "integrity/commits",
-            &[self.rows as u64, r.start, r.end],
-            1,
-        )?;
-        durable(&self.file, &self.partial)?;
+        if let Some(t)=began {self.timing_ns[2]+=t.elapsed().as_nanos();}
+        self.pending_commits.extend_from_slice(&[self.rows as u64,r.start,r.end]);
         self.rows += 1;
         self.end = r.end;
         self.root.update(hash);
+        if self.pending_commits.len()/3>=self.commit_rows || self.end==decimal(&self.contract.end_sample0)? {
+            self.commit_pending()?;
+        }
+        Ok(())
+    }
+    fn commit_pending(&mut self)->Result<()> {
+        if self.pending_commits.is_empty() {return Ok(());}
+        let began=self.profiling.then(std::time::Instant::now);
+        // Publish no commit until every preceding science row/hash is durable.
+        // Readers still independently verify each visible commit/hash. Physical
+        // power-loss atomicity of HDF5 metadata requires separate qualification.
+        durable(&self.file,&self.partial)?;
+        append(&self.file,"integrity/commits",&self.pending_commits,self.pending_commits.len()/3)?;
+        durable(&self.file,&self.partial)?;
+        self.pending_commits.clear();
+        if let Some(t)=began {self.timing_ns[3]+=t.elapsed().as_nanos();}
         Ok(())
     }
     pub fn event(&mut self, event: &Value) -> Result<()> {
@@ -324,7 +389,13 @@ impl Writer {
         )?;
         durable(&self.file, &self.partial)
     }
-    pub fn seal(self, reason: &str) -> Result<PathBuf> {
+    pub fn seal(mut self, reason: &str) -> Result<PathBuf> {
+        self.commit_pending()?;
+        if self.profiling {
+            eprintln!("{}",json!({"writer_profile":{"inputs":self.contract.inputs.len(),"dump_ms":self.contract.dump_ms,
+                "validate_ms":self.timing_ns[0] as f64/1e6,"hash_ms":self.timing_ns[1] as f64/1e6,
+                "write_ms":self.timing_ns[2] as f64/1e6,"durable_ms":self.timing_ns[3] as f64/1e6}}));
+        }
         let complete = self.rows > 0
             && self.end == decimal(&self.contract.end_sample0)?
             && reason == "completed";

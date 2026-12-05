@@ -14,12 +14,17 @@ assert {(x['inputs'],x['blocks_per_node']) for x in gate['profiles']}=={(1,16),(
 assert all(x['exact_integer_oracle']=='PASS' for x in gate['profiles'])
 assert all(x['status']=='PASS' and x['realtime_multiple']>=1.2 for x in gate['profiles'] if x['required'])
 pipeline=m['pipeline_gate']
-assert pipeline['schema']=='xengine.node-pipeline-gate.v1' and pipeline['memory_mode']==gate['memory_mode']
+assert pipeline['schema']=='xengine.node-pipeline-gate.v2' and pipeline['memory_mode']==gate['memory_mode']
+assert pipeline['record_dump_ms']==100,'capacity gate must use the fastest supported durable dump'
+assert pipeline['archive_commit_ms']==1000
 assert pipeline['compute_cpu']==cfg['requested_affinity']['gpu_cpu'] and pipeline['rx_cpus']==cfg['requested_affinity']['rx_cpus'] and pipeline['writer_cpu']==cfg['writer_cpu']
+assert pipeline.get('prepare_cpu')==cfg['requested_affinity'].get('prepare_cpu') and pipeline['gpu_batch']==cfg['gpu_batch']
+assert 'streaming_missing_data_matches_masked_cpu_reference ... ok' in (p/'evidence/streaming-missing.log').read_text()
+assert 'streaming_empty_window_keeps_zero_joint_count_and_missing_flags ... ok' in (p/'evidence/streaming-empty.log').read_text()
 assert pipeline['gpu_uuid']==gate['device']['uuid']
-assert {(x['inputs'],x['channels']) for x in pipeline['profiles']}=={(1,4096),(8,4096),(32,1024),(64,512),(128,256)}
+assert {(x['inputs'],x['channels']) for x in pipeline['profiles']}=={(1,4096),(8,4096),(16,2048),(32,1024),(64,512),(128,256)} and len(pipeline['profiles'])==6
 assert all(x['exact_products']=='PASS' and x['recording']['acquisition_result']=='PASS' for x in pipeline['profiles'])
-assert all(x['realtime_multiple']>=1.2 for x in pipeline['profiles'] if x['inputs']<=64)
+assert all(x['realtime_multiple']>=1.5 for x in pipeline['profiles'] if x['inputs']<=64)
 assert cfg['gpu_memory_mode']=='auto' or cfg['gpu_memory_mode']==gate['memory_mode']
 assert gate['device']['index']==cfg['gpu_device']
 assert gate['thread_affinity']['requested_cpu']==cfg['requested_affinity']['gpu_cpu'] and gate['thread_affinity']['actual_cpus']==[cfg['requested_affinity']['gpu_cpu']]

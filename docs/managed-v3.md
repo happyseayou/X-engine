@@ -55,17 +55,31 @@ Hub scientific provenance. The local interface and GPU must match configuration.
 The actual CUDA name, UUID, PCI address and selected index are read in the compute
 thread and saved as `science.compute`; offline CPU evidence explicitly differs.
 
-RX workers use the first `min(boards * owned_blocks, rx_cpus.len())` configured CPUs; the
-compute worker uses `gpu_cpu`. Before opening the NIC, placement must be unique,
-disjoint and allowed by the host. Each worker applies `sched_setaffinity`, reads
+RX has `min(boards * owned_blocks, rx_cpus.len() * rx_workers_per_cpu)` workers,
+assigned round-robin to the configured `rx_cpus`. `rx_workers_per_cpu` defaults to
+one and permits one through four. This can give each frequency route its own
+packet socket while retaining an explicitly selected CPU set. The compute worker
+uses `gpu_cpu`. Before opening the NIC, the configured CPU list must be unique,
+disjoint from preparation/compute/writer and allowed by the host. Each worker applies `sched_setaffinity`, reads
 back the actual singleton mask, and repeats the readback once per second. Any
 failure or changed mask faults the receiver. `status.thread_affinity.threads`
 maps `compute` and `rx-N` to `{tid,requested_cpu,actual_cpus,verified_at_unix_ms}`;
 IDs and timestamps are decimal strings. These are last successful kernel
 readbacks, not a claim that stopped threads are alive. Each recording stores a
 snapshot inside `science.compute.thread_affinity`. Default SPARK placement is
-RX CPUs 2..17 and compute CPU 18. All worker startup failures stop and join the
+RX CPUs 0..13,15,16, preparation CPU17, GPU CPU18 and writer CPU19. All worker startup failures stop and join the
 workers already created before returning a failed prepare receipt.
+
+The SPARK preset runs CPU preparation and GPU consumption as separate workers,
+linked by a bounded descriptor queue. CPU preparation reserves absolute ring
+slots; only completed GPU consumption releases IQ for reuse. Batches contain up
+to 4096 spectra and retain every model/validity/100 ms boundary. The default
+131072-slot route rings cover ~1.68 s at 320 MS/s; eight prepared descriptors and
+a 250 ms route lateness allowance absorb scheduling jitter. Preparation waits
+for each route's progress before using the explicit lateness bound to close
+missing input. `status.compute.pipeline` reports actual batch sizes, per-stage
+timings, queue occupancy and route high-water marks once per second. Synthetic
+startup warmup is excluded. See [streaming design](streaming-runtime.md).
 
 Each board approval contains receiver session/time mapping/anchor, time quality,
 configuration CRC32, scale ID/mode/FFT shift, receiver segments and optional source
@@ -89,7 +103,52 @@ unapproved identities fault. The 100 ms grid is relative to this bound origin.
 One GPU computation produces exact i64 sums/u64 counts at 100 ms. Live reads and
 all recordings share those products. A separate bounded queue carries products
 to one writer; overflow or disk failure faults the receiver, never drops science.
-100/500/1000 ms recordings merge exact sums/counts and valid-time provenance.
+
+Each ingress creates packet sockets only for RX workers that own a route on
+that ingress. An explicit ingress-local CBPF owner map preserves the global
+(board, block) SPSC ring ownership. With two disjoint 100G board ingresses and
+16 RX workers, this uses 16 useful sockets instead of 32 half-idle sockets;
+each worker can service its active ingress directly. Startup admission and
+kernel loss during declared science and bounded-ring overflow still stop capture.
+
+After two approved consecutive spectra establish each route's probe, consumers
+bulk-discard only packets earlier than the already declared common start. The
+start, epoch and phase reference are never moved.
+Kernel loss counters are sampled at most every 10 ms during receive and flushed
+again when RX stops. Clean deltas do not acquire the shared status lock. A
+sampling interval spanning the declared science start is conservatively charged
+to science once a science frame has been observed; sampling never excuses a loss.
+Excluded packet counts and kernel drop/freeze counters remain visible in
+`receive_integrity`; they are
+never reset by binding or recording. Kernel loss before a worker's first
+observed declared-science frame is retained as pre-science transport evidence.
+Loss after that frame still faults. A lost boundary packet must still be
+detected by sequence/time and scientific valid counts; excluding transport
+setup does not grant a missing sample or change file acceptance thresholds.
+
+The grid can be bound while its declared origin is still in the future. The
+first-product deadline includes the remaining raw-clock lead to that origin
+plus three seconds; after the first product the original three-second progress
+timeout applies. Stopped input still has a finite wall-clock deadline. Early
+binding never moves the origin, drops approved future data or changes phase.
+
+Kernel packet-ring mappings populate their CPU page tables during setup.
+Before RX admission the mapped data plane runs one zero-validity CUDA warmup,
+allocating its pinned output/staging buffers and loading its kernel without
+reading or crediting payload. The real received-IQ integer oracle still runs.
+Binding also allocates the live integration row before its future origin.
+
+Coverage verification reconstructs expected counts and flags once per frequency
+block and baseline, then compares every channel's full baseline vector. All
+scalar cells remain checked; no table lookup is repeated for each of 256 bins.
+
+CPU packet headers occupy their own contiguous array. The CUDA-visible ring
+contains only page-aligned IQ slots; publication and reuse still use the same
+SPSC Release/Acquire cursors, with reuse only after CUDA finishes. Managed startup
+prefaults writable header/IQ pages on the pinned compute thread, locks CPU header
+pages, and registers/pins IQ with CUDA before RX admission. Setup fails closed
+if those preparations fail. These allocations grant no execution approvals.
+100/200/500/1000 ms recordings merge exact sums/counts and valid-time provenance.
 Multiple recordings reuse the live receiver and GPU allocation. A future record
 start must be on the origin-relative base grid. No second continuous one-second
 array is written. Events save approval constraints/evidence, binding evidence and
@@ -109,8 +168,15 @@ backfilled. Wall clock never supplies missing data-time samples.
 The bounded assembly reorder window is 4096 spectra: 52.4288 ms at 320 MS/s,
 104.8576 ms at 160 MS/s. It covers independent TPACKET_V3 batch delivery (1 MiB
 blocks, 25 ms retirement timeout). This changes assembly latency, not validity
-rules: late packets cannot repair a closed frame, kernel drops and queue overflow
-still fault, and missing products remain flagged.
+rules: late packets cannot repair a closed frame, strict-mode science-window kernel drops and queue overflow fault. In explicit
+`packet_loss_policy: bounded_missing` mode they retain diagnostics and become
+missing input, without overwriting GPU-owned IQ. Products retain actual counts
+and original flags. A rolling 10 s per-frequency-block/baseline coverage alert
+reports persistent losses above 1% while retaining healthy baselines; it is an
+operational alert, not a scientific qualification threshold. Identity/grid
+conflicts, GPU faults and a stalled writer remain fatal. Silence closes expired
+windows as explicit missing data on the approved grid, never as valid zeros. Strict file acquisition results are unchanged; recording
+status adds `operational_result` (including `COMPLETE_WITH_MISSING`).
 
 ## Validation boundary
 
@@ -128,18 +194,21 @@ identity and controller through completion.
 
 The current receiver uses one preallocated SPSC ring per owned (board, frequency
 block). Kernel fanout uses that pair, independently of port numbers, so a 64-input
-512-channel shard still uses sixteen receive workers. Normal arrival allocates
+512-channel shard still has sixteen input streams. Current RX uses seven fixed
+workers on performance CPUs; workers do not multiply with board count. Normal arrival allocates
 no payload vectors. CPU processing validates headers and common data time; CUDA
 reads the selected physical input lanes directly, without CPU IQ transposition.
-A 512-spectrum compute batch never crosses a model/validity or 100 ms boundary.
+A bounded GPU batch never crosses a 100 ms boundary. Slot maps, validity masks
+and separate provenance runs retain model/quality boundaries inside a batch.
 The 100 ms integration stays integer on the GPU. Only completed base products
 reach the CPU, where saved packet contexts independently verify counts/flags.
 Identical pending packets are compared and deduplicated; conflicting pending
 duplicates fault without replacing the original. Packets older than the closed
 route frontier are diagnostic only and cannot change emitted science. Their
 combined counter is `receive_integrity.duplicates_or_late` (decimal string).
-RX reordering uses the same 4096-spectrum horizon as assembly, with a one-second
-watchdog for a stalled route. Missing packets retain partial baseline
+Strict RX reordering retains its 4096-spectrum/1 s horizon. Tolerant RX uses a
+256-spectrum/25 ms bound to avoid allocating thousands of IQ objects after one
+lost packet; CPU preparation independently retains its larger lateness allowance. Missing packets retain partial baseline
 coverage; an unknown identity or changed time grid cannot become valid science.
 Valid runs also retain `packet_correction_flags` in contract board order. These
 are actual SPEC flags, separate from reduced input flags and effective counts.
@@ -189,3 +258,15 @@ remains enforced until independent synchronization evidence is implemented.
 
 Memory design references: [NVIDIA SPARK CUDA porting guide](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/porting/cuda.html)
 and [CUDA unified/system memory](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html).
+
+The current node-pipeline qualification contract is `xengine.node-pipeline-gate.v2`. It adds required 16-input / 4096-channel exact integer, count, recording and 1.2x offline full-path checks to the earlier five profiles. The installer rejects v1 evidence for this capacity scope; no wire, time or scientific-array contract changes.
+
+
+Current direct-link qualification is two boards, 16 inputs, selected blocks
+8–15 (2048 channels), 100/200/500/1000 ms scientific dumps and at most 300 seconds
+per recording. Archive commits group up to 1000 ms without averaging those rows
+away. Zero joint count implies MISSING and zero relative weight; a partial loss
+retains the actual count and its reason. Window membership follows the approved
+sample grid, with a bounded monotonic deadline for silence. Identity, grid, GPU
+and stalled-writer failures remain fatal; low coverage is reported as an alert.
+See [current qualification](../reports/stages/x_node_00_status.md).

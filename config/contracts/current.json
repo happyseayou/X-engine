@@ -47,7 +47,7 @@
     "file_scope": "one HDF5 per recording per node",
     "path": "<recording_id>/<node_id>.h5",
     "base_dump_ms": 100,
-    "record_dump_ms": [100, 500, 1000],
+    "record_dump_ms": [100, 200, 500, 1000],
     "grid": "explicit Hub bind after at least two consecutive approved spectra for every selected board/block",
     "completeness": "selected frequency set, requested recording interval, declared nodes",
     "result_axes": ["content_integrity", "cluster_completeness", "acquisition_result", "scientific_qualification"],

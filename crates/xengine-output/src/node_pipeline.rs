@@ -77,7 +77,7 @@ impl Recorder {
     fn create(root: Option<&Path>, contract: Contract, batch_capacity: usize) -> Result<Self> {
         contract.validate()?;
         ensure!(
-            (1..=512).contains(&batch_capacity),
+            (1..=4096).contains(&batch_capacity),
             "bounded GPU batch required"
         );
         let origin = decimal(
@@ -578,24 +578,22 @@ pub fn validate_coverage(c: &Contract, row: &Row) -> Result<()> {
             }
         }
     }
-    for (bi, b) in bins.iter().enumerate() {
-        for p in 0..pairs.len() {
-            let block = (*b / 256) as u16;
-            let valid_count = totals.get(&block).map(|v| v[p]).unwrap_or(0);
-            let flags = quality.get(&block).map(|v| v[p]).unwrap_or(0)
-                | if represented.get(&block).copied().unwrap_or(0) < expected {
-                    MISSING
-                } else {
-                    0
-                };
-            ensure!(
-                row.count[bi * pairs.len() + p] == valid_count,
-                "GPU count differs from saved valid times"
-            );
-            ensure!(
-                row.flags[bi * pairs.len() + p] == flags,
-                "quality differs from saved valid times"
-            );
+    for (bi, channels) in bins.chunks(256).enumerate() {
+        // One datagram carries the same time/quality mask for its 256 bins.
+        // Reconstruct each baseline once per block, then still compare every
+        // count and flag. Avoid three tree lookups for every scalar cell.
+        let block=(channels[0]/256) as u16;
+        let totals=totals.get(&block);
+        let quality=quality.get(&block);
+        let missing=if represented.get(&block).copied().unwrap_or(0)<expected {MISSING} else {0};
+        let expected_counts=(0..pairs.len()).map(|p|totals.map(|v|v[p]).unwrap_or(0)).collect::<Vec<_>>();
+        let expected_flags=(0..pairs.len()).map(|p|quality.map(|v|v[p]).unwrap_or(0)|missing).collect::<Vec<_>>();
+        let start=bi*256*pairs.len();let end=start+channels.len()*pairs.len();
+        for counts in row.count[start..end].chunks_exact(pairs.len()) {
+            ensure!(counts==expected_counts,"GPU count differs from saved valid times");
+        }
+        for flags in row.flags[start..end].chunks_exact(pairs.len()) {
+            ensure!(flags==expected_flags,"quality differs from saved valid times");
         }
     }
     Ok(())

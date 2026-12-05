@@ -16,6 +16,30 @@ fn directory() -> PathBuf {
 }
 
 #[test]
+fn coverage_checks_every_channel_and_last_baseline_across_block_boundaries() {
+    use xengine_output::node_pipeline::{validate_coverage,ValidRun};
+    use xengine_protocol::T510SpecHeader;
+    let mut c=contract(0);c.science["spectrum_origin_sample0"]=json!("3416");
+    let pairs=c.pairs().len();let bins=c.bins();let cells=pairs*bins.len();
+    let runs=bins.chunks(256).map(|bins|ValidRun {
+        first_sample0:"3416".into(),spectra:1,block:(bins[0]/256) as u16,
+        valid_inputs:vec![1;c.inputs.len()],flags:vec![0;c.inputs.len()],
+        contexts:c.boards.iter().map(|b|Some(T510SpecHeader::new_with_sample_rate(b.board_id,0,0,320_000_000).unwrap().correction_identity())).collect(),
+        output_scales:vec![],packet_correction_flags:vec![],
+    }).collect::<Vec<_>>();
+    let mut row=Row {start:3416,end:3416+4096,dump_index:0,sum:vec![],count:vec![1;cells],flags:vec![0;cells],
+        provenance:json!({"schema":"xengine.valid-runs.v1","spectrum_origin_sample0":"3416","stride":4096,"expected_spectra":1,"valid_runs":runs})};
+    validate_coverage(&c,&row).unwrap();
+    for channel in [0,255,256,bins.len()-1] {
+        let cell=channel*pairs+pairs-1;
+        row.count[cell]=2;assert!(validate_coverage(&c,&row).is_err());row.count[cell]=1;
+        row.flags[cell]=xengine_core::node::MISSING;assert!(validate_coverage(&c,&row).is_err());row.flags[cell]=0;
+    }
+    row.provenance["valid_runs"]=json!([]);row.count.fill(0);row.flags.fill(xengine_core::node::MISSING);
+    validate_coverage(&c,&row).unwrap();
+}
+
+#[test]
 fn mapped_integrations_preserve_missing_invalid_and_valid_time_provenance() {
     use xengine_core::node::{correlate_exact, Block, Frame, INVALID, MISSING};
     use xengine_output::node_pipeline::{OutputScale, Recorder, ValidRun};
@@ -480,7 +504,7 @@ fn selected_dump_grid_has_no_extra_one_second_copy_at_either_rate() {
     use xengine_core::node::{correlate_exact, Block, Frame};
     use xengine_output::node_pipeline::Recorder;
     for rate in [160000000, 320000000] {
-        for ms in [100, 500, 1000] {
+        for ms in [100, 200, 500, 1000] {
             let root = directory();
             let mut c = contract(0);
             c.inputs.truncate(2);
@@ -627,4 +651,88 @@ fn actual_output_scales_are_sealed_per_board_and_split_valid_runs() {
         .is_empty());
     drop(file);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn all_dump_intervals_preserve_joint_counts_and_a_completely_empty_window() {
+    use xengine_core::node::{correlate_exact, Block, Frame, MISSING};
+    use xengine_output::node_pipeline::Recorder;
+    for ms in [100,200,500,1000] {
+        let root=directory();let mut c=contract(0);
+        c.inputs.truncate(2);c.boards.truncate(1);
+        c.selected_blocks=vec![15];c.assignments=vec![Assignment {node_id:c.node_id.clone(),blocks:vec![15]}];
+        c.dump_ms=ms;c.science["spectrum_origin_sample0"]=json!("3416");
+        let width=u64::from(ms)*320000;c.end_sample0=(3416+2*width).to_string();
+        let h=xengine_protocol::T510SpecHeader::new_with_sample_rate(0,15,0,320_000_000).unwrap();
+        let frames=[[1,0],[0,1],[1,1]].into_iter().enumerate().map(|(t,valid)| {
+            Frame {sample0:3416+t as u64*4096,blocks:vec![Block {block:15,
+                iq:(0..256*2).flat_map(|_|[3,4]).collect(),valid:valid.to_vec(),
+                flags:valid.map(|v|if v==0 {MISSING}else{0}).to_vec(),contexts:vec![Some(h.encode())]}]}
+        }).collect();
+        let mut recorder=Recorder::new(&root,c.clone(),32).unwrap();
+        let mut cpu=|iq:&[i16],v:&[u8],n|correlate_exact(iq,v,n,256,2);
+        recorder.ingest(frames,&mut cpu).unwrap();
+        let path=recorder.finish(3416+2*width,"completed",&mut cpu).unwrap();
+        let reviewed=review(&path).unwrap();assert_eq!(reviewed["rows"],2);
+        let f=hdf5::File::open(path).unwrap();
+        let count=f.dataset("visibility/valid_count").unwrap().read_raw::<u64>().unwrap();
+        let sums=f.dataset("visibility/sum").unwrap().read_raw::<i64>().unwrap();
+        let flags=f.dataset("visibility/flags").unwrap().read_raw::<u32>().unwrap();
+        for ch in 0..256 {
+            assert_eq!(&count[ch*3..ch*3+3],&[2,1,2]);
+            assert_eq!(&sums[ch*6..ch*6+6],&[50,0,25,0,50,0]);
+        }
+        assert!(count[256*3..].iter().all(|v|*v==0));
+        assert!(sums[256*6..].iter().all(|v|*v==0));
+        assert!(flags.iter().all(|v|*v==MISSING));
+        assert_eq!(f.dataset("time/end_sample0").unwrap().read_raw::<u64>().unwrap(),vec![3416+width,3416+2*width]);
+        drop(f);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn batched_durability_preserves_dump_rows_and_only_publishes_verified_prefixes() {
+    for ms in [100,200,500,1000] {
+        let root=directory();let mut c=contract(0);
+        c.inputs.truncate(1);c.boards.truncate(1);c.selected_blocks=vec![15];
+        c.assignments=vec![Assignment {node_id:c.node_id.clone(),blocks:vec![15]}];
+        c.dump_ms=ms;c.science["archive_commit_ms"]=json!(1000);
+        let width=u64::from(ms)*320000;let batch=1000/ms;
+        c.end_sample0=(3416+(u64::from(batch)+2)*width).to_string();
+        let mut writer=Writer::create(&root,c.clone()).unwrap();
+        let partial=root.join("obs-test/spark-0.h5.partial");
+        for i in 0..batch+1 {
+            let mut r=row(&c);r.start=3416+u64::from(i)*width;r.end=r.start+width;r.dump_index=u64::from(i);
+            writer.append(&r).unwrap();
+            let verified=xengine_output::observation::review_committed(&partial).unwrap();
+            assert_eq!(verified["committed_rows"],((i+1)/batch)*batch);
+            assert_eq!(verified["complete"],false);
+        }
+        // Normal stop persists the final short batch without changing dump size.
+        let path=writer.seal("stopped").unwrap();let verified=review(&path).unwrap();
+        assert_eq!(verified["rows"],batch+1);assert_eq!(verified["complete"],false);
+        let f=hdf5::File::open(path).unwrap();
+        let starts=f.dataset("time/start_sample0").unwrap().read_raw::<u64>().unwrap();
+        assert!(starts.windows(2).all(|v|v[1]-v[0]==width));
+        drop(f);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn borrowed_live_row_changes_only_the_file_local_index_and_still_reviews() {
+    let root=directory();let mut c=contract(0);
+    c.inputs.truncate(1);c.boards.truncate(1);c.selected_blocks=vec![15];
+    c.assignments=vec![Assignment {node_id:c.node_id.clone(),blocks:vec![15]}];
+    let mut r=row(&c);r.dump_index=9007199254740999;
+    let mut writer=Writer::create(&root,c.clone()).unwrap();
+    assert!(writer.append(&r).is_err());
+    writer.append_reindexed(&r).unwrap();
+    assert_eq!(r.dump_index,9007199254740999);
+    let path=writer.seal("completed").unwrap();assert_eq!(review(&path).unwrap()["rows"],1);
+    let f=hdf5::File::open(path).unwrap();
+    assert_eq!(f.dataset("time/dump_index").unwrap().read_raw::<u64>().unwrap(),vec![0]);
+    assert_eq!(f.dataset("visibility/sum").unwrap().read_raw::<i64>().unwrap(),r.sum);
+    assert_eq!(f.dataset("visibility/valid_count").unwrap().read_raw::<u64>().unwrap(),r.count);
+    assert_eq!(f.dataset("visibility/flags").unwrap().read_raw::<u32>().unwrap(),r.flags);
+    drop(f);std::fs::remove_dir_all(root).unwrap();
 }
