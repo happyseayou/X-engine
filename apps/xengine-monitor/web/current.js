@@ -9,7 +9,7 @@ import {
   angularSeparationDeg, computePerAntennaDelays, sampleTrajectory,
   predictTransitRiseSet, computeUvwData, computeFringePrediction, alignMeasuredFringeSamples
 } from './astro.js';
-import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison } from './obs3d.js';
+import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison, FRINGE_PHASE_LIMIT_DEG } from './obs3d.js';
 
 const $ = id => document.getElementById(id);
 
@@ -91,7 +91,7 @@ let fringeSamples = [];
 let fringeKey = '';
 let fringeAnchorIndex = 0;
 let fringeZoomX = null;
-const fringeZoomY = { signed: null, amp: null };
+const fringeZoomY = { signed: null, amp: null, phase: null };
 let fringeDrag = null;
 let fringeHoverTs = null;
 const obsScene = new Observation3DScene($('obs3dCanvas'), () => { if (tab === 'observation') dirty = true; });
@@ -1824,9 +1824,7 @@ function observationPlot() {
     put('fringeResidualBadge', aligned.alignedSamples.length
       ? `RMS ${aligned.rmsResidualDeg.toFixed(2)}° · Max ${aligned.maxResidualDeg.toFixed(2)}°`
       : 'ΔΦ —');
-    if ($('fringeResetZoom')) {
-      $('fringeResetZoom').hidden = !(fringeZoomX || fringeZoomY.signed || fringeZoomY.amp);
-    }
+    updateFringeZoomUi();
   }
 
   lastObsState = { ctxInfo, sourceDir, delayCenter, uvwData, antennaDelays, sepDeg };
@@ -2873,8 +2871,7 @@ document.addEventListener('keydown', e => {
       if (choices.fengine === 'fastSpectrum' || choices.fengine === 'autos') applyAutoZoomRange(null);
     } else if (tab === 'observation') {
       obsScene.resetView();
-      fringeZoomX = null;
-      fringeZoomY.signed = null; fringeZoomY.amp = null;
+      resetAllFringeZoom();
       document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b.dataset.cam === 'iso'));
     }
     updateZoomButtons();
@@ -3103,7 +3100,7 @@ if ($('uvwCanvas')) {
 // Interactive zoom, pan, re-anchor, clear & hover readout for the 3-panel fringe chart
 function updateFringeZoomUi() {
   if ($('fringeResetZoom')) {
-    $('fringeResetZoom').hidden = !(fringeZoomX || fringeZoomY.signed || fringeZoomY.amp);
+    $('fringeResetZoom').hidden = !(fringeZoomX || Object.values(fringeZoomY).some(Boolean));
   }
 }
 
@@ -3111,6 +3108,7 @@ function resetAllFringeZoom() {
   fringeZoomX = null;
   fringeZoomY.signed = null;
   fringeZoomY.amp = null;
+  fringeZoomY.phase = null;
   fringeDrag = null;
   updateFringeZoomUi();
   dirty = true;
@@ -3131,7 +3129,7 @@ if ($('fringeShowResidual')) {
     $('fringeCanvas').setAttribute('aria-label', show
       ? '实测减去对齐预测的复相关、幅度与相位差值'
       : '理论预期与实测条纹 Re/Im、幅度与相位三联图');
-    fringeZoomY.signed = fringeZoomY.amp = null;
+    fringeZoomY.signed = fringeZoomY.amp = fringeZoomY.phase = null;
     fringeHoverTs = null;
     hideTooltip();
     put('fringeCursor', '—');
@@ -3175,13 +3173,27 @@ if ($('fringeCanvas')) {
   const pxToTs = (x, layout) => layout.xMin + ((x - layout.padL) / Math.max(1, layout.plotW)) * (layout.xMax - layout.xMin);
   const panelAt = (y, layout) => layout.panels.find(p => y >= p.top && y <= p.top + p.height) || layout.panels[0];
 
+  function setFringeYRange(panelId, lo, hi) {
+    const span = hi - lo;
+    if (span <= 1e-9) return;
+    if (panelId === 'phase') {
+      const limit = FRINGE_PHASE_LIMIT_DEG;
+      if (span >= 2 * limit) {
+        fringeZoomY.phase = null;
+        return;
+      }
+      lo = clampV(lo, -limit, limit - span);
+      hi = Math.min(limit, lo + span);
+    }
+    fringeZoomY[panelId] = [lo, hi];
+  }
+
   fc.addEventListener('pointerdown', e => {
     const layout = fc._fringeLayout;
     if (!layout || e.button !== 0) return;
     const { x, y } = coordsOf(e);
     if (x < layout.padL) {
       const panel = panelAt(y, layout);
-      if (panel.id === 'phase') return;
       fringeDrag = { kind: 'y', panelId: panel.id, y0: y, origYRange: [panel.yMin, panel.yMax] };
     } else if (x <= layout.padL + layout.plotW) {
       if (e.shiftKey) fringeDrag = { kind: 'xpan', x0: x, origRange: [layout.xMin, layout.xMax] };
@@ -3210,7 +3222,7 @@ if ($('fringeCanvas')) {
         if (panel) {
           const dy = y - fringeDrag.y0;
           const dv = (dy / Math.max(1, panel.height)) * (fringeDrag.origYRange[1] - fringeDrag.origYRange[0]);
-          fringeZoomY[panel.id] = [fringeDrag.origYRange[0] + dv, fringeDrag.origYRange[1] + dv];
+          setFringeYRange(panel.id, fringeDrag.origYRange[0] + dv, fringeDrag.origYRange[1] + dv);
           updateFringeZoomUi();
           dirty = true;
         }
@@ -3219,11 +3231,10 @@ if ($('fringeCanvas')) {
     }
 
     if (x < layout.padL) {
-      const phasePanel = panelAt(y, layout).id === 'phase';
-      fc.style.cursor = phasePanel ? 'default' : 'ns-resize';
+      fc.style.cursor = 'ns-resize';
       fringeHoverTs = null;
       hideTooltip();
-      put('fringeCursor', phasePanel ? '相位范围 −180° 到 +180°' : '拖动或滚轮调整纵轴范围 · 双击恢复');
+      put('fringeCursor', '滚轮缩放纵轴 · 拖动平移 · 双击恢复');
       return;
     }
     if (x > layout.padL + layout.plotW) {
@@ -3315,12 +3326,10 @@ if ($('fringeCanvas')) {
     const factor = e.deltaY < 0 ? 0.8 : 1.25;
     if (x < layout.padL || e.shiftKey) {
       const panel = panelAt(y, layout);
-      if (panel.id === 'phase') return;
+      const [lo, hi] = fringeZoomY[panel.id] || [panel.yMin, panel.yMax];
       const fracY = clampV((y - panel.top) / Math.max(1, panel.height), 0, 1);
-      const anchorV = panel.yMax - fracY * (panel.yMax - panel.yMin);
-      const nextLo = anchorV - (anchorV - panel.yMin) * factor;
-      const nextHi = anchorV + (panel.yMax - anchorV) * factor;
-      if (nextHi - nextLo > 1e-9) fringeZoomY[panel.id] = [nextLo, nextHi];
+      const anchorV = hi - fracY * (hi - lo);
+      setFringeYRange(panel.id, anchorV - (anchorV - lo) * factor, anchorV + (hi - anchorV) * factor);
     } else {
       const cx = clampV(x, layout.padL, layout.padL + layout.plotW);
       const anchorT = pxToTs(cx, layout);
@@ -3338,7 +3347,6 @@ if ($('fringeCanvas')) {
     const { x, y } = coordsOf(e);
     if (x < layout.padL) {
       const panel = panelAt(y, layout);
-      if (panel.id === 'phase') return;
       fringeZoomY[panel.id] = null;
       updateFringeZoomUi();
       dirty = true;

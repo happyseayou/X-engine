@@ -2,6 +2,8 @@ import { finite, formatCompact, niceTicks, colormapRGBA } from './model.js';
 import { DEG, RAD, dot3, norm3, clamp, wrap180 } from './astro.js';
 import { colors } from './plots.js';
 
+export const FRINGE_PHASE_LIMIT_DEG = 180;
+
 function prepareCanvas(canvas, minW = 240, minH = 180) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.max(minW, canvas.clientWidth || minW);
@@ -983,11 +985,11 @@ export function drawFringeComparison(canvas, data, options = {}) {
   const phaseOf = m => showResidual ? m.residualDeg : m.phaseDeg;
 
   const computePanelRange = panelId => {
-    if (panelId === 'phase') return [-180, 180];
     const custom = options.yRanges?.[panelId];
     if (Array.isArray(custom) && finite(custom[0]) && finite(custom[1]) && custom[1] > custom[0]) {
       return [custom[0], custom[1]];
     }
+    if (panelId === 'phase') return [-FRINGE_PHASE_LIMIT_DEG, FRINGE_PHASE_LIMIT_DEG];
     let lo = Infinity;
     let hi = -Infinity;
     const push = v => {
@@ -1050,19 +1052,22 @@ export function drawFringeComparison(canvas, data, options = {}) {
     }
 
     // Y gridlines + labels
-    const yTicks = phasePanel ? [-180, -90, 0, 90, 180] : niceTicks(yMin, yMax, 4);
+    const fullPhaseRange = phasePanel && yMin === -FRINGE_PHASE_LIMIT_DEG && yMax === FRINGE_PHASE_LIMIT_DEG;
+    const yTicks = fullPhaseRange ? [-180, -90, 0, 90, 180] : niceTicks(yMin, yMax, 4);
+    const tickStep = yTicks[1] - yTicks[0];
+    const phaseDigits = tickStep > 0 ? Math.max(0, Math.ceil(-Math.log10(tickStep))) : 0;
     ctx.font = '10px ui-monospace, monospace';
     ctx.textAlign = 'right';
     for (const yt of yTicks) {
       const py = yToPx(yt);
-      if (!phasePanel && (py < panel.top + 3 || py > panel.top + panel.height - 3)) continue;
+      if (!fullPhaseRange && (py < panel.top + 3 || py > panel.top + panel.height - 3)) continue;
       ctx.strokeStyle = Math.abs(yt) < 1e-9 ? 'rgba(147, 167, 186, 0.34)' : 'rgba(147, 167, 186, 0.12)';
       ctx.beginPath();
       ctx.moveTo(padL, py);
       ctx.lineTo(padL + plotW, py);
       ctx.stroke();
       ctx.fillStyle = '#93a7ba';
-      const label = phasePanel ? `${yt}°` : formatCompact(yt, 3);
+      const label = phasePanel ? `${yt.toFixed(phaseDigits)}°` : formatCompact(yt, 3);
       ctx.fillText(label, padL - 6, Math.min(py + 3, panel.top + panel.height));
     }
 

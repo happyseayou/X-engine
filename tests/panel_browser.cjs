@@ -65,6 +65,34 @@ const phaseRange=()=>page.evaluate(()=>{
   return [yMin,yMax];
 });
 assert.deepEqual(await phaseRange(),[-180,180]);
+const phaseCanvas=page.locator('#fringeCanvas');
+async function zoomFringePhase() {
+  await phaseCanvas.scrollIntoViewIfNeeded();
+  const {x,y,height}=await phaseCanvas.evaluate(canvas=>{
+    const rect=canvas.getBoundingClientRect();
+    const phase=canvas._fringeLayout.panels.find(p=>p.id==='phase');
+    return {x:rect.left+20,y:rect.top+phase.top+phase.height/2,height:phase.height};
+  });
+  await page.mouse.move(x,y);
+  await page.mouse.wheel(0,-120);
+  await page.waitForFunction(()=>{
+    const p=document.querySelector('#fringeCanvas')._fringeLayout.panels.find(p=>p.id==='phase');
+    return p.yMax-p.yMin<360;
+  });
+  const zoomed=await phaseRange();
+  await page.mouse.down();
+  await page.mouse.move(x,y-height/2,{steps:4});
+  await page.mouse.up();
+  await page.waitForFunction(()=>document.querySelector('#fringeCanvas')._fringeLayout.panels.find(p=>p.id==='phase').yMin===-180);
+  const panned=await phaseRange();
+  assert.ok(Math.abs((zoomed[1]-zoomed[0])-(panned[1]-panned[0]))<1e-6);
+  await page.mouse.dblclick(x,y);
+  await page.waitForFunction(()=>{
+    const p=document.querySelector('#fringeCanvas')._fringeLayout.panels.find(p=>p.id==='phase');
+    return p.yMin===-180 && p.yMax===180;
+  });
+}
+await zoomFringePhase();
 const pathAtWrap=await page.evaluate(async()=>{
   const {drawFringeComparison}=await import('/obs3d.js');
   const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
@@ -93,6 +121,7 @@ await page.waitForFunction(()=>{
     && layout.alignedSamples.length && !document.querySelector('#fringeResidualBadge').hidden;
 });
 assert.deepEqual(await phaseRange(),[-180,180]);
+await zoomFringePhase();
 await fringeResidualToggle.uncheck();
 await page.waitForFunction(()=>document.querySelector('#fringeCanvas')._fringeLayout?.showResidual===false
   && document.querySelector('#fringeResidualBadge').hidden);
