@@ -615,6 +615,14 @@ function health(value) {
   lastStatus = performance.now();
   publishIdentity(status);
   const state = status?.state || '—';
+  const labels = { MATCHED: '模型匹配', WAITING: '待首包', STALE: '数据过期', INVALID: '补偿标志异常', FAULT: '接收故障', IDLE: '未接收' };
+  const modelRows = Object.entries(status?.model_status || {}).map(([board, model]) => {
+    const row = document.createElement('div');
+    const actual = model.actual;
+    row.textContent = `板 ${board} · ${labels[model.state] || '未确认'} · X 已批至 ${model.approved?.receiver?.valid_until_sample0 ?? '—'} · F 已加载至 ${model.loaded?.valid_until_sample0 ?? '—'} · 实收段 ${actual?.segment_id ?? '—'} / 修订 ${actual?.revision_id ?? '—'} · flags ${actual?.correction_flags ?? '—'} · ${model.age_ms ?? '—'} ms`;
+    return row;
+  });
+  $('modelStatus').replaceChildren(...(modelRows.length ? modelRows : ['未接收']));
   if (prior && catalog?.observation_id === prior && status?.observation_id && status.observation_id !== prior) {
     catalog = null;
     identity = '';

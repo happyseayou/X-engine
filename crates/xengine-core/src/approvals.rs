@@ -2,7 +2,7 @@
 //! timestamps are evidence, never an implicit grant to execute an unknown model.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use xengine_config::node::{decimal, Contract};
 use xengine_protocol::T510SpecHeader as Header;
 
@@ -189,6 +189,74 @@ pub struct Approval {
     pub segments: Vec<Segment>,
     pub source: Option<Source>,
 }
+
+pub const APPROVAL_PROTOCOL: &str = "delta.v1";
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalTail {
+    pub receiver: Segment,
+    pub source: Option<SourceInterval>,
+}
+
+pub fn approval_tails(approvals: &[Approval]) -> Result<BTreeMap<u16, ApprovalTail>> {
+    approvals.iter().map(|a| {
+        Ok((a.board_id, ApprovalTail {
+            receiver: a.segments.last().context("receiver approval tail missing")?.clone(),
+            source: a.source.as_ref().and_then(|s| s.intervals.last()).cloned(),
+        }))
+    }).collect()
+}
+
+pub fn append_delta(
+    contract: &Contract,
+    current: &[Approval],
+    previous: &BTreeMap<u16, ApprovalTail>,
+    additions: Vec<Approval>,
+    source_batch: bool,
+    closed_common: u64,
+) -> Result<Vec<Approval>> {
+    ensure!(*previous == approval_tails(current)?, "approval tail changed");
+    ensure!(additions.len() == current.len(), "one delta per board required");
+    let mut staged = current.to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    for mut new in additions {
+        ensure!(seen.insert(new.board_id), "duplicate board in approval delta");
+        let old = staged.iter_mut().find(|a| a.board_id == new.board_id)
+            .context("unknown approval board")?;
+        let board = contract.boards.iter().find(|b| b.board_id == new.board_id)
+            .context("unknown contract board")?;
+        let local_closed = u64::try_from(
+            i128::from(closed_common) - i128::from(decimal(&board.common_anchor_sample0)?)
+                + i128::from(decimal(&board.local_anchor_sample0)?),
+        ).unwrap_or(0);
+        // Keep the last segment as an identity/continuity fence even when it
+        // has already crossed the closed-data watermark.
+        let drop = old.segments.partition_point(|s| {
+            decimal(&s.valid_until_sample0).is_ok_and(|end| end <= local_closed)
+        }).min(old.segments.len() - 1);
+        old.segments.drain(..drop);
+        ensure!(new.segments.len() == if source_batch { 0 } else { 16 },
+            "receiver delta must carry exactly the new batch");
+        new.segments.splice(..0, old.segments.iter().cloned());
+        match (&mut old.source, &mut new.source) {
+            (Some(prior), Some(next)) => {
+                ensure!(next.intervals.len() == if source_batch { 16 } else { 0 },
+                    "source delta must carry exactly the new batch");
+                let drop = prior.intervals.partition_point(|s| {
+                    decimal(&s.valid_until_sample0).is_ok_and(|end| end <= local_closed)
+                }).min(prior.intervals.len() - 1);
+                prior.intervals.drain(..drop);
+                next.intervals.splice(..0, prior.intervals.iter().cloned());
+            }
+            (None, None) => ensure!(!source_batch, "source delta requires source identity"),
+            _ => anyhow::bail!("approval source binding changed"),
+        }
+        old.extend(new, contract)?;
+    }
+    Ok(staged)
+}
+
 impl Approval {
     pub fn validate(&self, c: &Contract) -> Result<()> {
         ensure!(

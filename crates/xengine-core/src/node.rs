@@ -276,6 +276,17 @@ impl Assembler {
         self.packet_approvals = Some(packet_approvals);
         Ok(())
     }
+    pub fn closed_before(&self) -> u64 {
+        self.closed_before
+    }
+    pub fn install_approvals(
+        &mut self,
+        approvals: Vec<crate::approvals::Approval>,
+        packet_approvals: crate::approvals::PacketApprovals,
+    ) {
+        self.semantic = Some(approvals);
+        self.packet_approvals = Some(packet_approvals);
+    }
     pub fn push_routed(
         &mut self,
         datagram: &[u8],

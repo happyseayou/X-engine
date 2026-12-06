@@ -44,6 +44,21 @@ pub(super) fn sequence(frame: &Value, selection: &Selection) -> String {
     )
 }
 
+fn model_status(source: &Value) -> Value {
+    let Some(boards) = source.as_object() else {
+        return Value::Null;
+    };
+    Value::Object(boards.iter().map(|(board, m)| {
+        let actual = m.get("actual").filter(|a| a.is_object()).map(|a| json!({
+            "segment_id":a["segment_id"], "revision_id":a["revision_id"],
+            "correction_flags":a["correction_flags"]
+        }));
+        (board.clone(), json!({"state":m["state"],"age_ms":m["age_ms"],"actual":actual,
+            "approved":{"receiver":{"valid_until_sample0":m["approved"]["receiver"]["valid_until_sample0"]}},
+            "loaded":{"valid_until_sample0":m["loaded"]["valid_until_sample0"]}}))
+    }).collect())
+}
+
 pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> String {
     let source = state.status.read();
     let mut backend = json!({});
@@ -66,6 +81,10 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
         if let Some(value) = source.get(key) {
             backend[key] = value.clone();
         }
+    }
+    let models = model_status(&source["model_status"]);
+    if models.as_object().is_some_and(|boards| !boards.is_empty()) {
+        backend["model_status"] = models.clone();
     }
     for (section, keys) in [
         (
@@ -114,13 +133,42 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
     })
     .to_string();
     if low(selection) && payload.len() > LOW_STATUS_BYTES {
-        return json!({"type":"status","backend":{
+        let mut compact = json!({"type":"status","backend":{
             "state":source["state"], "valid_data":source["valid_data"],
             "receive_integrity":backend["receive_integrity"]
-        }})
-        .to_string();
+        }});
+        if !models.is_null() {
+            compact["backend"]["model_status"] = models;
+            let projected = compact.to_string();
+            if projected.len() <= LOW_STATUS_BYTES {
+                return projected;
+            }
+            compact["backend"].as_object_mut().unwrap().remove("model_status");
+        }
+        return compact.to_string();
     }
     payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compensation_projection_preserves_both_boards_and_decimal_strings() {
+        let board = json!({"state":"MATCHED","age_ms":100,"approved":{"receiver":{
+            "valid_until_sample0":"11575233611185051265","segment_id":"104"}},
+            "loaded":{"valid_until_sample0":"11575233611185051200","batch_id":"batch"},
+            "actual":{"sample0":"11575233611185051180","segment_id":"78","revision_id":"1","correction_flags":1}});
+        let models = model_status(&json!({"1":board,"130":board}));
+        for id in ["1", "130"] {
+            assert_eq!(models[id]["state"], "MATCHED");
+            assert_eq!(models[id]["approved"]["receiver"]["valid_until_sample0"], "11575233611185051265");
+            assert_eq!(models[id]["loaded"]["valid_until_sample0"], "11575233611185051200");
+            assert_eq!(models[id]["actual"], json!({"segment_id":"78","revision_id":"1","correction_flags":1}));
+        }
+        assert!(models.to_string().len() < LOW_STATUS_BYTES / 2);
+    }
 }
 
 fn model_key(runs: &[Value]) -> String {

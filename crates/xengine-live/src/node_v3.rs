@@ -127,6 +127,8 @@ struct Ownership {
 #[derive(Clone, Serialize, Deserialize)]
 struct IntegrationChange { at:u64, spectra:u64, revision:u64 }
 struct View {
+    model_tails: BTreeMap<u16, approvals::ApprovalTail>,
+    loaded_models: BTreeMap<u16, Value>,
     processed:u64,
     window_start:u64,
     window_end:u64,
@@ -169,6 +171,8 @@ struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            model_tails: BTreeMap::new(),
+            loaded_models: BTreeMap::new(),
             processed:0, window_start:0,window_end:0,integration_spectra:0,integration_revision:0,pending_integration:None,record_start:None,record_end:None,
             display: None,
             state: "IDLE".into(),
@@ -204,6 +208,43 @@ impl Default for View {
     }
 }
 impl View {
+    fn model_status(&self, c: Option<&Contract>) -> Value {
+        let age = self.last.elapsed().as_millis() as u64;
+        let mut boards = serde_json::Map::new();
+        if let Some(c) = c {
+            let row = self.product.as_ref();
+            for (index, board) in c.boards.iter().enumerate() {
+                let latest = row.and_then(|r| r.provenance["valid_runs"].as_array())
+                    .and_then(|runs| runs.iter().filter(|run| !run["contexts"][index].is_null())
+                        .max_by_key(|run| run["first_sample0"].as_str()
+                            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)));
+                let actual = latest.map(|run| {
+                    let context = &run["contexts"][index];
+                    let string = |key: &str| context[key].as_u64().map(|v| v.to_string());
+                    json!({"sample0":run["first_sample0"],"segment_id":string("correction_id"),
+                        "revision_id":string("model_tag"),"reference_sample0":string("model_reference_sample0"),
+                        "valid_until_sample0":string("model_valid_until_sample0"),
+                        "correction_flags":run["packet_correction_flags"][index]})
+                });
+                let budget = row.map(|r| ((r.end-r.start) / 320_000).saturating_mul(2) + 1000)
+                    .unwrap_or(0).max(3000);
+                let state = match (self.state.as_str(), &actual) {
+                    ("FAULT", _) => "FAULT",
+                    ("IDLE", _) => "IDLE",
+                    (_, None) => "WAITING",
+                    (_, Some(_)) if age > budget => "STALE",
+                    (_, Some(v)) if v["correction_flags"] == xengine_protocol::CORRECTION_VALID
+                        && v["segment_id"].as_str().is_some_and(|id| id != "0") => "MATCHED",
+                    _ => "INVALID",
+                };
+                boards.insert(board.board_id.to_string(), json!({"state":state,"actual":actual,
+                    "age_ms":actual.as_ref().map(|_| age),"approved":self.model_tails.get(&board.board_id),
+                    "loaded":self.loaded_models.get(&board.board_id)}));
+            }
+        }
+        json!(boards)
+    }
+
     fn kernel_statistics(&mut self,drops:u64,freezes:u64,science_seen:bool)->Result<()> {
         self.kernel_drops+=drops;self.kernel_freezes+=freezes;
         if !science_seen {
@@ -221,7 +262,7 @@ struct Engine {
     owner: Mutex<Ownership>,
     view: Arc<Mutex<View>>,
     pipeline: Mutex<Option<Pipeline>>,
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 struct Pipeline {
     stop: Arc<AtomicBool>,
@@ -286,13 +327,13 @@ impl Engine {
             owner: Mutex::new(owner),
             view: Arc::new(Mutex::new(view)),
             pipeline: Mutex::new(None),
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
         }))
     }
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -334,12 +375,17 @@ impl Engine {
             &json!({"operation_id":id,"state":"PENDING","request_sha256":hash,"operation":op,"result":null}),
         )?;
         let result = self.action(op, &body);
-        let value = match result {
+        let mut value = match result {
             Ok(v) => json!({"operation_id":id,"state":"DONE","request_sha256":hash,"result":v}),
             Err(e) => {
                 json!({"operation_id":id,"state":if format!("{e:#}").contains("unknown"){"UNKNOWN"}else{"FAILED"},"request_sha256":hash,"result":{"error":format!("{e:#}")}})
             }
         };
+        if op == "approve" && body["approval_protocol"] == approvals::APPROVAL_PROTOCOL
+            && value["state"] == "DONE"
+        {
+            value["request"] = body;
+        }
         durable(&path, &value)?;
         Ok(value)
     }
@@ -429,7 +475,7 @@ impl Engine {
             .as_ref()
             .context("receiver is not running")?
             .command(op, b.clone())?;
-        if op == "approve" {
+        if op == "approve" && b["approval_protocol"] != approvals::APPROVAL_PROTOCOL {
             let mut o = self.owner.lock();
             o.approvals = serde_json::from_value(b["approvals"].clone())?;
             durable(&self.config.data_root.join("managed-v3-state.json"), &*o)?;
@@ -1167,6 +1213,36 @@ struct WorkerChannels {
     rx_stop: Arc<AtomicBool>,
     mapped: Option<mapped::DataPlane>,
 }
+
+fn loaded_models(body: &Value, contract: &Contract, approved: &[Approval]) -> Result<BTreeMap<u16, Value>> {
+    let evidence = &body["evidence"];
+    let batch = &evidence["model_batch"];
+    ensure!(evidence["model_transaction_complete"] == true
+        && matches!(batch["state"].as_str(), Some("LOADED" | "PARTIAL_LOADED")),
+        "unconfirmed model load evidence");
+    if evidence["kind"] == "source" {
+        ensure!(evidence["session_id"] == contract.science["source_session_id"]
+            && evidence["session_id"].is_string(), "source load evidence session differs");
+        return Ok(BTreeMap::new());
+    }
+    ensure!(evidence["kind"] == "receiver" && evidence["session_id"] == body["observation_id"],
+        "model load evidence observation differs");
+    let mut loaded = BTreeMap::new();
+    for a in approved {
+        let receipt = &batch["hardware_receipt"][a.board_id.to_string()];
+        if receipt["state"] == "SKIPPED_MISSING_BOARD" {
+            continue;
+        }
+        let end = text(receipt, "queued_until_sample0")?;
+        let segment = a.segments.iter().find(|s| s.valid_until_sample0 == end)
+            .context("F loaded tail is not approved")?;
+        ensure!(receipt["session_id"] == a.receive_session_id, "F load receipt session differs");
+        loaded.insert(a.board_id, json!({"segment_id":segment.segment_id,"revision_id":segment.revision_id,
+            "valid_until_sample0":end,"batch_id":batch["id"]}));
+    }
+    Ok(loaded)
+}
+
 fn worker<F>(
     config: Config,
     mut c: Contract,
@@ -1187,6 +1263,14 @@ where
     } = channels;
     let mut probe = Probe::new(&c);
     let mut packet_approvals = approvals::PacketApprovals::new(&c, &approved)?;
+    {
+        let mut v = view.lock();
+        v.model_tails = approvals::approval_tails(&approved)?;
+        if c.science["initial_evidence"]["stage"] == "diagnostic_bootstrap_loaded" {
+            v.loaded_models = v.model_tails.iter().map(|(&board, tail)|
+                (board, serde_json::to_value(&tail.receiver).unwrap())).collect();
+        }
+    }
     let mut assembler: Option<Assembler> = None;
     let mut live: Option<Recorder> = None;
     let mut record: Option<WriteHandle> = None;
@@ -1226,8 +1310,68 @@ where
             let result = (|| -> Result<Value> {
                 match cmd.op.as_str() {
                     "approve" => {
+                        let delta = c.science["approval_protocol"] == approvals::APPROVAL_PROTOCOL;
+                        ensure!(!delta || cmd.body["approval_protocol"] == approvals::APPROVAL_PROTOCOL,
+                            "negotiated model approval protocol required");
+                        if delta && cmd.body["evidence"]["stage"] == "loaded" {
+                            let loaded = loaded_models(&cmd.body, &c, &approved)?;
+                            let mut v = view.lock();
+                            for (board, value) in &loaded {
+                                if let Some(prior) = v.loaded_models.get(board) {
+                                    ensure!(u64str(prior, "valid_until_sample0")? <=
+                                        u64str(value, "valid_until_sample0")?, "F load evidence moved backwards");
+                                }
+                            }
+                            if let Some(w) = &record {
+                                w.event(json!({"type":"model_loaded","evidence":cmd.body["evidence"]}))?;
+                            }
+                            v.loaded_models.extend(loaded);
+                            return Ok(json!({"loaded":true}));
+                        }
                         let next: Vec<Approval> =
                             serde_json::from_value(cmd.body["approvals"].clone())?;
+                        if delta {
+                            ensure!(cmd.body["evidence"]["stage"] == "approved_before_hardware",
+                                "model approval stage invalid");
+                            let source = match text(&cmd.body["evidence"], "kind")? {
+                                "receiver" => false,
+                                "source" => true,
+                                _ => bail!("model approval kind invalid"),
+                            };
+                            let expected_session = if source {
+                                &c.science["source_session_id"]
+                            } else {
+                                &cmd.body["observation_id"]
+                            };
+                            ensure!(expected_session.is_string()
+                                && cmd.body["evidence"]["session_id"] == *expected_session,
+                                "approval evidence session differs");
+                            let previous = serde_json::from_value(cmd.body["previous"].clone())?;
+                            let closed = if mapped.is_some() {
+                                view.lock().processed
+                            } else {
+                                assembler.as_ref().map(Assembler::closed_before).unwrap_or(0)
+                            };
+                            let staged = approvals::append_delta(&c, &approved, &previous, next,
+                                source, closed)?;
+                            let index = approvals::PacketApprovals::new(&c, &staged)?;
+                            let tails = approvals::approval_tails(&staged)?;
+                            if let Some(w) = &record {
+                                w.event(json!({"type":"approval_delta","approvals":cmd.body["approvals"],
+                                    "previous":cmd.body["previous"],"evidence":cmd.body["evidence"]}))?;
+                            }
+                            if let Some(a) = &mut assembler {
+                                a.install_approvals(staged.clone(), index.clone());
+                            }
+                            approved = staged;
+                            packet_approvals = index;
+                            if let Some(m) = &mut mapped { m.update_approvals(&packet_approvals); }
+                            let mut v = view.lock();
+                            if let Some(d) = &v.display { d.approve(packet_approvals.clone()); }
+                            let result = json!({"approved":true,"tails":tails});
+                            v.model_tails = tails;
+                            return Ok(result);
+                        }
                         approvals::validate_all(&c, &next)?;
                         let mut staged = approved.clone();
                         for a in &next {
@@ -1604,9 +1748,12 @@ async fn action(
     UrlPath(op): UrlPath<String>,
     Json(body): Json<Value>,
 ) -> Reply {
-    let _gate = e.gate.lock().await;
+    let gate = e.gate.clone().lock_owned().await;
     let engine = e.clone();
-    tokio::task::spawn_blocking(move || engine.execute(&op, body))
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        engine.execute(&op, body)
+    })
         .await
         .map_err(err)?
         .map(Json)
@@ -1663,7 +1810,7 @@ async fn live(State(e): State<Arc<Engine>>, Query(q): Query<BTreeMap<String, Str
     let owned = c.bins();
     let values=bins.iter().map(|b|{let bi=owned.iter().position(|x|x==b).context("bin not owned by this node")?;let k=bi*pairs.len()+pair;let count=r.count[k];let sign=if reference>target{-1.}else{1.};let mean=if count>0{Some([r.sum[2*k]as f64/count as f64,sign*r.sum[2*k+1]as f64/count as f64])}else{None};Ok(json!({"raw_bin_index":b,"sum":[r.sum[2*k].to_string(),(r.sum[2*k+1]as i128*if reference>target{-1}else{1}).to_string()],"valid_count":count.to_string(),"flags":r.flags[k],"mean":mean}))}).collect::<Result<Vec<_>>>().map_err(err)?;
     Ok(Json(
-        json!({"schema":"xengine.node-live.v1","node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":r.provenance["integration_spectra"],"integration_revision":r.provenance["integration_revision"],"start_sample0":r.start.to_string(),"end_sample0":r.end.to_string(),"reference":reference,"target":target,"products":values,"age_ms":v.last.elapsed().as_millis() as u64}),
+        json!({"schema":"xengine.node-live.v1","node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":r.provenance["integration_spectra"],"integration_revision":r.provenance["integration_revision"],"start_sample0":r.start.to_string(),"end_sample0":r.end.to_string(),"model_status":v.model_status(Some(c)),"reference":reference,"target":target,"products":values,"age_ms":v.last.elapsed().as_millis() as u64}),
     ))
 }
 fn router(e: Arc<Engine>) -> Router {
@@ -1822,6 +1969,39 @@ mod tests {
         node::correlate_exact,
     };
     use xengine_protocol::IndependentIdentity;
+
+    #[test]
+    fn incremental_approval_crosses_the_old_limit_and_retains_late_segments() {
+        let (c, mut active) = fixture(2, 1, 0, false);
+        let segment = |i: u64| Segment {
+            revision_id: "1".into(),
+            segment_id: (i + 1).to_string(),
+            reference_sample0: (i * 640_000_000).to_string(),
+            valid_until_sample0: ((i + 1) * 640_000_000).to_string(),
+        };
+        for board in &mut active {
+            board.segments = (0..16_384).map(segment).collect();
+        }
+        let previous = approvals::approval_tails(&active).unwrap();
+        let additions = active.iter().map(|board| {
+            let mut delta = board.clone();
+            delta.segments = (16_384..16_400).map(segment).collect();
+            delta.source.as_mut().unwrap().intervals.clear();
+            delta
+        }).collect::<Vec<_>>();
+        let closed = 16_382 * 640_000_000 + 4096;
+        let next = approvals::append_delta(&c, &active, &previous, additions.clone(), false, closed).unwrap();
+        for board in &next {
+            assert_eq!(board.segments.first(), Some(&segment(16_382)));
+            assert_eq!(board.segments.last(), Some(&segment(16_399)));
+            assert_eq!(board.segments.len(), 18);
+        }
+        assert!(approvals::PacketApprovals::new(&c, &next).is_ok());
+        assert!(approvals::append_delta(&c, &next, &previous, additions.clone(), false, closed).is_err());
+        let mut gap = additions;
+        gap[1].segments[0].reference_sample0 = segment(16_384).valid_until_sample0;
+        assert!(approvals::append_delta(&c, &active, &previous, gap, false, closed).is_err());
+    }
     #[test]
     fn future_grid_binding_keeps_a_bounded_deadline_without_relabelling_the_origin() {
         let now=Instant::now();let origin=10*320_000_000;
@@ -2852,6 +3032,7 @@ mod tests {
         assert_eq!(status["running"], false);
         for path in [
             "/api/managed/prepare",
+            "/api/managed/v3/stop",
             "/api/observation/start",
             "/api/fengine/correction",
         ] {
@@ -2868,7 +3049,7 @@ mod tests {
         }
         let body = json!({"observation_id":"no-owner","owner_generation":"1","operation_id":"op-invalid-stop"});
         let first: Value = client
-            .post(format!("{url}/api/managed/v3/stop"))
+            .post(format!("{url}/api/managed/v4/stop"))
             .json(&body)
             .send()
             .await
@@ -2878,7 +3059,7 @@ mod tests {
             .unwrap();
         assert_eq!(first["state"], "FAILED");
         let second: Value = client
-            .post(format!("{url}/api/managed/v3/stop"))
+            .post(format!("{url}/api/managed/v4/stop"))
             .json(&body)
             .send()
             .await
@@ -2888,7 +3069,7 @@ mod tests {
             .unwrap();
         assert_eq!(first, second);
         let receipt: Value = client
-            .get(format!("{url}/api/managed/v3/operations/op-invalid-stop"))
+            .get(format!("{url}/api/managed/v4/operations/op-invalid-stop"))
             .send()
             .await
             .unwrap()
