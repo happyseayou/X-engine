@@ -1,0 +1,65 @@
+{
+  "schema": "xengine.visibility.v1",
+  "revision": 1,
+  "processors": {
+    "xengine": {
+      "control_default": "127.0.0.1:50053",
+      "control_api": "/api/managed/v4",
+      "capabilities": "GET /api/managed/v4/capabilities",
+      "status": "GET /api/managed/v4/outputs",
+      "receipts": "GET /api/managed/v4/operations/{operation_id}",
+      "port": {"name": "vis_out", "direction": "output", "data_type": "xengine.visibility.v1", "transport": "udp", "multiple": true},
+      "write_actions": ["outputs/prepare", "outputs/start", "outputs/stop"]
+    },
+    "mswriter": {
+      "control_default": "127.0.0.1:50073",
+      "control_api": "/api/mswriter/v1",
+      "capabilities": "GET /api/mswriter/v1/capabilities",
+      "status": "GET /api/mswriter/v1/status",
+      "receipts": "GET /api/mswriter/v1/operations/{operation_id}",
+      "port": {"name": "vis_in", "direction": "input", "data_type": "xengine.visibility.v1", "transport": "udp", "multiple": false},
+      "write_actions": ["prepare", "record/start", "record/stop"],
+      "formats": ["ms", "hdf5", "both"],
+      "optional_direct_monitor_path": "/api/status"
+    }
+  },
+  "envelope": {
+    "required": ["operation_id", "stream_id", "owner_id", "owner_generation", "observation_id", "receiver_session_id", "recording_id", "manifest_sha256"],
+    "x_prepare_computes_manifest_sha256": true,
+    "uint64_control_fields": "decimal_string",
+    "recording_and_operation_and_stream_id": "canonical_non_nil_uuid",
+    "manifest_digest": "SHA-256 of the compact serde_json Value representation, sorted object keys"
+  },
+  "transport": {
+    "magic_ascii": "XV01",
+    "byte_order": "little",
+    "default_fragment_bytes": 8192,
+    "fragment_bytes_range": [512, 8192],
+    "max_message_bytes": 134217728,
+    "max_metadata_bytes": 8388608,
+    "reorder_messages": 16,
+    "reassembly_bytes": 268435456,
+    "max_outlets_per_x": 4,
+    "header_bytes": 104,
+    "header": [
+      {"offset": 0, "bytes": 4, "field": "magic"},
+      {"offset": 4, "bytes": 1, "field": "kind"},
+      {"offset": 5, "bytes": 3, "field": "reserved_zero"},
+      {"offset": 8, "bytes": 16, "field": "stream_uuid"},
+      {"offset": 24, "bytes": 32, "field": "manifest_sha256_binary"},
+      {"offset": 56, "bytes": 8, "field": "message_sequence"},
+      {"offset": 64, "bytes": 4, "field": "message_bytes"},
+      {"offset": 68, "bytes": 4, "field": "fragment_index"},
+      {"offset": 72, "bytes": 32, "field": "whole_message_sha256_binary"}
+    ],
+    "row_kind": 1,
+    "event_kind": 2,
+    "end_kind": 3,
+    "heartbeat_kind": 4,
+    "row_body": ["start_sample0:u64", "end_sample0:u64", "x_dump_index:u64", "provenance_size:u32", "sum:i64[C,B,2]", "count:u64[C,B]", "flags:u32[C,B]", "provenance:json_utf8"],
+    "end_body": ["next_sample0:decimal_string", "rows:decimal_string", "reason:completed|stopped|receiver_stopped|receiver_fault"],
+    "heartbeat": "500 ms when idle; zero body, zero index, zero message digest; sequence is the sender frontier",
+    "loss_policy": "bounded reorder; incomplete or conflicting recording stays partial; X and healthy outlets continue",
+    "retransmission": false
+  }
+}

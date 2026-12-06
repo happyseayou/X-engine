@@ -1,0 +1,23 @@
+[package]
+name = "mswriter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+hex.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+xengine-config = { path = "../../crates/xengine-config" }
+xengine-output = { path = "../../crates/xengine-output" }
+
+[dev-dependencies]
+hdf5.workspace = true

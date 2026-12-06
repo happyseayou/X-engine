@@ -8,12 +8,11 @@ systemd管理`xengine.service`；X不写F硬件，只读面板不提供启停或
 - 1..256 个已映射输入，保存上三角 `Xi * conj(Xj)`，含自相关。
 - 每板16个SPEC输出始终开启；Hub选择1..16个频率块，按任意UDP端口分配。
 - 先审批语义身份，再PROBING实际谱格，最后由Hub显式绑定共同时间栅格。
-- 连续100ms整数计算同时服务live与录制；每次录制、每节点只有一个自包含
-  `xengine.node-observation.v1` HDF5，可选100/500/1000ms积分。
-- 缺板只使有关基线无效，健康基线继续当前录制并判整场FAIL；进程/GPU/写盘
-  故障交由Hub整体停止。真实多板时间资格未具备时禁止启动。
+- X 用整数谱数积分并发布 `vis_out`。独立 `mswriter` 按节点封存 MS、原生 HDF5 或两者。
+- 缺板会标记受影响的基线。出口和写盘故障记入对应录制，健康出口可继续。
+- 录制调用及离线验收见 [独立 mswriter](docs/mswriter.md)。
 
-独立只读可视化：[实时信号监视](docs/realtime-monitor.md)（30 Hz 目标绘图；F 短窗抽样，X 保持 100 ms 积分）。
+独立只读可视化：[实时信号监视](docs/realtime-monitor.md)（30 Hz 目标绘图，F 短窗抽样，X 按观测积分谱数输出）。
 
 详细接口：[managed v3](docs/managed-v3.md)；文件定义：
 [节点科学输出](docs/node-output-contract.md)。规范组件注册表由Center-HUB维护，

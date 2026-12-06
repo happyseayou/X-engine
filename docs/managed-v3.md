@@ -1,5 +1,10 @@
 # Integer-spectrum candidate (managed v4)
 
+The current recording entry point is the independent [mswriter Processor](mswriter.md).
+This document describes the earlier node-local recording flow. Current receiver and
+integration writes use managed v4. Consult `GET /api/managed/v4/capabilities` for the current outlet contract.
+
+
 The new candidate uses `integration_spectra` as a decimal string (1..4294967295), default 8192. This is an exact IQ16/int64 bound, not a preferred-length list. The spectrum stride remains 4096 raw ticks at 320 MS/s and 8192 at 160 MS/s; the shared raw clock remains 320 MHz. Default duration is 104.8576 ms at 320 MS/s.
 
 The managed API is `/api/managed/v4`. POST `integration` schedules an owner-fenced, idempotent change with `integration_spectra`, optional `expected_integration_revision` and optional `effective_frame`. Default scheduling selects the next complete window beyond queued GPU work. The receipt states the exact effective sample0; `status` distinguishes pending and applied revisions. IQ descriptors have no frozen integration grid. GPU segmentation assigns them to windows during serialized consumption. Short windows share a kernel launch; long windows retain device sums across batches.

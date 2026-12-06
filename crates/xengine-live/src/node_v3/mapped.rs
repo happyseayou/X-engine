@@ -560,10 +560,7 @@ impl DataPlane {
                     v.missing_boards.insert(b.board_id);
                 }
             }
-            if v.writer_active && !v.missing_boards.is_empty() {
-                v.recording["acquisition_result"] = json!("FAIL");
-                v.recording["missing_boards"] = json!(v.missing_boards);
-            }
+
         }
         Ok(())
     }
@@ -670,7 +667,6 @@ impl DataPlane {
         probe: &mut Probe,
         bound: bool,
         live: &mut Option<Recorder>,
-        record: &Option<WriteHandle>,
         view: &Arc<Mutex<View>>,
         draining: bool,
     ) -> Result<bool> {
@@ -693,7 +689,7 @@ impl DataPlane {
                 for (r,end) in self.rings.iter().zip(job.release_through) {r.ring.release_through(end)?;}
                 return Ok(true);
             }
-            return self.consume(c,job.batch,&job.starts,&job.release_through,live,record,view,job.group);
+            return self.consume(c,job.batch,&job.starts,&job.release_through,live,view,job.group);
         }
         let origin = decimal(&c.start_sample0)?;
         let missing = view.lock().missing_boards.clone();
@@ -772,10 +768,10 @@ impl DataPlane {
         }
         let starts=self.rings.iter().map(|r|r.ring.consumer.load(Ordering::Acquire)).collect::<Vec<_>>();
         let release=self.rings.iter().zip(&batch.consumed).map(|(r,n)|r.ring.consumer.load(Ordering::Acquire)+*n as u64).collect::<Vec<_>>();
-        self.consume(c,batch,&starts,&release,live,record,view,None)
+        self.consume(c,batch,&starts,&release,live,view,None)
     }
     fn consume(&mut self,c:&Contract,batch:Batch,starts:&[u64],release:&[u64],
-        live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>,
+        live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,
         group:Option<prepared::Group>) -> Result<bool> {
         let first=batch.first;
         if live.is_none() {
@@ -863,7 +859,7 @@ impl DataPlane {
             view.lock().compute["raw_iq_oracle"] = json!({"status":"PASS","frames":check,"channels_per_block":3,"scalar_comparisons":compared,"mismatches":0,"data_origin":c.data_origin,"scope":"received_SPEC_payload_integer_comparison"});
         }
         if c.integration_spectra.is_some() {
-            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,record,view);
+            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,view);
         }
         // SPSC consumers advance only after CUDA has synchronously finished.
         let began = Instant::now();
@@ -910,20 +906,23 @@ impl DataPlane {
             live.as_mut().unwrap().advance_mapped(self.next.unwrap())?;
             self.accumulating = false;
         }
-        products(live, record, view)?;
+        products(live, view)?;
         self.timings_ns[3] += began.elapsed().as_nanos() as u64;
         Ok(true)
     }
-    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>)->Result<bool> {
+    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,view:&Arc<Mutex<View>>)->Result<bool> {
         let l=live.as_ref().context("live window")?;
         let mut n=l.integration_spectra()?.context("integer-spectrum window")?;
         let finish=batch.first+batch.spectra as u64*self.stride;
-        let (pending,record_start,record_end,mut revision)={let v=view.lock();(v.pending_integration.clone(),v.record_start,v.record_end,v.integration_revision)};
+        let (pending, cuts, mut revision) = {
+            let v = view.lock();
+            (v.pending_integration.clone(), v.outputs.boundaries().chain(v.phases.boundaries()).collect::<Vec<_>>(), v.integration_revision)
+        };
         let mut boundary=l.mapped_interval_end();let mut cursor=batch.first;
         let mut plan=Vec::new();let mut descriptors=Vec::new();
         while cursor<finish {
             if let Some(p)=pending.as_ref().filter(|p|p.at==cursor){n=p.spectra;revision=p.revision;boundary=cursor.checked_add(n*self.stride).context("window time overflow")?;}
-            let forced=[pending.as_ref().map(|p|p.at),record_start,record_end].into_iter().flatten().filter(|t|*t>cursor).min();
+            let forced = cuts.iter().copied().chain(pending.as_ref().map(|p| p.at)).filter(|&t| t > cursor).min();
             let end=finish.min(boundary).min(forced.unwrap_or(u64::MAX));
             let closed=end==boundary || Some(end)==forced;
             let reason=if end<boundary && closed {if pending.as_ref().is_some_and(|p|p.at==end){"reconfigured"}else{"stopped"}}else{"complete"};
@@ -954,7 +953,7 @@ impl DataPlane {
                 live.as_mut().unwrap().set_mapped_products(sum,count)?;
                 live.as_mut().unwrap().advance_mapped(end)?;
                 self.accumulating=false;
-                products(live,record,view)?;
+                products(live,view)?;
             }
         }
         for (r,end) in self.rings.iter().zip(release) {r.ring.release_through(*end)?;}
@@ -963,13 +962,13 @@ impl DataPlane {
         let mut v=view.lock();v.packets+=batch.consumed.iter().sum::<usize>() as u64;v.last=Instant::now();v.processed=finish;v.window_start=live.as_ref().unwrap().interval_start();v.window_end=live.as_ref().unwrap().mapped_interval_end();
         Ok(true)
     }
-    pub fn seal_partial(&mut self,live:&mut Option<Recorder>,record:&Option<WriteHandle>,view:&Arc<Mutex<View>>,reason:&str)->Result<()> {
+    pub fn seal_partial(&mut self,live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,reason:&str)->Result<()> {
         let end=self.next.unwrap_or(0);
         if let Some(l)=live.as_mut() {if self.accumulating && end>l.interval_start(){
             l.cut_at(end,reason)?;let (sum,count)=self.gpu.window_products(usize::MAX)?;
             l.set_mapped_products(sum,count)?;l.advance_mapped(end)?;self.accumulating=false;
         }}
-        products(live,record,view)?;if let Some(l)=live.as_ref(){let mut v=view.lock();v.window_start=l.interval_start();v.window_end=l.mapped_interval_end();}Ok(())
+        products(live,view)?;if let Some(l)=live.as_ref(){let mut v=view.lock();v.window_start=l.interval_start();v.window_end=l.mapped_interval_end();}Ok(())
     }
 
 }

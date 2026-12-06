@@ -43,7 +43,7 @@ fn streaming_missing_data_matches_masked_cpu_reference() {
     data.configure_streaming(&Config {prepare_cpu:Some(prepare_cpu),gpu_cpu:cpu,gpu_batch:4096,..Config::default()});
     let view=Arc::new(Mutex::new(View::default()));view.lock().state="RECEIVING".into();
     let mut live=None;let mut probe=Probe::new(&c);let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
-    while data.poll(&c,&approved,&mut probe,true,&mut live,&None,&view,true).unwrap() {}
+    while data.poll(&c,&approved,&mut probe,true,&mut live,&view,true).unwrap() {}
     let v=view.lock();assert_eq!(v.rows,1);let row=v.product.as_ref().unwrap();
     assert_eq!((row.start,row.end),(3416,3416+BASE));
     for (pi,[left,right]) in c.pairs().into_iter().enumerate() {
@@ -93,7 +93,7 @@ fn streaming_empty_window_keeps_zero_joint_count_and_missing_flags() {
         let view=Arc::new(Mutex::new(View::default()));view.lock().state="RECEIVING".into();
         let mut probe=Probe::new(&c);let mut live=None;
         let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
-        while data.poll(&c,&approved,&mut probe,true,&mut live,&None,&view,true).unwrap() {}
+        while data.poll(&c,&approved,&mut probe,true,&mut live,&view,true).unwrap() {}
         let v=view.lock();assert_eq!(v.rows,2);
         let row=v.product.as_ref().unwrap();assert_eq!((row.start,row.end),(3416+BASE,3416+2*BASE));
         assert!(row.count.iter().all(|n|*n==0));assert!(row.sum.iter().all(|n|*n==0));
@@ -398,10 +398,17 @@ pub(super) fn full_pipeline_profiles() {
         rc.dump_ms = 100;
         rc.science["archive_commit_ms"]=json!(1000);
         rc.science["approval_constraints"] = json!(a);
-        let record = Some(
-            WriteHandle::start_on_cpu(root.clone(), rc, view.clone(), Some(writer_cpu)).unwrap(),
-        );
-        view.lock().writer_active = true;
+        let (tx, rx) = bounded::<Arc<Row>>(16);
+        view.lock().archive_probe = Some(tx);
+        let archive_root = root.clone();
+        let archive = thread::spawn(move || {
+            affinity::pin_prevalidated(writer_cpu).unwrap();
+            let mut writer = xengine_output::observation::Writer::create(&archive_root, rc).unwrap();
+            for row in rx {
+                writer.append_reindexed(&row).unwrap();
+            }
+            writer.seal("completed").unwrap()
+        });
         // Five seconds, rounded up to one producer burst; includes full drain.
         let spectra = 390656usize;
         let finished=Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -446,7 +453,7 @@ pub(super) fn full_pipeline_profiles() {
             let deadline=Instant::now()+Duration::from_secs(30);
             while finished.load(Ordering::Acquire)<rings.len() {
                 assert!(Instant::now()<deadline,"offline streaming producers/consumer stopped progressing");
-                if !data.poll(&c,&approved,&mut probe,true,&mut live,&record,&view,false).unwrap() {
+                if !data.poll(&c,&approved,&mut probe,true,&mut live,&view,false).unwrap() {
                     thread::sleep(Duration::from_micros(50));
                 }
             }
@@ -456,16 +463,18 @@ pub(super) fn full_pipeline_profiles() {
         });
         while data
             .poll(
-                &c, &approved, &mut probe, true, &mut live, &record, &view, true,
+                &c, &approved, &mut probe, true, &mut live, &view, true,
             )
             .unwrap()
         {}
-        record.unwrap().finish("completed").unwrap();
+        view.lock().archive_probe.take();
+        let path = archive.join().unwrap();
         let elapsed = start.elapsed().as_secs_f64();
+        let recorded = xengine_output::observation::review(&path).unwrap();
         let v = view.lock();
         assert_eq!(v.packets, spectra as u64 * rings.len() as u64);
         assert_eq!(v.rows, 50);
-        assert_eq!(v.recording["acquisition_result"], "PASS");
+        assert_eq!(recorded["acquisition_result"], "PASS");
         assert_eq!(v.compute["raw_iq_oracle"]["status"], "PASS");
         let row = v.product.as_ref().unwrap();
         assert!(row.flags.iter().all(|f| *f == 0));
@@ -482,7 +491,7 @@ pub(super) fn full_pipeline_profiles() {
                 assert_eq!(row.sum[cell * 2 + 1], 0);
             }
         }
-        let report = json!({"scope":"offline_SPEC_decode_reorder_ring_CPU_headers_CUDA_integration_HDF5","inputs":inputs,"boards":boards,"channels":blocks*256,"memory_mode":memory.name(),"processed_spectra":spectra,"data_seconds":spectra as f64/78125.,"record_dump_ms":100,"archive_commit_ms":1000,"timing":data.timing(),"seconds":elapsed,"realtime_multiple":spectra as f64/elapsed/78125.,"exact_products":"PASS","recording":v.recording,"network_qualified":false});
+        let report = json!({"scope":"offline_SPEC_decode_reorder_ring_CPU_headers_CUDA_integration_HDF5","inputs":inputs,"boards":boards,"channels":blocks*256,"memory_mode":memory.name(),"processed_spectra":spectra,"data_seconds":spectra as f64/78125.,"record_dump_ms":100,"archive_commit_ms":1000,"timing":data.timing(),"seconds":elapsed,"realtime_multiple":spectra as f64/elapsed/78125.,"exact_products":"PASS","recording":recorded,"network_qualified":false});
         eprintln!("{report}");
         reports.push(report);
         drop(v);

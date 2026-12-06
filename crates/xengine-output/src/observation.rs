@@ -150,7 +150,7 @@ mod canonical_hash_tests {
         let expected:[u8;32]=h.finalize().into();assert_eq!(hash_row(&row).unwrap(),expected);
     }
 }
-fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
+pub fn validate_row(c: &Contract, r: &Row, previous: u64) -> Result<()> {
     validate_row_indexed(c,r,previous,r.dump_index)
 }
 fn validate_row_indexed(c:&Contract,r:&Row,previous:u64,dump_index:u64)->Result<()> {
@@ -389,6 +389,10 @@ impl Writer {
             self.commit_pending()?;
         }
         Ok(())
+    }
+    /// Keep a verified prefix available when the transport ends without sealing.
+    pub fn flush_prefix(&mut self) -> Result<()> {
+        self.commit_pending()
     }
     fn commit_pending(&mut self)->Result<()> {
         if self.pending_commits.is_empty() {return Ok(());}

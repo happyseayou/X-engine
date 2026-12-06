@@ -1,5 +1,5 @@
-//! Current Hub-owned node runtime. A receiver owns one GPU; recording owns only
-//! a bounded writer queue. Control receipts are durable before actions execute.
+//! Current Hub-owned node runtime. Independent processors own their recordings.
+//! Control receipts are durable before actions execute.
 use crate::Config;
 
 fn receive_ingresses(c: &Contract, config: &Config) -> Result<Vec<(String, BTreeSet<u16>)>> {
@@ -73,12 +73,13 @@ use std::{
 use xengine_config::node::{decimal, Contract};
 use xengine_core::{
     approvals::{self, Approval},
-    node::Assembler,
+    node::{Assembler, Frame},
 };
 use xengine_gpu::GpuCorrelator;
 use xengine_output::{
     node_pipeline::{spectra_between, Recorder},
-    observation::{Row, Writer},
+    observation::Row,
+    visibility::EndReason,
 };
 use xengine_protocol::T510SpecHeader as Header;
 use xengine_xdp::{
@@ -90,6 +91,7 @@ mod capacity;
 mod mapped;
 mod quality;
 mod monitor;
+mod visibility;
 #[cfg(all(test, feature = "cuda"))]
 mod mapped_tests;
 const BASE: u64 = 32_000_000;
@@ -135,8 +137,8 @@ struct View {
     integration_spectra:u64,
     integration_revision:u64,
     pending_integration:Option<IntegrationChange>,
-    record_start:Option<u64>,
-    record_end:Option<u64>,
+    outputs: visibility::Outputs,
+    phases: visibility::PhaseCenters,
     display: Option<Arc<monitor::Display>>,
     state: String,
     error: Option<String>,
@@ -146,8 +148,8 @@ struct View {
     last: Instant,
     rows: u64,
     product: Option<Arc<Row>>,
-    recording: Value,
-    writer_active: bool,
+    #[cfg(all(test, feature = "cuda"))]
+    archive_probe: Option<Sender<Arc<Row>>>,
     packets: u64,
     missing_boards: BTreeSet<u16>,
     rejected_probe_packets: u64,
@@ -174,7 +176,9 @@ impl Default for View {
         Self {
             model_tails: BTreeMap::new(),
             loaded_models: BTreeMap::new(),
-            processed:0, window_start:0,window_end:0,integration_spectra:0,integration_revision:0,pending_integration:None,record_start:None,record_end:None,
+            processed:0, window_start:0,window_end:0,integration_spectra:0,integration_revision:0,pending_integration:None,
+            outputs: visibility::Outputs::default(),
+            phases: visibility::PhaseCenters::default(),
             display: None,
             state: "IDLE".into(),
             error: None,
@@ -184,8 +188,8 @@ impl Default for View {
             last: Instant::now(),
             rows: 0,
             product: None,
-            recording: Value::Null,
-            writer_active: false,
+            #[cfg(all(test, feature = "cuda"))]
+            archive_probe: None,
             packets: 0,
             missing_boards: BTreeSet::new(),
             rejected_probe_packets: 0,
@@ -454,7 +458,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"observation_geometry":v.observation_geometry,"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"observation_geometry":v.observation_geometry,"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":false,"recording":null,"visibility_outputs":v.outputs.status(),"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -511,6 +515,9 @@ impl Engine {
         Ok(value)
     }
     fn action(&self, op: &str, b: &Value) -> Result<Value> {
+        if op.starts_with("outputs/") {
+            xengine_output::visibility::uuid_bytes(text(b, "operation_id")?)?;
+        }
         let observation = text(b, "observation_id")?;
         let generation = text(b, "owner_generation")?;
         decimal(generation)?;
@@ -611,6 +618,7 @@ impl Engine {
 fn fault(view: &Arc<Mutex<View>>, message: &str) {
     let mut v = view.lock();
     v.state = "FAULT".into();
+    v.outputs.finish(EndReason::ReceiverFault);
     if v.error.is_none() {
         v.error = Some(message.into());
     }
@@ -657,11 +665,6 @@ impl Pipeline {
         for h in self.threads.drain(..) {
             h.join().map_err(|_| anyhow!("compute worker panicked"))?;
         }
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while self.view.lock().writer_active {
-            ensure!(Instant::now() < deadline, "writer drain outcome unknown");
-            thread::sleep(Duration::from_millis(5));
-        }
         result
     }
     fn command(&self, op: &str, body: Value) -> Result<Value> {
@@ -694,7 +697,6 @@ impl Pipeline {
         // second, explicitly recorded in the immutable observation contract.
         c.science["archive_commit_ms"]=json!(1000);
         let mut io_cpus = config.rx_cpus.clone();
-        io_cpus.push(config.writer_cpu);
         io_cpus.extend(config.prepare_cpu);
         affinity::validate_placement(&io_cpus, config.gpu_cpu)?;
         view.lock().packet_loss_policy=config.packet_loss_policy.clone();
@@ -1101,237 +1103,42 @@ impl Probe {
         Ok(origin)
     }
 }
-enum WriteMessage {
-    Row(Arc<Row>),
-    Event(Value),
-    Finish(String),
-}
-struct WriteHandle {
-    tx: Sender<WriteMessage>,
-    end: u64,
-    thread: thread::JoinHandle<()>,
-}
-impl WriteHandle {
-    fn start(root: PathBuf, c: Contract, view: Arc<Mutex<View>>) -> Result<Self> {
-        Self::start_on_cpu(root, c, view, None)
-    }
-    fn start_on_cpu(
-        root: PathBuf,
-        mut c: Contract,
-        view: Arc<Mutex<View>>,
-        cpu: Option<usize>,
-    ) -> Result<Self> {
-        let end = decimal(&c.end_sample0)?;
-        // Absorb storage jitter without an unbounded allocation queue. At the
-        // 16x4096 working point this holds up to 3.2 s of 100 ms products.
-        let row_bytes=c.bins().len().checked_mul(c.pairs().len()).and_then(|n|n.checked_mul(28)).context("writer row bytes overflow")?;
-        let (tx, rx) = bounded((512*1024*1024/row_bytes.max(1)).clamp(1,32));
-        let (ready_tx, ready_rx) = bounded(1);
-        let thread = thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                if let Some(cpu) = cpu {
-                    let evidence = affinity::pin_prevalidated(cpu)?;
-                    c.science["compute"]["thread_affinity"]["writer"] =
-                        serde_json::to_value(&evidence)?;
-                    view.lock()
-                        .thread_affinity
-                        .insert("writer".into(), evidence);
-                }
-                let mut writer = Writer::create(&root, c.clone())?;
-                writer.event(
-                    &json!({"type":"approval","approvals":c.science["approval_constraints"]}),
-                )?;
-                let mut binding = c.science["grid_binding"].clone();
-                binding["type"] = json!("bind_grid");
-                writer.event(&binding)?;
-                writer.event(&json!({"type":"record_start","recording_id":c.observation_id,"start_sample0":c.start_sample0,"end_sample0":c.end_sample0,"receiver_observation_id":c.science["receiver_observation_id"]}))?;
-                ready_tx.send(Ok(())).ok();
-                let mut acc: Option<Row> = None;
-                let mut last = decimal(&c.start_sample0)?;
-                let mut next = 0;
-                let mut failed = false;
-                let mut non_missing_flags=false;
-                let mut last_affinity = Instant::now();
-                let reason = loop {
-                    if let Some(cpu) =
-                        cpu.filter(|_| last_affinity.elapsed() >= AFFINITY_CHECK_INTERVAL)
-                    {
-                        let evidence = affinity::verify_current(cpu)?;
-                        view.lock()
-                            .thread_affinity
-                            .insert("writer".into(), evidence);
-                        last_affinity = Instant::now();
-                    }
-                    match rx.recv() {
-                        Ok(WriteMessage::Row(r)) => {
-                            if r.end <= decimal(&c.start_sample0)? {
-                                continue;
-                            }
-                            ensure!(
-                                r.start == last && r.end <= end,
-                                "record base products are not contiguous or exceed cutoff"
-                            );
-                            last = r.end;
-                            failed |= r.flags.iter().any(|f| *f != 0);
-                            non_missing_flags|=r.flags.iter().any(|f|*f & !xengine_core::node::MISSING !=0);
-                            if c.integration_spectra.is_some() || c.dump_ms==100 {
-                                ensure!(acc.is_none(),"unexpected base-dump accumulator");
-                                writer.append_reindexed(&r)?;
-                                next+=1;
-                                if last==end {break "completed".to_owned();}
-                                continue;
-                            }
-                            if let Some(a) = &mut acc {
-                                ensure!(
-                                    a.end == r.start && a.sum.len() == r.sum.len(),
-                                    "record merge coordinates"
-                                );
-                                for (x, y) in a.sum.iter_mut().zip(&r.sum) {
-                                    *x = x.checked_add(*y).context("record sum overflow")?;
-                                }
-                                for (x, y) in a.count.iter_mut().zip(&r.count) {
-                                    *x = x.checked_add(*y).context("record count overflow")?;
-                                }
-                                for (x, y) in a.flags.iter_mut().zip(&r.flags) {
-                                    *x |= *y;
-                                }
-                                a.end = r.end;
-                                let mut runs = a.provenance["valid_runs"]
-                                    .as_array()
-                                    .context("valid runs")?
-                                    .clone();
-                                runs.extend(
-                                    r.provenance["valid_runs"]
-                                        .as_array()
-                                        .context("valid runs")?
-                                        .clone(),
-                                );
-                                a.provenance["valid_runs"] = json!(runs);
-                            } else {
-                                let mut a = (*r).clone();
-                                a.dump_index = next;
-                                acc = Some(a);
-                            }
-                            let a = acc.as_mut().unwrap();
-                            a.provenance["expected_spectra"] = json!(spectra_between(
-                                u64str(&a.provenance, "spectrum_origin_sample0")?,
-                                a.start,
-                                a.end,
-                                a.provenance["stride"].as_u64().context("stride")?
-                            ));
-                            if a.end - a.start == u64::from(c.dump_ms) * 320000 || a.end == end {
-                                writer.append(a)?;
-                                acc = None;
-                                next += 1;
-                            }
-                            if last == end {
-                                break "completed".to_owned();
-                            }
-                        }
-                        Ok(WriteMessage::Event(value)) => writer.event(&value)?,
-                        Ok(WriteMessage::Finish(reason)) => break reason,
-                        Err(_) => break "receiver_fault".to_owned(),
-                    }
-                };
-                if let Some(a) = acc {
-                    writer.append(&a)?;
-                }
-                let path = writer.seal(&reason)?;
-                let mut v = view.lock();
-                v.writer_active = false;
-                v.recording = json!({"recording_id":c.observation_id,"state":"SEALED","deadline_sample0":c.end_sample0,"actual_end_sample0":last.to_string(),"acquisition_result":if failed{"FAIL"}else if reason=="completed"{"PASS"}else{"ABORTED"},"path":path,"files":[{"path":path,"schema":if c.integration_spectra.is_some(){"xengine.node-observation.v2"}else{"xengine.node-observation.v1"}}],"reason":reason,"missing_boards":v.missing_boards});
-                v.recording["operational_result"]=json!(if reason!="completed" {"ABORTED"}
-                    else if !failed {"COMPLETE"}
-                    else if c.science["compute"]["packet_loss_policy"]=="bounded_missing" && !non_missing_flags {"COMPLETE_WITH_MISSING"}
-                    else {"FAILED"});
-                Ok(())
-            })();
-            if let Err(e) = result {
-                let message = format!("writer: {e:#}");
-                ready_tx.try_send(Err(message.clone())).ok();
-                let mut v = view.lock();
-                v.writer_active = false;
-                v.recording["state"] = json!("FAULT");
-                v.recording["acquisition_result"] = json!("FAIL");
-                v.state = "FAULT".into();
-                v.error = Some(message);
-            }
-        });
-        match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => Ok(Self { tx, end, thread }),
-            v => {
-                drop(tx);
-                let _ = thread.join();
-                bail!("writer start failed: {v:?}")
-            }
-        }
-    }
-    fn event(&self, value: Value) -> Result<()> {
-        self.tx
-            .send_timeout(WriteMessage::Event(value),Duration::from_secs(2))
-            .map_err(|_| anyhow!("scientific writer event queue unavailable/stalled"))
-    }
-    fn row(&self, r: Arc<Row>) -> Result<()> {
-        if r.start >= self.end {
-            return Ok(());
-        }
-        // GPU may temporarily outrun storage. Keep a bounded queue and wait
-        // for its consumer; never drop a scientific product just because that
-        // queue momentarily fills. An unavailable/stalled writer remains fatal.
-        self.tx.send_timeout(WriteMessage::Row(r),Duration::from_secs(2)).map_err(|_| {
-            anyhow!("scientific writer queue unavailable/stalled; no product may be dropped")
-        })
-    }
-    fn finish(self, reason: &str) -> Result<()> {
-        if !self.thread.is_finished() {
-            match self
-                .tx
-                .send_timeout(WriteMessage::Finish(reason.into()), Duration::from_secs(2))
-            {
-                Ok(()) | Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => (),
-                Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
-                    bail!("writer finish unknown")
-                }
-            }
-        }
-        drop(self.tx);
-        self.thread.join().map_err(|_| anyhow!("writer panicked"))?;
-        Ok(())
-    }
-}
-fn products(
-    live: &mut Option<Recorder>,
-    record: &Option<WriteHandle>,
-    view: &Arc<Mutex<View>>,
-) -> Result<()> {
+fn products(live: &mut Option<Recorder>, view: &Arc<Mutex<View>>) -> Result<()> {
     if let Some(live) = live {
-        for row in live.take_products() {
-            let row = Arc::new(row);
-            if let Some(w) = record {
-                w.row(row.clone())?;
-            }
-            let mut v = view.lock();
-            if let Some(coverage)=&mut v.coverage {if row.provenance["integration_spectra"].is_null() {
-                let status=coverage.observe(&row)?;
-                v.compute["coverage"]=status;
-            }}
-            if v.writer_active
-                && row.flags.iter().any(|f| *f != 0)
-                && v.recording["start_sample0"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .is_some_and(|start| row.end > start)
-            {
-                v.recording["acquisition_result"] = json!("FAIL");
-            }
-            v.rows += 1;
-            if let Some(display)=&v.display {display.offer(&row);}
-            v.product = Some(row);
-            v.last = Instant::now();
-        }
+        publish_rows(live, view)?;
     }
     Ok(())
 }
+
+fn publish_rows(live: &mut Recorder, view: &Arc<Mutex<View>>) -> Result<()> {
+    for mut row in live.take_products() {
+        let mut v = view.lock();
+        let phase = v.phases.at(row.start);
+        if !phase.is_null() {
+            row.provenance["visibility_phase_center"] = phase;
+        }
+        let row = Arc::new(row);
+        v.outputs.row(&row);
+        #[cfg(all(test, feature = "cuda"))]
+        if let Some(probe) = &v.archive_probe {
+            probe.send_timeout(row.clone(), Duration::from_secs(2))?;
+        }
+        if let Some(coverage) = &mut v.coverage {
+            if row.provenance["integration_spectra"].is_null() {
+                let status = coverage.observe(&row)?;
+                v.compute["coverage"] = status;
+            }
+        }
+        v.rows += 1;
+        if let Some(display) = &v.display {
+            display.offer(&row);
+        }
+        v.product = Some(row);
+        v.last = Instant::now();
+    }
+    Ok(())
+}
+
 struct WorkerChannels {
     packets: Receiver<Packet>,
     commands: Receiver<Command>,
@@ -1391,6 +1198,7 @@ where
     {
         let mut v = view.lock();
         v.model_tails = approvals::approval_tails(&approved)?;
+        v.phases.initialize(&c.science["model"]);
         if c.science["initial_evidence"]["stage"] == "diagnostic_bootstrap_loaded" {
             v.loaded_models = v.model_tails.iter().map(|(&board, tail)|
                 (board, serde_json::to_value(&tail.receiver).unwrap())).collect();
@@ -1398,7 +1206,6 @@ where
     }
     let mut assembler: Option<Assembler> = None;
     let mut live: Option<Recorder> = None;
-    let mut record: Option<WriteHandle> = None;
     let mut last_packet = Instant::now();
     let mut received = false;
     let mut first_deadline = None;
@@ -1422,13 +1229,8 @@ where
                 "no advancing base products for three seconds after the declared start");
         }
         if stop.load(Ordering::Acquire) {
-            if let Some(w) = record.take() {
-                w.finish("receiver_fault")?;
-            }
+            view.lock().outputs.finish(EndReason::ReceiverFault);
             return Ok(());
-        }
-        if record.as_ref().is_some_and(|w| w.thread.is_finished()) {
-            record.take().unwrap().finish("completed")?;
         }
         while let Ok(cmd) = commands.try_recv() {
             let quit = cmd.op == "stop";
@@ -1447,9 +1249,11 @@ where
                                         u64str(value, "valid_until_sample0")?, "F load evidence moved backwards");
                                 }
                             }
-                            if let Some(w) = &record {
-                                w.event(json!({"type":"model_loaded","evidence":cmd.body["evidence"]}))?;
+                            let processed = v.processed;
+                            if let Err(error) = v.phases.loaded(&c, &cmd.body["evidence"], processed) {
+                                tracing::warn!(%error, "phase-center boundary unavailable for visibility output");
                             }
+                            v.outputs.event(json!({"type":"model_loaded","evidence":cmd.body["evidence"]}));
                             v.loaded_models.extend(loaded);
                             update_observation_geometry(&mut v.observation_geometry, &cmd.body["evidence"]);
                             return Ok(json!({"loaded":true}));
@@ -1482,10 +1286,8 @@ where
                                 source, closed)?;
                             let index = approvals::PacketApprovals::new(&c, &staged)?;
                             let tails = approvals::approval_tails(&staged)?;
-                            if let Some(w) = &record {
-                                w.event(json!({"type":"approval_delta","approvals":cmd.body["approvals"],
-                                    "previous":cmd.body["previous"],"evidence":cmd.body["evidence"]}))?;
-                            }
+                            view.lock().outputs.event(json!({"type":"approval_delta","approvals":cmd.body["approvals"],
+                                "previous":cmd.body["previous"],"evidence":cmd.body["evidence"]}));
                             if let Some(a) = &mut assembler {
                                 a.install_approvals(staged.clone(), index.clone());
                             }
@@ -1507,9 +1309,7 @@ where
                                 .context("board")?
                                 .extend(a.clone(), &c)?;
                         }
-                        if let Some(w) = &record {
-                            w.event(json!({"type":"approval","approvals":next,"evidence":cmd.body.get("evidence").cloned().unwrap_or(Value::Null)}))?;
-                        }
+                        view.lock().outputs.event(json!({"type":"approval","approvals":next,"evidence":cmd.body["evidence"]}));
                         if let Some(a) = &mut assembler {
                             a.update_approvals(next)?;
                         }
@@ -1531,9 +1331,12 @@ where
                             approved.clone(),
                             REORDER,
                         )?);
-                        if mapped.is_some() {
-                            let mut lc=c.clone();if lc.integration_spectra.is_none() {lc.dump_ms=100;}
-                            live=Some(Recorder::live(lc,config.gpu_batch)?);
+                        if mapped.is_some() || c.integration_spectra.is_some() {
+                            let mut lc = c.clone();
+                            if lc.integration_spectra.is_none() {
+                                lc.dump_ms = 100;
+                            }
+                            live = Some(Recorder::live(lc, config.gpu_batch)?);
                         }
                         let mut v = view.lock();
                         if config.packet_loss_policy=="bounded_missing" {
@@ -1562,78 +1365,42 @@ where
                         let change=IntegrationChange{at,spectra:n,revision:v.integration_revision+1};drop(v);
                         durable(&config.data_root.join("integration-plan.json"),&change)?;
                         let event=json!({"type":"integration_scheduled","integration_spectra":n.to_string(),"integration_revision":change.revision.to_string(),"effective_sample0":at.to_string()});
-                        if let Some(w)=&record {w.event(event.clone())?;}
-                        view.lock().pending_integration=Some(change);
+                        let mut v = view.lock();
+                        v.outputs.event(event.clone());
+                        v.pending_integration = Some(change);
                         Ok(event)
                     }
-                    "record/start" => {
-                        ensure!(assembler.is_some(), "explicit bind_grid required");
-                        ensure!(
-                            view.lock().missing_boards.is_empty(),
-                            "degraded receiver cannot start another recording"
-                        );
-                        ensure!(
-                            record.is_none() && !view.lock().writer_active,
-                            "writer already active"
-                        );
-                        let id = text(&cmd.body, "recording_id")?.to_owned();
+                    "outputs/prepare" => {
+                        ensure!(assembler.is_some() && c.contract_version == 4, "visibility outlets require a bound v4 spectrum grid");
+                        ensure!(cmd.body["owner_id"] == c.observation_id,
+                            "outlet owner differs from the current receiver observation");
                         let start = u64str(&cmd.body, "start_sample0")?;
-                        let duration = cmd.body["duration_seconds"]
-                            .as_f64()
-                            .context("duration_seconds")?;
-                        ensure!(
-                            duration.is_finite() && duration > 0.,
-                            "duration outside (0,86400]"
-                        );
-                        let ticks = if cmd.body.get("end_sample0").is_some(){u64str(&cmd.body,"end_sample0")?.checked_sub(start).context("record end precedes start")? as f64}else{duration * 320_000_000.};
-                        ensure!(
-                            ticks.fract() == 0. && (ticks as u64).is_multiple_of(if c.integration_spectra.is_some(){c.spectrum_stride()}else{BASE}),
-                            "duration must use 100 ms grid"
-                        );
-                        let end = start.checked_add(ticks as u64).context("time overflow")?;
-                        ensure!(
-                            start >= decimal(&c.start_sample0)?
-                                && (start - decimal(&c.start_sample0)?) % if c.integration_spectra.is_some(){c.spectrum_stride()}else{BASE} == 0
-                                && start > view.lock().latest,
-                            "record start must be a future 100 ms boundary"
-                        );
-                        let dump = if c.integration_spectra.is_some(){100}else{cmd.body["dump_ms"].as_u64().context("dump_ms")?};
-                        ensure!([100, 200, 500, 1000].contains(&dump), "dump_ms");
-                        let mut rc = c.clone();
-                        rc.observation_id = id.clone();
-                        rc.start_sample0 = start.to_string();
-                        rc.end_sample0 = end.to_string();
-                        rc.dump_ms = dump as u32;
-                        if c.integration_spectra.is_some(){let mut v=view.lock();rc.integration_spectra=Some(v.integration_spectra.to_string());rc.science["integration_revision"]=json!(v.integration_revision.to_string());v.record_start=Some(start);v.record_end=Some(end);}
-                        rc.science["metadata"] =
-                            cmd.body.get("metadata").cloned().unwrap_or(json!({}));
-                        rc.science["receiver_observation_id"] = json!(c.observation_id);
-                        rc.science["approval_constraints"] = serde_json::to_value(&approved)?;
-                        if mapped.is_some() {
-                            rc.science["compute"] = view.lock().compute.clone();
-                        }
-                        rc.science["compute"]["thread_affinity"] =
-                            serde_json::to_value(&view.lock().thread_affinity)?;
-                        rc.validate()?;
-                        {
-                            let mut v = view.lock();
-                            v.writer_active = true;
-                            v.recording = json!({"recording_id":id,"state":"RECORDING","integration_spectra":rc.integration_spectra,"start_sample0":start.to_string(),"deadline_sample0":end.to_string(),"acquisition_result":"PENDING"});
-                        }
-                        record = Some(WriteHandle::start_on_cpu(
-                            config.data_root.join("observations"),
-                            rc,
-                            view.clone(),
-                            mapped.as_ref().map(|_| config.writer_cpu),
-                        )?);
-                        Ok(view.lock().recording.clone())
+                        let end = u64str(&cmd.body, "end_sample0")?;
+                        let mut v = view.lock();
+                        ensure!(start > v.latest.max(v.processed) && end <= decimal(&c.end_sample0)?, "output window must be in the future within the observation");
+                        let mut archive = c.clone();
+                        archive.observation_id = text(&cmd.body, "recording_id")?.to_owned();
+                        archive.start_sample0 = start.to_string();
+                        archive.end_sample0 = end.to_string();
+                        archive.integration_spectra = Some(v.integration_spectra.to_string());
+                        archive.science["integration_revision"] = json!(v.integration_revision.to_string());
+                        archive.science["receiver_observation_id"] = json!(c.observation_id);
+                        archive.science["approval_constraints"] = serde_json::to_value(&approved)?;
+                        archive.science["metadata"] = cmd.body.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                        archive.science["visibility_phase_center"] = v.phases.at(start);
+                        archive.science["compute"] = v.compute.clone();
+                        archive.science["compute"]["thread_affinity"] = serde_json::to_value(&v.thread_affinity)?;
+                        v.outputs.prepare(&cmd.body, archive, &c.observation_id, text(&c.science, "receiver_session_id")?)
                     }
-                    "record/stop" => {
-                        if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&record,&view,"stopped")?;}}
-                        if let Some(w) = record.take() {
-                            w.finish("stopped")?;
-                        }
-                        Ok(view.lock().recording.clone())
+                    "outputs/start" => {
+                        let mut v = view.lock();
+                        let frontier = v.latest.max(v.processed);
+                        v.outputs.start(&cmd.body, frontier)
+                    }
+                    "outputs/stop" => {
+                        let mut v = view.lock();
+                        let frontier = v.latest.max(v.processed);
+                        v.outputs.stop(&cmd.body, frontier)
                     }
                     "stop" => {
                         view.lock().state = "DRAINING".into();
@@ -1644,7 +1411,6 @@ where
                                 &mut probe,
                                 assembler.is_some(),
                                 &mut live,
-                                &record,
                                 &view,
                                 true,
                             )? {}
@@ -1658,30 +1424,37 @@ where
                                 &mut probe,
                                 &mut assembler,
                                 &mut live,
-                                &record,
                                 p,
                                 compute,
                             )?;
                         }
                         // RX workers have stopped before this command. Drain all accepted packets,
                         // then publish only complete base intervals; a sub-base tail is explicit.
-                        if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&record,&view,"stopped")?;}}
+                        if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&view,"stopped")?;}}
                         let watermark = view.lock().latest.saturating_add(probe.stride);
                         if let Some(a) = &mut assembler {
                             let frames = a.drain_before(watermark)?;
-                            if let Some(l) = &mut live {
-                                if c.integration_spectra.is_none() {l.ingest(frames, compute)?;}
-                                let origin = decimal(&c.start_sample0)?;
-                                let cutoff =
-                                    origin + watermark.saturating_sub(origin) / BASE * BASE;
-                                if c.integration_spectra.is_none() {l.advance(cutoff, compute)?;}
+                            if c.integration_spectra.is_some() && mapped.is_none() {
+                                cpu_products(&mut live, frames, c.spectrum_stride(), &view, compute)?;
+                                if let Some(l) = live.as_mut() {
+                                    let current = view.lock().processed;
+                                    if current > l.interval_start() && current <= l.mapped_interval_end() {
+                                        l.cut_at(current, "stopped")?;
+                                        l.advance(current, compute)?;
+                                    }
+                                }
+                            } else if c.integration_spectra.is_none() {
+                                if let Some(l) = &mut live {
+                                    l.ingest(frames, compute)?;
+                                    let origin = decimal(&c.start_sample0)?;
+                                    let cutoff = origin + watermark.saturating_sub(origin) / BASE * BASE;
+                                    l.advance(cutoff, compute)?;
+                                }
                             }
-                            products(&mut live, &record, &view)?;
+                            products(&mut live, &view)?;
                         }
-                        if let Some(w) = record.take() {
-                            w.finish("receiver_stopped")?;
-                        }
-                        let v = view.lock();
+                        let mut v = view.lock();
+                        v.outputs.finish(EndReason::ReceiverStopped);
                         Ok(
                             json!({"state":"IDLE","drained":true,"cutoff_sample0":v.product.as_ref().map(|r|r.end.to_string()),"accepted_through_sample0":v.latest.to_string(),"partial_base_tail":"not_recorded"}),
                         )
@@ -1702,7 +1475,6 @@ where
                 &mut probe,
                 assembler.is_some(),
                 &mut live,
-                &record,
                 &view,
                 false,
             )? {
@@ -1738,7 +1510,6 @@ where
             &mut probe,
             &mut assembler,
             &mut live,
-            &record,
             p,
             compute,
         )?;
@@ -1753,7 +1524,6 @@ fn accept_packet<F>(
     probe: &mut Probe,
     assembler: &mut Option<Assembler>,
     live: &mut Option<Recorder>,
-    record: &Option<WriteHandle>,
     p: Packet,
     compute: &mut F,
 ) -> Result<()>
@@ -1818,10 +1588,7 @@ where
                     v.missing_boards.insert(b.board_id);
                 }
             }
-            if v.writer_active && !v.missing_boards.is_empty() {
-                v.recording["acquisition_result"] = json!("FAIL");
-                v.recording["missing_boards"] = json!(v.missing_boards);
-            }
+
         }
     }
     if let Some(a) = assembler {
@@ -1844,14 +1611,85 @@ where
             lc.start_sample0 = (origin + (frames[0].sample0 - origin) / BASE * BASE).to_string();
             *live = Some(Recorder::live(lc, config.gpu_batch)?);
         }
-        if let Some(l) = live {
+        if c.integration_spectra.is_some() {
+            cpu_products(live, frames, c.spectrum_stride(), view, compute)?;
+        } else if let Some(l) = live {
             l.ingest(frames, compute)?;
-            products(live, record, view)?;
+            products(live, view)?;
         }
     } else {
         if let Some(evidence) = probe.packet(c, h)? {
             view.lock().probe = evidence;
         }
+    }
+    Ok(())
+}
+
+// Reference path for deterministic packet tests. The production mapped path
+// calculates the same forced boundaries before submitting GPU work.
+fn cpu_products<F>(
+    live: &mut Option<Recorder>,
+    frames: Vec<Frame>,
+    stride: u64,
+    view: &Arc<Mutex<View>>,
+    compute: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&[i16], &[u8], usize) -> Result<(Vec<i64>, Vec<u64>)>,
+{
+    for frame in frames {
+        let at = frame.sample0;
+        let l = live.as_mut().context("bound CPU product accumulator")?;
+        let (pending, cuts) = {
+            let v = view.lock();
+            (
+                v.pending_integration.clone(),
+                v.outputs
+                    .boundaries()
+                    .chain(v.phases.boundaries())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        while l.interval_start() < at {
+            let boundary = l.mapped_interval_end();
+            let forced = cuts
+                .iter()
+                .copied()
+                .chain(pending.as_ref().map(|p| p.at))
+                .filter(|&time| time > l.interval_start())
+                .min()
+                .unwrap_or(u64::MAX);
+            let end = boundary.min(forced);
+            if end > at {
+                break;
+            }
+            if end < boundary {
+                l.cut_at(
+                    end,
+                    if pending.as_ref().is_some_and(|p| p.at == end) {
+                        "reconfigured"
+                    } else {
+                        "stopped"
+                    },
+                )?;
+            }
+            l.advance(end, compute)?;
+            publish_rows(l, view)?;
+            if let Some(change) = pending.as_ref().filter(|p| p.at == end) {
+                l.reconfigure(change.spectra, change.revision)?;
+                let mut v = view.lock();
+                v.integration_spectra = change.spectra;
+                v.integration_revision = change.revision;
+                v.pending_integration = None;
+            }
+        }
+        l.ingest(vec![frame], compute)?;
+        let mut v = view.lock();
+        v.processed = at + stride;
+        v.window_start = l.interval_start();
+        v.window_end = l.mapped_interval_end();
+        drop(v);
+        products(live, view)?;
     }
     Ok(())
 }
@@ -1862,6 +1700,26 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
 }
 async fn status(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(e.status())
+}
+async fn capabilities() -> Json<Value> {
+    Json(json!({
+        "schema":"xengine.capabilities.v1",
+        "managed_api":"/api/managed/v4",
+        "contract_version":4,
+        "spec_input":"t510.spec.v6",
+        "visibility_output":"xengine.visibility.v1",
+        "recording_processor":"mswriter",
+        "recording_api":"/api/mswriter/v1"
+    }))
+}
+async fn outputs(State(e): State<Arc<Engine>>) -> Json<Value> {
+    Json(json!({"schema":"xengine.visibility-outlets.v1","outputs":e.view.lock().outputs.status()}))
+}
+async fn record_moved() -> (StatusCode, Json<Value>) {
+    (StatusCode::GONE, Json(json!({
+        "code":"RECORDING_MOVED_TO_MSWRITER",
+        "error":"record with /api/mswriter/v1 and schedule X /api/managed/v4/outputs"
+    })))
 }
 async fn probing(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(e.view.lock().probe.clone())
@@ -1889,7 +1747,7 @@ async fn retired() -> (StatusCode, Json<Value>) {
     (
         StatusCode::GONE,
         Json(
-            json!({"error":"current is Hub managed v3 only; legacy scientific files remain readable"}),
+            json!({"error":"use the current managed v4 API"}),
         ),
     )
 }
@@ -1943,6 +1801,10 @@ fn router(e: Arc<Engine>) -> Router {
     Router::new()
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v4/status", get(status))
+        .route("/api/managed/v4/capabilities", get(capabilities))
+        .route("/api/managed/v4/outputs", get(outputs))
+        .route("/api/managed/v4/record/start", post(record_moved))
+        .route("/api/managed/v4/record/stop", post(record_moved))
         .route("/api/managed/v4/probing", get(probing))
         .route("/api/managed/v4/live", get(live))
         .route("/api/managed/v4/operations/{id}", get(operation))
@@ -1991,7 +1853,7 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
     if validate {
         println!(
             "{}",
-            json!({"status":"PASS","control_mode":"managed","contract_version":3,"protocol_version":6,"science_schema":"xengine.node-observation.v1","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false})
+            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":6,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false})
         );
         return Ok(());
     }
@@ -2592,7 +2454,6 @@ mod tests {
                     &mut probe,
                     &mut assembler,
                     &mut live,
-                    &None,
                     Packet {
                         bytes: p.bytes.clone(),
                         source_ip: p.source_ip,
@@ -2917,106 +2778,100 @@ mod tests {
     }
 
     #[test]
-    fn continuous_worker_reuses_calculation_for_repeated_recordings() {
-        let (c, a) = fixture(1, 1, 0, true);
-        let dir = root("repeated");
-        let config = Config {
-            data_root: dir.clone(),
-            gpu_batch: 4,
-            ..Default::default()
-        };
+    fn continuous_worker_reserves_two_outlets_and_keeps_integrating() {
+        use xengine_output::visibility::{self, decode_row, udp, Kind, Manifest};
+
+        let (mut c, a) = fixture(1, 1, 0, true);
+        c.contract_version = 4;
+        c.integration_spectra = Some("4".into());
+        let dir = root("visibility-outlets");
+        let config = Config { data_root: dir, gpu_batch: 4, prepared_batches: 1, ..Default::default() };
         let view = Arc::new(Mutex::new(View::default()));
         view.lock().state = "PROBING".into();
-        let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = bounded(128);
         let (cmd_tx, commands) = bounded(16);
         let v = view.clone();
-        let s = stop.clone();
-        let wc = c.clone();
-        let wa = a.clone();
-        let handle = thread::spawn(move || {
-            worker(
-                config,
-                wc,
-                wa,
-                v,
-                s,
-                WorkerChannels {
-                    mapped: None,
-                    packets: rx,
-                    commands,
-                    rx_stop: Arc::new(AtomicBool::new(false)),
-                },
-                &mut |iq, mask, n| correlate_exact(iq, mask, n, 256, 1),
-            )
-        });
+        let contract = c.clone();
+        let approvals = a.clone();
+        let handle = thread::spawn(move || worker(
+            config, contract, approvals, v, Arc::new(AtomicBool::new(false)),
+            WorkerChannels { mapped: None, packets: rx, commands, rx_stop: Arc::new(AtomicBool::new(false)) },
+            &mut |iq, mask, n| correlate_exact(iq, mask, n, 256, 1),
+        ));
         let wait = |predicate: &dyn Fn() -> bool| {
             let limit = Instant::now() + Duration::from_secs(5);
             while !predicate() {
-                assert!(
-                    Instant::now() < limit,
-                    "worker deadline; status={}",
-                    view.lock().state
-                );
+                assert!(Instant::now() < limit, "worker deadline; status={}", view.lock().state);
                 thread::sleep(Duration::from_millis(1));
             }
         };
-        let send = |op: &str, body: Value| -> Value {
+        let send = |op: &str, body: Value| {
             let (tx, rx) = bounded(1);
-            cmd_tx
-                .send(Command {
-                    op: op.into(),
-                    body,
-                    reply: tx,
-                })
-                .unwrap();
+            cmd_tx.send(Command { op: op.into(), body, reply: tx }).unwrap();
             rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()
         };
-        for common in [3416, 7512] {
-            for block in &c.assignments[0].blocks {
-                tx.send(packet(&c, &a[0], *block, common)).unwrap();
-            }
-        }
-        wait(&|| view.lock().probe["ready"] == true);
-        let hash = view.lock().probe["probe_sha256"].clone();
-        send(
-            "bind_grid",
-            json!({"origin_sample0":"7512","probe_sha256":hash}),
-        );
         let origin = 7512;
-        let feed = |offset: u64| {
-            let common = origin + offset.div_ceil(4096) * 4096;
-            for block in &c.assignments[0].blocks {
+        let step = 4096;
+        let feed = |common| {
+            for block in &c.selected_blocks {
                 tx.send(packet(&c, &a[0], *block, common)).unwrap();
             }
         };
-        for (number, start) in [(1, BASE), (2, 3 * BASE)] {
-            send(
-                "record/start",
-                json!({"recording_id":format!("record-{number}"),"start_sample0":(origin+start).to_string(),"duration_seconds":0.1,"dump_ms":100,"metadata":{"test":"offline_sparse"}}),
-            );
-            if number == 1 {
-                feed(8192);
+        feed(3416);
+        feed(origin);
+        wait(&|| view.lock().probe["ready"] == true);
+        let hash = view.lock().probe["probe_sha256"].clone();
+        send("bind_grid", json!({"origin_sample0":origin.to_string(),"probe_sha256":hash}));
+        let mut outlets = Vec::new();
+        for stream in [1, 2] {
+            let socket = udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut body = json!({"stream_id":format!("10000000-0000-4000-8000-00000000000{stream}"),
+                "recording_id":format!("20000000-0000-4000-8000-00000000000{stream}"),
+                "owner_id":c.observation_id,"owner_generation":c.owner_generation,"observation_id":c.observation_id,
+                "receiver_session_id":c.science["receiver_session_id"],"source":"127.0.0.1:0",
+                "destination":socket.local_addr().unwrap().to_string(),
+                "start_sample0":(origin+step).to_string(),"end_sample0":(origin+9*step).to_string()});
+            let reply = send("outputs/prepare", body.clone());
+            let manifest: Manifest = serde_json::from_value(reply["manifest"].clone()).unwrap();
+            body["manifest_sha256"] = reply["manifest_sha256"].clone();
+            let receiver = udp::Receiver::new(socket, &manifest).unwrap();
+            send("outputs/start", body.clone());
+            if stream == 1 {
+                // This consumer disappears without owning the correlator.
+                drop(receiver);
+            } else {
+                body["end_sample0"] = json!((origin+7*step).to_string());
+                send("outputs/stop", body);
+                outlets.push((receiver, manifest));
             }
-            feed(start);
-            feed(start + BASE);
-            feed(start + BASE + (REORDER + 1) * 4096);
-            wait(&|| !view.lock().writer_active);
-            assert_eq!(view.lock().state, "RECEIVING");
-            assert_eq!(
-                view.lock().recording["recording_id"],
-                format!("record-{number}")
-            );
-            assert_eq!(view.lock().recording["acquisition_result"], "FAIL");
-            let path = dir.join(format!("observations/record-{number}/node-0.h5"));
-            let report = xengine_output::observation::review(&path).unwrap();
-            assert_eq!(report["complete"], true);
-            assert_eq!(report["rows"], 1);
         }
+        let (mut rx, manifest) = outlets.pop().unwrap();
+        let reader = thread::spawn(move || {
+            let mut spans = Vec::new();
+            loop {
+                if let Some(message) = rx.poll(Duration::from_secs(3), Duration::from_secs(2)).unwrap() {
+                    if message.kind == Kind::End {
+                        let terminal: visibility::End = serde_json::from_slice(&message.bytes).unwrap();
+                        return (terminal, spans);
+                    }
+                    let row = decode_row(&message.bytes, manifest.cells()).unwrap();
+                    assert!(row.count.iter().all(|&n| n == (row.end-row.start)/step));
+                    spans.push((row.start,row.end));
+                }
+            }
+        });
+        for index in 1..=12 {
+            feed(origin+index*step);
+        }
+        // Move the reorder watermark beyond the data under test.
+        feed(origin+(12+REORDER+1)*step);
+        let (terminal, spans) = reader.join().unwrap();
+        assert_eq!(terminal.reason, visibility::EndReason::Stopped);
+        assert_eq!(spans, [(origin+step,origin+5*step),(origin+5*step,origin+7*step)]);
+        wait(&|| view.lock().processed >= origin + 12*step);
+        assert_eq!(view.lock().state, "RECEIVING");
         send("stop", json!({}));
         handle.join().unwrap().unwrap();
-        assert_eq!(fs::read_dir(dir.join("observations")).unwrap().count(), 2);
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn probing_rejects_startup_and_quarantine_preserves_healthy_boards() {
@@ -3028,7 +2883,6 @@ mod tests {
         let mut probe = Probe::new(&c);
         let mut assembler = None;
         let mut live = None;
-        let record = None;
         let cfg = Config {
             gpu_batch: 4,
             ..Default::default()
@@ -3045,7 +2899,6 @@ mod tests {
             &mut probe,
             &mut assembler,
             &mut live,
-            &record,
             startup,
             &mut cpu,
         )
@@ -3062,8 +2915,7 @@ mod tests {
                     &mut probe,
                     &mut assembler,
                     &mut live,
-                    &record,
-                    packet(&c, approval, 0, common),
+                        packet(&c, approval, 0, common),
                     &mut cpu,
                 )
                 .unwrap();
@@ -3081,7 +2933,6 @@ mod tests {
                 &mut probe,
                 &mut assembler,
                 &mut live,
-                &record,
                 packet(&c, approval, 0, 11608),
                 &mut cpu,
             )
@@ -3101,7 +2952,6 @@ mod tests {
                 &mut probe,
                 &mut assembler,
                 &mut live,
-                &record,
                 packet(&c, approval, 0, future),
                 &mut cpu,
             )
@@ -3125,7 +2975,6 @@ mod tests {
             &mut probe,
             &mut assembler,
             &mut live,
-            &record,
             expired,
             &mut cpu,
         )
@@ -3156,6 +3005,15 @@ mod tests {
         assert_eq!(status["schema"], "xengine.managed.v3");
         assert_eq!(status["state"], "IDLE");
         assert_eq!(status["running"], false);
+        for action in ["record/start", "record/stop"] {
+            let retired = client.post(format!("{url}/api/managed/v4/{action}"))
+                .json(&json!({})).send().await.unwrap();
+            assert_eq!(retired.status(), StatusCode::GONE);
+            assert_eq!(retired.json::<Value>().await.unwrap()["code"], "RECORDING_MOVED_TO_MSWRITER");
+        }
+        let caps = client.get(format!("{url}/api/managed/v4/capabilities"))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(caps["visibility_output"], "xengine.visibility.v1");
         for path in [
             "/api/managed/prepare",
             "/api/managed/v3/stop",

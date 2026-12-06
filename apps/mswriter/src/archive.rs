@@ -1,0 +1,342 @@
+use super::{atomic_json, ms::Ms, outcome_path, Args, Saved};
+use anyhow::{bail, ensure, Context, Result};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::{fs, net::UdpSocket, path::PathBuf, sync::Arc, thread, time::Duration};
+use xengine_config::node::decimal;
+use xengine_output::{
+    observation::{self, Writer},
+    visibility::{
+        decode_row,
+        udp::{self, Message},
+        End, EndReason, Kind,
+    },
+};
+
+pub struct Capture {
+    args: Args,
+    saved: Saved,
+    hdf5: Option<Writer>,
+    ms: Option<Ms>,
+    ms_paths: Option<(PathBuf, PathBuf)>,
+    next_sample0: u64,
+    rows: u64,
+    last_dump: Option<u64>,
+    revision: Option<u64>,
+    flagged: bool,
+    files: Vec<Value>,
+}
+
+pub struct Progress {
+    pub state: &'static str,
+    pub received: u64,
+    pub written: u64,
+    pub cutoff: Option<u64>,
+    pub outcome: Option<Value>,
+    pub failure: Option<String>,
+    pub sealing: bool,
+    pub terminal_received: bool,
+    pub terminal_sample0: Option<u64>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            state: "RECORDING",
+            received: 0,
+            written: 0,
+            cutoff: None,
+            outcome: None,
+            failure: None,
+            sealing: false,
+            terminal_received: false,
+            terminal_sample0: None,
+        }
+    }
+}
+
+impl Capture {
+    pub fn validate_paths(args: &Args, saved: &Saved) -> Result<()> {
+        let contract = &saved.manifest.contract;
+        let dir = args
+            .root
+            .join("observations")
+            .join(&contract.observation_id);
+        for ext in ["h5", "ms"] {
+            if (ext == "h5" && saved.format.hdf5()) || (ext == "ms" && saved.format.ms()) {
+                for suffix in [ext.to_owned(), format!("{ext}.partial")] {
+                    ensure!(
+                        !dir.join(format!("{}.{suffix}", contract.node_id)).exists(),
+                        "recording product already exists"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(args: Args, saved: Saved) -> Result<Self> {
+        Self::validate_paths(&args, &saved)?;
+        let contract = &saved.manifest.contract;
+        let root = args.root.join("observations");
+        let mut files = Vec::new();
+        let mut ms_paths = None;
+        let ms = if saved.format.ms() {
+            let dir = root.join(&contract.observation_id);
+            fs::create_dir_all(&dir)?;
+            let partial = dir.join(format!("{}.ms.partial", contract.node_id));
+            let final_path = dir.join(format!("{}.ms", contract.node_id));
+            let ms = Ms::open(&args.python, args.io_timeout(), &partial, &saved.manifest)?;
+            files.push(json!({"format":"ms","schema":"Measurement Set v2","state":"PARTIAL","path":partial}));
+            ms_paths = Some((partial, final_path));
+            Some(ms)
+        } else {
+            None
+        };
+        let hdf5 = if saved.format.hdf5() {
+            let mut file = Writer::create(&root, contract.clone())?;
+            files.push(json!({"format":"hdf5","schema":"xengine.node-observation.v2","state":"PARTIAL",
+                "path":root.join(&contract.observation_id).join(format!("{}.h5.partial", contract.node_id))}));
+            file.event(
+                &json!({"type":"approval","approvals":contract.science["approval_constraints"]}),
+            )?;
+            let mut binding = contract.science["grid_binding"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            binding.insert("type".into(), json!("bind_grid"));
+            file.event(&Value::Object(binding))?;
+            file.event(
+                &json!({"type":"record_start","recording_id":contract.observation_id,
+                "start_sample0":contract.start_sample0,"end_sample0":contract.end_sample0,
+                "receiver_observation_id":contract.science["receiver_observation_id"]}),
+            )?;
+            Some(file)
+        } else {
+            None
+        };
+        let next_sample0 = saved.manifest.window()?.0;
+        Ok(Self {
+            args,
+            saved,
+            hdf5,
+            ms,
+            ms_paths,
+            next_sample0,
+            rows: 0,
+            last_dump: None,
+            revision: None,
+            flagged: false,
+            files,
+        })
+    }
+
+    pub fn start(mut self, socket: UdpSocket) -> Result<Arc<Mutex<Progress>>> {
+        let mut udp = udp::Receiver::new(socket, &self.saved.manifest)?;
+        let (tx, rx) = bounded((128 * 1024 * 1024 / self.saved.manifest.row_bytes()).clamp(1, 16));
+        let progress = Arc::new(Mutex::new(Progress::new()));
+        let shared = progress.clone();
+        let startup = Duration::from_millis(self.args.start_timeout_ms);
+        let idle = Duration::from_millis(self.args.idle_timeout_ms);
+        thread::Builder::new().name("mswriter-storage".into()).spawn(move || {
+            thread::scope(|scope| {
+                let status = shared.clone();
+                let receiver = scope.spawn(move || {
+                    let mut receive = || -> Result<()> {
+                        loop {
+                            if status.lock().failure.is_some() {
+                                return Ok(());
+                            }
+                            if let Some(message) = udp.poll(startup, idle)? {
+                                let terminal = message.kind == Kind::End;
+                                if message.kind == Kind::Row {
+                                    status.lock().received += 1;
+                                }
+                                if terminal {
+                                    let mut state = status.lock();
+                                    state.terminal_received = true;
+                                    state.state = "DRAINING";
+                                }
+                                tx.try_send(message).map_err(|_| anyhow::anyhow!("archive queue exhausted or stopped"))?;
+                                if terminal {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    };
+                    if let Err(error) = receive() {
+                        status.lock().failure.get_or_insert_with(|| format!("{error:#}"));
+                    }
+                });
+                let outcome = self.consume(rx, &shared);
+                if let Err(error) = &outcome {
+                    shared.lock().failure.get_or_insert_with(|| format!("{error:#}"));
+                }
+                let joined = receiver.join().is_ok();
+                let mut outcome = match outcome {
+                    Ok(outcome) if joined => outcome,
+                    outcome => {
+                        if let Some(file) = self.hdf5.as_mut() {
+                            if let Err(error) = file.flush_prefix() {
+                                eprintln!("could not flush HDF5 prefix: {error:#}");
+                            }
+                        }
+                        json!({"state":"FAILED","recording_integrity":"FAIL",
+                            "acquisition_result":if self.flagged {json!("FAIL")}else{Value::Null},
+                            "error":outcome.err().map(|e|format!("{e:#}")).unwrap_or_else(||"UDP receiver worker panicked".into())})
+                    }
+                };
+                drop(self.ms.take());
+                drop(self.hdf5.take());
+                outcome["files"] = json!(self.files);
+                outcome["actual_end_sample0"] = json!(self.next_sample0.to_string());
+                outcome["rows_written"] = json!(self.rows.to_string());
+                outcome["science_qualification"] = json!("not_assessed");
+                let mut status = shared.lock();
+                outcome["rows_received"] = json!(status.received.to_string());
+                outcome["terminal_received"] = json!(status.terminal_received);
+                outcome["content_review"] = json!("not_run");
+                if let Err(error) = atomic_json(&outcome_path(&self.args, &self.saved), &outcome) {
+                    outcome["state"] = json!("RECONCILE_REQUIRED");
+                    outcome["error"] = json!(format!("persist terminal evidence: {error:#}"));
+                    status.state = "RECONCILE_REQUIRED";
+                } else {
+                    status.state = if outcome["state"] == "SEALED" { "SEALED" } else { "FAILED" };
+                }
+                status.outcome = Some(outcome);
+            });
+        })?;
+        Ok(progress)
+    }
+
+    fn consume(&mut self, rx: Receiver<Message>, progress: &Mutex<Progress>) -> Result<Value> {
+        loop {
+            // Drain the valid ordered prefix on a transport failure. A control
+            // abort or overflow never publishes a successful terminal result.
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(message) => match message.kind {
+                    Kind::Row => {
+                        self.row(&message.bytes)?;
+                        progress.lock().written = self.rows;
+                    }
+                    Kind::Event => {
+                        let event: Value = serde_json::from_slice(&message.bytes)?;
+                        ensure!(event.is_object(), "visibility event must be an object");
+                        if let Some(hdf5) = &mut self.hdf5 {
+                            hdf5.event(&event)?;
+                        }
+                        if let Some(ms) = &mut self.ms {
+                            ms.event(&message.bytes)?;
+                        }
+                    }
+                    Kind::End => {
+                        let end: End = serde_json::from_slice(&message.bytes)?;
+                        let mut state = progress.lock();
+                        ensure!(
+                            state.failure.is_none(),
+                            "{}",
+                            state.failure.as_deref().unwrap_or_default()
+                        );
+                        let terminal_sample0 = decimal(&end.next_sample0)?;
+                        ensure!(
+                            state.cutoff.is_none_or(|cutoff| terminal_sample0 == cutoff),
+                            "terminal sample differs from the requested recording cutoff"
+                        );
+                        state.terminal_sample0 = Some(terminal_sample0);
+                        state.sealing = true;
+                        drop(state);
+                        return self.seal(end);
+                    }
+                    Kind::Heartbeat => unreachable!("transport handles heartbeats"),
+                },
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    bail!(
+                        "{}",
+                        progress
+                            .lock()
+                            .failure
+                            .as_deref()
+                            .unwrap_or("visibility stream closed without a terminal message")
+                    );
+                }
+            }
+        }
+    }
+
+    fn row(&mut self, bytes: &[u8]) -> Result<()> {
+        let row = decode_row(bytes, self.saved.manifest.cells())?;
+        ensure!(
+            self.last_dump
+                .is_none_or(|prior| prior.checked_add(1) == Some(row.dump_index)),
+            "X dump index is not contiguous"
+        );
+        let revision = decimal(
+            row.provenance["integration_revision"]
+                .as_str()
+                .context("integration revision is missing")?,
+        )?;
+        ensure!(
+            self.revision.is_none_or(|prior| revision >= prior),
+            "X integration revision moved backwards"
+        );
+        ensure!(
+            row.start == self.next_sample0,
+            "missing or overlapping visibility window"
+        );
+        if let Some(hdf5) = &mut self.hdf5 {
+            hdf5.append_reindexed(&row)?;
+        } else {
+            observation::validate_row(&self.saved.manifest.contract, &row, self.next_sample0)?;
+        }
+        if let Some(ms) = &mut self.ms {
+            ms.row(bytes)?;
+        }
+        self.next_sample0 = row.end;
+        self.last_dump = Some(row.dump_index);
+        self.revision = Some(revision);
+        self.flagged |= row.flags.iter().any(|flag| *flag != 0);
+        self.rows += 1;
+        Ok(())
+    }
+
+    fn seal(&mut self, terminal: End) -> Result<Value> {
+        ensure!(
+            decimal(&terminal.next_sample0)? == self.next_sample0
+                && decimal(&terminal.rows)? == self.rows,
+            "terminal row or sample mismatch"
+        );
+        ensure!(
+            terminal.reason != EndReason::ReceiverFault,
+            "X ended the stream with a receiver fault"
+        );
+        let (_, requested_end) = self.saved.manifest.window()?;
+        let complete = terminal.reason == EndReason::Completed;
+        ensure!(
+            !complete || (self.next_sample0 == requested_end && self.rows > 0),
+            "recording does not cover the requested interval"
+        );
+        let reason = terminal.reason.as_str();
+        let result = json!({"state":"SEALED","reason":reason,"coverage":if complete {"COMPLETE"}else{"PARTIAL"},
+            "recording_integrity":"PASS","acquisition_result":if self.flagged {"FAIL"}else if complete {"PASS"}else{"ABORTED"},
+            "science_qualification":"not_assessed"});
+        if let Some(mut ms) = self.ms.take() {
+            ms.seal(&terminal.next_sample0, &result)?;
+            drop(ms);
+            let (partial, path) = self.ms_paths.as_ref().unwrap();
+            ensure!(!path.exists(), "final Measurement Set already exists");
+            fs::rename(partial, path)?;
+            fs::File::open(path.parent().unwrap())?.sync_all()?;
+            self.files[0]["state"] = json!("SEALED");
+            self.files[0]["path"] = json!(path);
+        }
+        if let Some(hdf5) = self.hdf5.take() {
+            let path = hdf5.seal(reason)?;
+            let index = usize::from(self.saved.format.ms());
+            self.files[index]["state"] = json!("SEALED");
+            self.files[index]["path"] = json!(path);
+        }
+        Ok(result)
+    }
+}

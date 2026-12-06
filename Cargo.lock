@@ -1014,6 +1014,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mswriter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "crossbeam-channel",
+ "hdf5-metno",
+ "hex",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "xengine-config",
+ "xengine-output",
+]
+
+[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2749,12 +2769,15 @@ name = "xengine-output"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "hdf5-metno",
  "hex",
  "ndarray",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2",
+ "socket2 0.6.4",
  "xengine-config",
  "xengine-core",
  "xengine-protocol",

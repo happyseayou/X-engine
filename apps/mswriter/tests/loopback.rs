@@ -1,0 +1,606 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use xengine_output::{
+    observation::{review, review_committed, Row},
+    visibility::{
+        udp::{self, Publisher},
+        EndReason, Manifest, SCHEMA,
+    },
+};
+
+const ORIGIN: u64 = 7512;
+const STEP: u64 = 4096;
+
+struct WriterProcess {
+    child: Child,
+    control: SocketAddr,
+    data: SocketAddrV4,
+    root: PathBuf,
+    next: u64,
+}
+
+impl WriterProcess {
+    fn launch() -> Self {
+        let interpreter =
+            std::env::var("MSWRITER_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+        Self::launch_using(|_| PathBuf::from(interpreter), 30_000)
+    }
+
+    fn launch_using(
+        interpreter: impl FnOnce(&std::path::Path) -> PathBuf,
+        io_timeout_ms: u64,
+    ) -> Self {
+        let serial = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("mswriter-loopback-{}-{serial}", std::process::id()));
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = http.local_addr().unwrap();
+        drop(http);
+        let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let data = SocketAddrV4::new(Ipv4Addr::LOCALHOST, reserved.local_addr().unwrap().port());
+        drop(reserved);
+        fs::create_dir_all(&root).unwrap();
+        let interpreter = interpreter(&root);
+        let child = Command::new(env!("CARGO_BIN_EXE_mswriter"))
+            .args([
+                "--control-listen",
+                &control.to_string(),
+                "--data-bind",
+                &data.to_string(),
+                "--root",
+                root.to_str().unwrap(),
+                "--idle-timeout-ms",
+                "1500",
+            ])
+            .args(["--io-timeout-ms", &io_timeout_ms.to_string()])
+            .arg("--python")
+            .arg(interpreter)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let writer = Self {
+            child,
+            control,
+            data,
+            root,
+            next: 0,
+        };
+        writer.wait_for(&["IDLE"]);
+        writer
+    }
+
+    fn restart(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = Command::new(env!("CARGO_BIN_EXE_mswriter"))
+            .args([
+                "--control-listen",
+                &self.control.to_string(),
+                "--data-bind",
+                &self.data.to_string(),
+                "--root",
+                self.root.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap();
+    }
+
+    fn request(&self, method: &str, path: &str, body: Value) -> std::io::Result<Value> {
+        let mut io = TcpStream::connect_timeout(&self.control, Duration::from_secs(1))?;
+        io.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let payload = if method == "GET" {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        write!(io, "{method} /api/mswriter/v1/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len())?;
+        let mut reply = String::new();
+        io.read_to_string(&mut reply)?;
+        Ok(serde_json::from_str(
+            reply.split_once("\r\n\r\n").unwrap().1,
+        )?)
+    }
+
+    fn wait_for(&self, states: &[&str]) -> Value {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = self.request("GET", "status", Value::Null);
+            if let Ok(status) = &status {
+                if states.contains(&status["state"].as_str().unwrap_or("")) {
+                    return status.clone();
+                }
+                assert!(
+                    status["state"] != "FAILED",
+                    "unexpected writer failure: {status}"
+                );
+            }
+            assert!(Instant::now() < end, "waiting for {states:?}: {status:?}");
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn write(&mut self, path: &str, mut body: Value) -> Value {
+        self.next += 1;
+        body["operation_id"] = json!(format!("f0000000-0000-4000-8000-{:012}", self.next));
+        let receipt = self.request("POST", path, body.clone()).unwrap();
+        let status = self
+            .request(
+                "GET",
+                &format!("operations/{}", body["operation_id"].as_str().unwrap()),
+                Value::Null,
+            )
+            .unwrap();
+        assert_eq!(receipt, status);
+        assert_eq!(receipt, self.request("POST", path, body).unwrap());
+        receipt
+    }
+
+    fn arm(&mut self, manifest: &Manifest, format: &str) -> Value {
+        let mut body = identity(manifest);
+        body["manifest"] = serde_json::to_value(manifest).unwrap();
+        body["format"] = json!(format);
+        let prep = self.write("prepare", body);
+        assert_eq!(prep["state"], "DONE", "{prep}");
+        assert_eq!(prep["result"]["state"], "PREPARED");
+        let start = self.write("record/start", identity(manifest));
+        assert_eq!(start["state"], "DONE", "{start}");
+        start
+    }
+}
+
+impl Drop for WriterProcess {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+        if !thread::panicking() {
+            fs::remove_dir_all(&self.root).ok();
+        } else {
+            eprintln!("preserved fixture for inspection: {}", self.root.display());
+        }
+    }
+}
+
+fn identity(m: &Manifest) -> Value {
+    json!({"stream_id":m.stream_id,"receiver_session_id":m.receiver_session_id,"observation_id":m.observation_id,
+        "owner_id":m.owner_id,"owner_generation":m.contract.owner_generation,"recording_id":m.contract.observation_id,
+        "manifest_sha256":m.sha256().unwrap()})
+}
+
+fn manifest(writer: &WriterProcess, serial: u32) -> (UdpSocket, Manifest) {
+    let publish = udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    publish.connect(writer.data).unwrap();
+    let m = Manifest {
+        stream_id: format!("10000000-0000-4000-8000-{serial:012}"), owner_id: "observation-1".into(),
+        observation_id: "observation-1".into(), receiver_session_id: "session-1".into(),
+        schema: SCHEMA.into(), fragment_bytes: 1200,
+        source: publish.local_addr().unwrap().to_string().parse().unwrap(), destination: writer.data,
+        contract: serde_json::from_value(json!({
+            "contract_version":4,"observation_id":format!("20000000-0000-4000-8000-{serial:012}"),
+            "node_id":"spark-fixture","instance_id":"instance-1","owner_generation":"5",
+            "sample_rate_hz":320000000,"center_hz":200000000,"fft_length":4096,"integration_spectra":"4",
+            "start_sample0":ORIGIN.to_string(),"end_sample0":(ORIGIN+7*STEP).to_string(),"time_kind":"simulated","data_origin":"simulator",
+            "boards":[{"board_id":1,"protocol_version":6,"core_version":"0x0001003a","local_anchor_sample0":"0","common_anchor_sample0":"0",
+                "time_qualified":false,"synchronization_id":"fixture","provenance":{}}],
+            "inputs":[{"id":0,"board_id":1,"board_input":0,"antenna":"B","polarization":"Y"},
+                {"id":1,"board_id":1,"board_input":1,"antenna":"A","polarization":"X"},
+                {"id":2,"board_id":1,"board_input":2,"antenna":"B","polarization":"X"},
+                {"id":3,"board_id":1,"board_input":3,"antenna":"A","polarization":"Y"}],
+            "selected_blocks":[0,15],"assignments":[{"node_id":"spark-fixture","blocks":[0,15]}],
+            "science":{"receiver_observation_id":"observation-1","receiver_session_id":"session-1","spectrum_origin_sample0":ORIGIN.to_string(),
+                "visibility_phase_center":phase(1),"approval_constraints":[],"grid_binding":{},
+                "metadata":{"fixture":true},
+                "environment":{"array":{"origin":{"longitude_deg":0,"latitude_deg":0,"height_m":0},
+                    "antennas":[{"id":"A","enu_m":[0,0,0]},{"id":"B","enu_m":[100,0,0]}]}},
+                "model":{"board_times":[{"board_id":1,"time":{"kind":"simulated","anchor_sample0":ORIGIN.to_string(),
+                    "anchor_tai_ns":"1700000037000000000"}}]}}
+        })).unwrap(),
+    };
+    m.validate().unwrap();
+    (publish, m)
+}
+
+fn phase(revision: u64) -> Value {
+    json!({"direction":{"frame":"icrs","ra_deg": if revision == 1 {90.0}else{100.0},"dec_deg":0.0},
+        "revision_id":revision.to_string(),"compensation":"tracking"})
+}
+
+fn product(manifest: &Manifest, first: u64, n: u64, revision: u64, missing: bool) -> Arc<Row> {
+    let begin = ORIGIN + first * STEP;
+    let mut row = Row {
+        start: begin,
+        end: begin + n * STEP,
+        dump_index: 31 + revision,
+        sum: Vec::new(),
+        count: Vec::new(),
+        flags: Vec::new(),
+        provenance: Value::Null,
+    };
+    let mut runs = Vec::new();
+    for block in [15, 0] {
+        let mut pair_count = [0; 10];
+        let mut pair_flags = [0; 10];
+        for index in 0..n {
+            let valid = [!(missing && block == 15 && index == 0), true, true, true];
+            let per_input = valid.map(|v| if v { 0 } else { 1 });
+            runs.push(json!({"first_sample0":(begin+index*STEP).to_string(),"spectra":1,"block":block,
+                "valid_inputs":valid.map(u8::from),"flags":per_input,
+                "contexts":[{"correction_id":11,"model_tag":revision,"effective_sample0":begin,"configuration_crc32":99}]}));
+            for (pi, [a, b]) in manifest.contract.pairs().into_iter().enumerate() {
+                pair_count[pi] += u64::from(valid[a as usize] && valid[b as usize]);
+                pair_flags[pi] |= per_input[a as usize] | per_input[b as usize];
+            }
+        }
+        let iq = [(0, 2), (3, 0), (4, 0), (1, 0)];
+        for _ in 0..256 {
+            for (pi, [a, b]) in manifest.contract.pairs().into_iter().enumerate() {
+                let (ar, ai) = iq[a as usize];
+                let (br, bi) = iq[b as usize];
+                row.count.push(pair_count[pi]);
+                row.flags.push(pair_flags[pi]);
+                let pairs = pair_count[pi] as i64;
+                row.sum
+                    .extend([pairs * (ar * br + ai * bi), pairs * (ai * br - ar * bi)]);
+            }
+        }
+    }
+    row.provenance = json!({"schema":"xengine.valid-runs.v1","spectrum_origin_sample0":ORIGIN.to_string(),
+        "stride":STEP,"expected_spectra":n,"integration_spectra":n.to_string(),"integration_revision":revision.to_string(),
+        "close_reason":"complete","valid_runs":runs,"visibility_phase_center":phase(revision)});
+    Arc::new(row)
+}
+
+fn ms_python() -> Option<String> {
+    let python = std::env::var("MSWRITER_TEST_PYTHON")
+        .ok()
+        .unwrap_or_else(|| "python3".into());
+    if Command::new(&python)
+        .args(["-B", "-c", "import casacore, erfa"])
+        .status()
+        .is_ok_and(|r| r.success())
+    {
+        Some(python)
+    } else {
+        assert!(
+            std::env::var_os("MSWRITER_TEST_PYTHON").is_none(),
+            "explicit MS test interpreter cannot import dependencies"
+        );
+        eprintln!("MS integration tests require apps/mswriter/python/requirements.txt");
+        None
+    }
+}
+
+#[test]
+fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
+    let ms = ms_python();
+    let mut writer = WriterProcess::launch();
+    let modes: &[_] = if ms.is_some() {
+        &["both", "ms", "hdf5"]
+    } else {
+        &["hdf5"]
+    };
+    for (index, mode) in modes.iter().enumerate() {
+        let (socket, mut manifest) = manifest(&writer, 1 + index as u32);
+        if *mode == "ms" {
+            manifest.contract.time_kind = "relative".into();
+            manifest.contract.science["sky_time"] = json!({"source":"system_pps","mapping_id":"1",
+                "boards":{"1":{"anchor_raw_sample0":(ORIGIN+8_000).to_string(),
+                    "anchor_utc_ns":"1700000000000000000","utc_label_source":"synchronized_system_clock"}}});
+            manifest.contract.science["raw_sample0_offsets"] = json!({"1":"8000"});
+        }
+        writer.arm(&manifest, mode);
+        let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+        publisher.row(product(&manifest, 0, 4, 1, false));
+        publisher.event(json!({"type":"integration_scheduled","integration_spectra":"3","integration_revision":"2"}));
+        publisher.row(product(&manifest, 4, 3, 2, true));
+        publisher.finish(EndReason::Completed);
+        let status = writer.wait_for(&["SEALED"]);
+        assert_eq!(status["rows_written"], "2");
+        assert_eq!(status["recording_integrity"], "PASS");
+        assert_eq!(status["acquisition_result"], "FAIL");
+        let files = status["files"].as_array().unwrap();
+        assert_eq!(files.len(), if *mode == "both" { 2 } else { 1 });
+        for item in files {
+            let path = PathBuf::from(item["path"].as_str().unwrap());
+            if item["format"] == "hdf5" {
+                let reviewed = review(&path).unwrap();
+                assert_eq!(reviewed["rows"], 2);
+                assert_eq!(reviewed["complete"], true);
+                let file = hdf5::File::open(&path).unwrap();
+                let expected = [
+                    product(&manifest, 0, 4, 1, false),
+                    product(&manifest, 4, 3, 2, true),
+                ];
+                let sum: Vec<_> = expected
+                    .iter()
+                    .flat_map(|row| row.sum.iter().copied())
+                    .collect();
+                let count: Vec<_> = expected
+                    .iter()
+                    .flat_map(|row| row.count.iter().copied())
+                    .collect();
+                let flags: Vec<_> = expected
+                    .iter()
+                    .flat_map(|row| row.flags.iter().copied())
+                    .collect();
+                assert_eq!(
+                    file.dataset("visibility/sum")
+                        .unwrap()
+                        .read_raw::<i64>()
+                        .unwrap(),
+                    sum
+                );
+                assert_eq!(
+                    file.dataset("visibility/valid_count")
+                        .unwrap()
+                        .read_raw::<u64>()
+                        .unwrap(),
+                    count
+                );
+                assert_eq!(
+                    file.dataset("visibility/flags")
+                        .unwrap()
+                        .read_raw::<u32>()
+                        .unwrap(),
+                    flags
+                );
+            } else {
+                let output = Command::new(ms.as_ref().unwrap())
+                    .args(["-B", "-c", include_str!("verify_ms.py")])
+                    .arg(path)
+                    .arg(if *mode == "ms" {
+                        "system_pps"
+                    } else {
+                        "simulated"
+                    })
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_terminal_preserves_partial_and_explicit_stop_seals_a_prefix() {
+    let mut writer = WriterProcess::launch();
+    let (socket, manifest1) = manifest(&writer, 10);
+    writer.arm(&manifest1, "hdf5");
+    let publisher = Publisher::start(socket, &manifest1, 100, vec![]).unwrap();
+    publisher.row(product(&manifest1, 0, 4, 1, false));
+    let wrote = Instant::now() + Duration::from_secs(4);
+    while writer.request("GET", "status", Value::Null).unwrap()["rows_written"] != "1" {
+        assert!(Instant::now() < wrote);
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(publisher);
+    let failed = writer.wait_for(&["FAILED"]);
+    assert_eq!(failed["files"][0]["state"], "PARTIAL");
+    let path = PathBuf::from(failed["files"][0]["path"].as_str().unwrap());
+    assert_eq!(review_committed(&path).unwrap()["committed_rows"], 1);
+    assert!(!path.with_extension("").exists());
+
+    let (socket, manifest2) = manifest(&writer, 11);
+    writer.arm(&manifest2, "hdf5");
+    let mut stop = identity(&manifest2);
+    stop["end_sample0"] = json!((ORIGIN + 4 * STEP).to_string());
+    assert_eq!(
+        writer.write("record/stop", stop)["result"]["state"],
+        "DRAINING"
+    );
+    let publisher = Publisher::start(socket, &manifest2, 100, vec![]).unwrap();
+    publisher.row(product(&manifest2, 0, 4, 1, false));
+    publisher.finish(EndReason::Stopped);
+    let stopped = writer.wait_for(&["SEALED"]);
+    assert_eq!(
+        stopped["actual_end_sample0"],
+        (ORIGIN + 4 * STEP).to_string()
+    );
+    assert_eq!(stopped["acquisition_result"], "ABORTED");
+}
+
+#[test]
+fn ms_prepare_requires_utc_and_phase_center() {
+    if ms_python().is_none() {
+        return;
+    }
+    let mut writer = WriterProcess::launch();
+    let (_socket, mut m) = manifest(&writer, 20);
+    for bad in ["time", "phase"] {
+        let mut invalid = m.clone();
+        if bad == "time" {
+            invalid.contract.time_kind = "relative".into();
+        } else {
+            invalid.contract.science["visibility_phase_center"] = Value::Null;
+        }
+        let mut body = identity(&invalid);
+        body["manifest"] = serde_json::to_value(&invalid).unwrap();
+        body["format"] = json!("ms");
+        let result = writer.write("prepare", body);
+        assert_eq!(result["state"], "FAILED");
+        assert!(
+            result["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(if bad == "time" {
+                    "UTC mapping"
+                } else {
+                    "ICRS phase center"
+                }),
+            "{result}"
+        );
+    }
+    m.contract.time_kind = "relative".into();
+    writer.arm(&m, "hdf5");
+}
+
+#[test]
+fn writer_restart_requires_reconciliation_and_keeps_operation_receipts() {
+    let mut writer = WriterProcess::launch();
+    let (_socket, manifest) = manifest(&writer, 27);
+    let start = writer.arm(&manifest, "hdf5");
+    let partial = writer
+        .root
+        .join("observations")
+        .join(&manifest.contract.observation_id)
+        .join("spark-fixture.h5.partial");
+    assert!(partial.is_file());
+    writer.restart();
+    let status = writer.wait_for(&["RECONCILE_REQUIRED"]);
+    assert_eq!(status["stream_id"], manifest.stream_id);
+    assert!(partial.exists());
+    let id = start["operation_id"].as_str().unwrap();
+    let orig = writer
+        .request("GET", &format!("operations/{id}"), Value::Null)
+        .unwrap();
+    assert_eq!(orig, start);
+    let mut replay = identity(&manifest);
+    replay["operation_id"] = json!(id);
+    assert_eq!(
+        writer.request("POST", "record/start", replay).unwrap(),
+        start
+    );
+    assert_eq!(
+        writer.request("GET", "status", Value::Null).unwrap()["state"],
+        "RECONCILE_REQUIRED"
+    );
+    let mut stop = identity(&manifest);
+    stop["abort"] = json!(true);
+    assert_eq!(
+        writer.write("record/stop", stop)["result"]["state"],
+        "FAILED"
+    );
+    assert!(partial.exists());
+}
+
+#[test]
+#[ignore = "short synthetic local UDP/storage measurement"]
+fn fx_sized_loopback_capacity() {
+    use xengine_config::node::Input;
+
+    let ms = ms_python();
+    let mut writer = WriterProcess::launch();
+    let formats: &[_] = if ms.is_some() {
+        &["hdf5", "ms", "both"]
+    } else {
+        &["hdf5"]
+    };
+    let n = 8192;
+    let windows = 8;
+    for (index, mode) in formats.iter().enumerate() {
+        let (socket, mut m) = manifest(&writer, 50 + index as u32);
+        let c = &mut m.contract;
+        let mut board = c.boards[0].clone();
+        board.board_id = 2;
+        c.boards.push(board);
+        c.inputs = (0..16)
+            .map(|i| Input {
+                id: i,
+                board_id: 1 + (i / 8) as u16,
+                board_input: (i % 8) as u8,
+                antenna: format!("ANT-{:02}", i / 2),
+                polarization: if i % 2 == 0 { "X" } else { "Y" }.into(),
+            })
+            .collect();
+        c.selected_blocks = (8..16).collect();
+        c.assignments[0].blocks = c.selected_blocks.clone();
+        c.end_sample0 = (ORIGIN + n * STEP * windows).to_string();
+        c.integration_spectra = Some(n.to_string());
+        let mut time = c.science["model"]["board_times"][0].clone();
+        time["board_id"] = json!(2);
+        c.science["model"]["board_times"]
+            .as_array_mut()
+            .unwrap()
+            .push(time);
+        c.science["environment"]["array"]["antennas"] = json!((0..8)
+            .map(|i| { json!({"id":format!("ANT-{i:02}"),"enu_m":[i*100,0,0]}) })
+            .collect::<Vec<_>>());
+        m.validate().unwrap();
+        writer.arm(&m, mode);
+        let rows: Vec<_> = (0..windows).map(|ix| {
+            let start = ORIGIN + ix * n * STEP;
+            let ctx = json!({"correction_id":11,"model_tag":1,"effective_sample0":start,"configuration_crc32":99});
+            let valid_runs = (8..16).map(|block| json!({"first_sample0":start.to_string(),"spectra":n,
+                "block":block,"valid_inputs":vec![1;16],"flags":vec![0;16],"contexts":[ctx,ctx]})).collect::<Vec<_>>();
+            Arc::new(Row { start,end:start+n*STEP,dump_index:ix,sum:vec![0;m.cells()*2],
+                count:vec![n;m.cells()],flags:vec![0;m.cells()],provenance:json!({
+                    "schema":"xengine.valid-runs.v1","spectrum_origin_sample0":ORIGIN.to_string(),
+                    "stride":STEP,"expected_spectra":n,"integration_spectra":n.to_string(),"integration_revision":"1",
+                    "close_reason":"complete","valid_runs":valid_runs,"visibility_phase_center":phase(1)}) })
+        }).collect();
+        let started = Instant::now();
+        let publisher = Publisher::start(socket, &m, 1200, vec![]).unwrap();
+        for row in rows {
+            publisher.row(row);
+            thread::sleep(Duration::from_millis(105));
+        }
+        publisher.finish(EndReason::Completed);
+        let status = writer.wait_for(&["SEALED"]);
+        let seconds = started.elapsed().as_secs_f64();
+        let bytes = m.cells() as f64 * 28. * windows as f64;
+        assert_eq!(status["rows_written"], windows.to_string());
+        eprintln!(
+            "{}",
+            json!({"case":mode,"data_origin":"simulator","transport":"loopback_udp_1200",
+            "inputs":16,"bins":2048,"windows":windows,"seconds":seconds,"science_bytes":bytes,
+            "science_mib_per_second":bytes/seconds/(1024.*1024.),"includes_pacing_and_seal":true})
+        );
+    }
+}
+
+#[test]
+fn stalled_storage_preserves_ms_partial_without_blocking_the_publisher() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(interpreter) = ms_python() else {
+        return;
+    };
+    let mut writer = WriterProcess::launch_using(
+        |root| {
+            let path = root.join("python-with-stalled-write");
+            let interpreter = serde_json::to_string(&interpreter).unwrap();
+            fs::write(&path, format!(r#"#!/usr/bin/env python3
+import os
+import sys
+backend = sys.argv[-1].replace("writer.row(payload)", "__import__('time').sleep(4); writer.row(payload)")
+interpreter = {interpreter}
+os.execvp(interpreter, [interpreter, *sys.argv[1:-1], backend])
+"#)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        },
+        2000,
+    );
+    let (socket, manifest) = manifest(&writer, 30);
+    writer.arm(&manifest, "ms");
+    let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+    publisher.row(product(&manifest, 0, 4, 1, false));
+    publisher.row(product(&manifest, 4, 3, 2, false));
+    publisher.finish(EndReason::Completed);
+    let failure = writer.wait_for(&["FAILED"]);
+    assert_eq!(publisher.status()["state"], "SENT");
+    assert_eq!(failure["rows_received"], "2");
+    assert_eq!(failure["rows_written"], "0");
+    assert!(
+        failure["error"].as_str().unwrap().contains("I/O deadline"),
+        "{failure}"
+    );
+    assert_eq!(failure["files"][0]["state"], "PARTIAL");
+    let partial = PathBuf::from(failure["files"][0]["path"].as_str().unwrap());
+    assert!(partial.is_dir() && !partial.with_extension("").exists());
+}
