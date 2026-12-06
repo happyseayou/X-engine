@@ -209,3 +209,45 @@ export function binGroupBounds(bin, width, ownedSet = null) {
  }
  return { start, end };
 }
+
+export function computeZoomRawRange(rawBins, xOfBin, viewMin, viewMax, manualBounds = null) {
+ if (!Array.isArray(rawBins) || !rawBins.length || !finite(viewMin) || !finite(viewMax)) return null;
+ const lo = Math.min(viewMin, viewMax);
+ const hi = Math.max(viewMin, viewMax);
+ const baseBins = manualBounds
+  ? rawBins.filter(b => b >= manualBounds.from && b <= manualBounds.to)
+  : rawBins;
+ if (baseBins.length <= 1) return null;
+ const sorted = baseBins
+  .map(b => ({ b, x: xOfBin(b) }))
+  .filter(p => finite(p.x))
+  .sort((a, b) => a.x - b.x);
+ if (!sorted.length) return null;
+ let i0 = -1, i1 = -1;
+ for (let i = 0; i < sorted.length; i++) {
+  if (sorted[i].x >= lo && sorted[i].x <= hi) {
+   if (i0 === -1) i0 = i;
+   i1 = i;
+  }
+ }
+ if (i0 === -1) return null;
+ const padTol = Math.max(1e-9, (hi - lo) * 0.25);
+ if (i0 > 0 && Math.abs(sorted[i0].x - sorted[i0 - 1].x) <= padTol) i0--;
+ if (i1 < sorted.length - 1 && Math.abs(sorted[i1 + 1].x - sorted[i1].x) <= padTol) i1++;
+ let rawLo = Infinity, rawHi = -Infinity;
+ for (let i = i0; i <= i1; i++) {
+  if (sorted[i].b < rawLo) rawLo = sorted[i].b;
+  if (sorted[i].b > rawHi) rawHi = sorted[i].b;
+ }
+ let covered = 0;
+ for (const b of baseBins) {
+  if (b >= rawLo && b <= rawHi) covered++;
+ }
+ if (covered === 0 || covered >= baseBins.length) return null;
+ return {
+  from: rawLo,
+  to: rawHi,
+  count: covered,
+  baseWidth: Math.max(1, Math.ceil(covered / 512))
+ };
+}

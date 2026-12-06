@@ -10,7 +10,10 @@ cargo build --locked -p xengine-monitor > "$evidence/build.log" 2>&1
 node --check apps/xengine-monitor/web/current.js
 node --check apps/xengine-monitor/web/model.js
 node --check apps/xengine-monitor/web/plots.js
+node --check apps/xengine-monitor/web/astro.js
+node --check apps/xengine-monitor/web/obs3d.js
 node tests/panel_model.cjs > "$evidence/model.log"
+node tests/panel_astro.cjs > "$evidence/astro.log"
 XENGINE_TEST_OUTPUT="$evidence/browser" node tests/panel_browser.cjs > "$evidence/browser.log" 2>&1
 python3 - "$evidence" <<'PY'
 import json,pathlib,re,sys

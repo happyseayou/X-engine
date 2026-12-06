@@ -167,6 +167,7 @@ struct View {
     compute: Value,
     thread_affinity: BTreeMap<String, affinity::Evidence>,
     coverage: Option<quality::Coverage>,
+    observation_geometry: Value,
 }
 impl Default for View {
     fn default() -> Self {
@@ -204,6 +205,7 @@ impl Default for View {
             compute: Value::Null,
             thread_affinity: BTreeMap::new(),
             coverage: None,
+            observation_geometry: Value::Null,
         }
     }
 }
@@ -257,6 +259,125 @@ impl View {
     }
 }
 fn c_integer(c:&Option<Contract>)->bool {c.as_ref().is_some_and(|c|c.integration_spectra.is_some())}
+
+fn extract_time_anchor(req: &Value) -> Value {
+    let time = req
+        .get("board_times")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("time"))
+        .or_else(|| req.get("time"));
+    let Some(obj) = time.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["kind", "anchor_sample0", "anchor_tai_ns", "batch_start_sample0", "utc"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                out.insert(key.into(), v.clone());
+            }
+        }
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
+}
+
+fn extract_model_summary(req: &Value) -> Value {
+    let Some(obj) = req.as_object() else {
+        return Value::Null;
+    };
+    let mut out = serde_json::Map::new();
+    for key in [
+        "revision_id",
+        "purpose",
+        "target",
+        "delay_center",
+        "observation_mode",
+        "compensation",
+        "qualification",
+        "qualification_step",
+        "tone_hz",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                out.insert(key.into(), v.clone());
+            }
+        }
+    }
+    let anchor = extract_time_anchor(req);
+    if !anchor.is_null() {
+        out.insert("time_anchor".into(), anchor);
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
+}
+
+fn extract_source_summary(src: &Value) -> Value {
+    if let Some(req) = src.get("runtime").and_then(|r| r.get("request")).filter(|v| v.is_object()) {
+        return extract_model_summary(req);
+    }
+    if let Some(session) = src
+        .get("configuration")
+        .and_then(|c| c.get("session"))
+        .filter(|v| v.is_object())
+    {
+        return extract_model_summary(session);
+    }
+    Value::Null
+}
+
+pub(super) fn initial_observation_geometry(c: &Contract) -> Value {
+    let array = c.science.get("environment").and_then(|e| e.get("array")).cloned().unwrap_or(Value::Null);
+    let band_hz = c.science.get("environment").and_then(|e| e.get("band_hz")).cloned().unwrap_or(Value::Null);
+    let time = c.science.get("environment").and_then(|e| e.get("time")).cloned().unwrap_or(Value::Null);
+    let receiver = extract_model_summary(&c.science["model"]);
+    let source = extract_source_summary(&c.science["initial_evidence"]["source"]);
+    if array.is_null() && receiver.is_null() && source.is_null() && band_hz.is_null() && time.is_null() {
+        return Value::Null;
+    }
+    json!({
+        "schema": "xengine.observation-geometry.v1",
+        "array": array,
+        "band_hz": band_hz,
+        "time": time,
+        "receiver": receiver,
+        "source": source,
+    })
+}
+
+fn update_observation_geometry(geom: &mut Value, evidence: &Value) {
+    let req = &evidence["model_batch"]["payload"]["request"];
+    if !req.is_object() {
+        return;
+    }
+    let summary = extract_model_summary(req);
+    if summary.is_null() {
+        return;
+    }
+    if !geom.is_object() {
+        *geom = json!({
+            "schema": "xengine.observation-geometry.v1",
+            "array": Value::Null,
+            "band_hz": Value::Null,
+            "time": Value::Null,
+            "receiver": Value::Null,
+            "source": Value::Null,
+        });
+    }
+    match evidence["kind"].as_str() {
+        Some("receiver") => {
+            geom["receiver"] = summary;
+            if geom["array"].is_null() && req["array"].is_object() {
+                geom["array"] = req["array"].clone();
+            }
+            if geom["band_hz"].is_null() && req["band_hz"].is_array() {
+                geom["band_hz"] = req["band_hz"].clone();
+            }
+        }
+        Some("source") => {
+            geom["source"] = summary;
+        }
+        _ => {}
+    }
+}
 struct Engine {
     config: Config,
     owner: Mutex<Ownership>,
@@ -333,7 +454,7 @@ impl Engine {
     fn status(&self) -> Value {
         let own = self.owner.lock();
         let v = self.view.lock();
-        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+        json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"observation_geometry":v.observation_geometry,"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":v.writer_active,"recording":v.recording,"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),"base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -424,8 +545,12 @@ impl Engine {
             let a: Vec<Approval> = serde_json::from_value(b["approvals"].clone())?;
             approvals::validate_all(&c, &a)?;
             *self.view.lock() = View::default();
-            self.view.lock().state = "PROBING".into();
-            self.view.lock().display = monitor::Display::start(c.clone(), approvals::PacketApprovals::new(&c, &a)?, &self.config);
+            {
+                let mut v = self.view.lock();
+                v.state = "PROBING".into();
+                v.observation_geometry = initial_observation_geometry(&c);
+                v.display = monitor::Display::start(c.clone(), approvals::PacketApprovals::new(&c, &a)?, &self.config);
+            }
             let owner = Ownership {
                 contract: Some(c.clone()),
                 approvals: a.clone(),
@@ -1326,6 +1451,7 @@ where
                                 w.event(json!({"type":"model_loaded","evidence":cmd.body["evidence"]}))?;
                             }
                             v.loaded_models.extend(loaded);
+                            update_observation_geometry(&mut v.observation_geometry, &cmd.body["evidence"]);
                             return Ok(json!({"loaded":true}));
                         }
                         let next: Vec<Approval> =
@@ -3079,5 +3205,69 @@ mod tests {
         assert_eq!(receipt, first);
         server.abort();
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn observation_geometry_extracts_and_updates_from_science_and_loaded_evidence() {
+        let (mut c, _) = tests::fixture(1, 1, 0, false);
+        assert!(initial_observation_geometry(&c).is_null());
+        c.science["environment"] = json!({
+            "array": {
+                "origin": {"longitude_deg": 116.0, "latitude_deg": 40.0, "height_m": 50.0},
+                "reference_antenna": "A0",
+                "antennas": [{"id": "A0", "enu_m": [0.0, 0.0, 0.0]}]
+            },
+            "band_hz": [180_000_000.0, 220_000_000.0],
+            "time": {"kind": "simulated", "utc": "2026-12-06T08:00:00Z"}
+        });
+        c.science["model"] = json!({
+            "revision_id": "1",
+            "purpose": "receiver",
+            "target": {"frame": "icrs", "ra_deg": 180.0, "dec_deg": 30.0},
+            "compensation": "tracking",
+            "board_times": [{"board_id": 0, "time": {"kind": "simulated", "anchor_sample0": "0", "anchor_tai_ns": "1796544000000000000", "batch_start_sample0": "320000000"}}],
+            "input_map": [{"global_input": 0}]
+        });
+        c.science["initial_evidence"] = json!({
+            "source": {
+                "configuration": {
+                    "session": {
+                        "target": {"frame": "icrs", "ra_deg": 180.0, "dec_deg": 30.0},
+                        "tone_hz": 220_000_000
+                    }
+                }
+            }
+        });
+        let mut geom = initial_observation_geometry(&c);
+        assert_eq!(geom["schema"], "xengine.observation-geometry.v1");
+        assert_eq!(geom["array"]["reference_antenna"], "A0");
+        assert_eq!(geom["receiver"]["compensation"], "tracking");
+        assert!(geom["receiver"].get("input_map").is_none());
+        assert_eq!(geom["receiver"]["time_anchor"]["kind"], "simulated");
+        assert_eq!(geom["source"]["tone_hz"], 220_000_000);
+
+        let ev_rx = json!({
+            "kind": "receiver",
+            "model_batch": {"payload": {"request": {
+                "revision_id": "2",
+                "target": {"frame": "icrs", "ra_deg": 185.0, "dec_deg": 32.0},
+                "compensation": "off"
+            }}}
+        });
+        update_observation_geometry(&mut geom, &ev_rx);
+        assert_eq!(geom["receiver"]["revision_id"], "2");
+        assert_eq!(geom["receiver"]["compensation"], "off");
+        assert_eq!(geom["array"]["reference_antenna"], "A0");
+
+        let ev_src = json!({
+            "kind": "source",
+            "model_batch": {"payload": {"request": {
+                "revision_id": "3",
+                "target": {"frame": "icrs", "ra_deg": 190.0, "dec_deg": 28.0},
+                "tone_hz": 240_000_000
+            }}}
+        });
+        update_observation_geometry(&mut geom, &ev_src);
+        assert_eq!(geom["source"]["revision_id"], "3");
+        assert_eq!(geom["source"]["target"]["ra_deg"], 190.0);
     }
 }

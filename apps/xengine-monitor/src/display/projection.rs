@@ -17,11 +17,23 @@ fn f_view(selection: &Selection) -> bool {
     selection.view.as_deref() == Some("fengine")
 }
 
+fn obs_view(selection: &Selection) -> bool {
+    selection.view.as_deref() == Some("observation")
+}
+
 fn fast_chart(selection: &Selection) -> bool {
     f_view(selection) && selection.chart.as_deref() != Some("autos")
 }
 
 pub(super) fn period(selection: &Selection) -> Duration {
+    if obs_view(selection) {
+        let hz = match selection.profile.as_deref() {
+            Some("low") => 1,
+            Some("high") => 5,
+            _ => 2,
+        };
+        return Duration::from_nanos(1_000_000_000 / hz);
+    }
     let hz = match selection.profile.as_deref() {
         Some("low") => 2,
         Some("high") if fast_chart(selection) => 30,
@@ -75,11 +87,29 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
         "packets",
         "quarantined_packets",
         "late_packets",
+        "latest_sample0",
+        "center_hz",
+        "sample_rate_hz",
         "window_start_sample0",
         "window_end_sample0",
     ] {
         if let Some(value) = source.get(key) {
             backend[key] = value.clone();
+        }
+    }
+    if !low(selection) {
+        if let Some(geom) = source.get("observation_geometry").filter(|v| !v.is_null()) {
+            if selection.view.as_deref() == Some("observation") || geom.to_string().len() <= 8192 {
+                backend["observation_geometry"] = geom.clone();
+            } else if let Some(obj) = geom.as_object() {
+                let mut compact = serde_json::Map::new();
+                for key in ["schema", "band_hz", "time", "receiver", "source"] {
+                    if let Some(v) = obj.get(key) {
+                        compact.insert(key.into(), v.clone());
+                    }
+                }
+                backend["observation_geometry"] = Value::Object(compact);
+            }
         }
     }
     let models = model_status(&source["model_status"]);
@@ -168,6 +198,92 @@ mod tests {
             assert_eq!(models[id]["actual"], json!({"segment_id":"78","revision_id":"1","correction_flags":1}));
         }
         assert!(models.to_string().len() < LOW_STATUS_BYTES / 2);
+    }
+
+    #[test]
+    fn observation_geometry_is_forwarded_in_normal_view_and_bounded_in_low_profile() {
+        let shared = std::sync::Arc::new(super::super::Shared {
+            url: "http://127.0.0.1:0".into(),
+            client: reqwest::Client::new(),
+            slots: std::sync::atomic::AtomicU8::new(0),
+            status: parking_lot::RwLock::new(json!({
+                "state": "RECEIVING",
+                "valid_data": true,
+                "latest_sample0": "1024538980352",
+                "center_hz": 200000000.0,
+                "sample_rate_hz": 320000000,
+                "observation_geometry": {
+                    "schema": "xengine.observation-geometry.v1",
+                    "array": {
+                        "origin": {"longitude_deg": 116.0, "latitude_deg": 40.0, "height_m": 50.0},
+                        "reference_antenna": "A0",
+                        "antennas": (0..256).map(|i| json!({"id": format!("A{i}"), "enu_m": [i as f64, 0.0, 0.0]})).collect::<Vec<_>>()
+                    },
+                    "receiver": {"compensation": "tracking", "target": {"frame": "icrs", "ra_deg": 180.0, "dec_deg": 30.0}},
+                    "source": {"target": {"frame": "icrs", "ra_deg": 180.0, "dec_deg": 30.0}}
+                }
+            })),
+            boards: parking_lot::RwLock::new(json!([])),
+            network: parking_lot::RwLock::new(json!({})),
+            frames: std::array::from_fn(|_| parking_lot::RwLock::new(None)),
+        });
+        let obs_sel = Selection { view: Some("observation".into()), profile: Some("auto".into()), ..Selection::default() };
+        let obs_payload: Value = serde_json::from_str(&status(&shared, &obs_sel, 0)).unwrap();
+        assert_eq!(obs_payload["backend"]["observation_geometry"]["array"]["antennas"].as_array().unwrap().len(), 256);
+        assert_eq!(obs_payload["backend"]["latest_sample0"], "1024538980352");
+
+        let sci_sel = Selection { view: Some("science".into()), profile: Some("auto".into()), ..Selection::default() };
+        let sci_payload: Value = serde_json::from_str(&status(&shared, &sci_sel, 0)).unwrap();
+        assert!(sci_payload["backend"]["observation_geometry"].get("array").is_none());
+        assert_eq!(sci_payload["backend"]["observation_geometry"]["receiver"]["compensation"], "tracking");
+
+        let low_sel = Selection { view: Some("observation".into()), profile: Some("low".into()), ..Selection::default() };
+        let low_raw = status(&shared, &low_sel, 0);
+        assert!(low_raw.len() <= LOW_STATUS_BYTES);
+    }
+
+    #[test]
+    fn observation_frame_keeps_matrix_and_strips_heavy_traces() {
+        assert_eq!(
+            period(&Selection {
+                view: Some("observation".into()),
+                ..Selection::default()
+            }),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            period(&Selection {
+                view: Some("observation".into()),
+                profile: Some("high".into()),
+                ..Selection::default()
+            }),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            period(&Selection {
+                view: Some("observation".into()),
+                profile: Some("low".into()),
+                ..Selection::default()
+            }),
+            Duration::from_secs(1)
+        );
+        let raw_frame = json!({
+            "science": {
+                "sequence": "42",
+                "bins": [0, 1, 2],
+                "traces": [{"target": 1, "real": [1, 2, 3], "imag": [0, 0, 0]}],
+                "auto_db": [[10.0, 11.0, 12.0]],
+                "matrix": [{"i": 0, "j": 1, "mean": [0.0, -10.0], "coherence": 1.0, "count": "10", "flags": 0}],
+                "contexts": {"valid_runs": []}
+            },
+            "fast": {"sequence": "99", "bins": [0, 1]}
+        });
+        let sel = Selection { view: Some("observation".into()), profile: Some("auto".into()), ..Selection::default() };
+        let projected: Value = serde_json::from_slice(&frame(raw_frame, &sel, &json!({})).unwrap()).unwrap();
+        assert!(projected["fast"].is_null());
+        assert_eq!(projected["science"]["traces"], json!([]));
+        assert_eq!(projected["science"]["bins"], json!([]));
+        assert_eq!(projected["science"]["matrix"].as_array().unwrap().len(), 1);
     }
 }
 
@@ -283,7 +399,7 @@ pub(super) fn frame(mut frame: Value, selection: &Selection, catalog: &Value) ->
         if selection.chart.as_deref() != Some("autos") {
             science["auto_db"] = json!([]);
         }
-        if f_view(selection) || selection.chart.as_deref() == Some("trend") {
+        if f_view(selection) || obs_view(selection) || selection.chart.as_deref() == Some("trend") {
             science["traces"] = json!([]);
             if selection.chart.as_deref() != Some("autos") {
                 science["bins"] = json!([]);

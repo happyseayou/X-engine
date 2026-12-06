@@ -388,6 +388,7 @@ async fn session(socket: WebSocket, guard: Slot) {
                             selection=Some(v);
                             ready=true;
                             sent_at=None;
+                            next_plot=std::time::Instant::now();
                             previous_key.clear();
                             s.frames[guard.1].write().take();
                         },

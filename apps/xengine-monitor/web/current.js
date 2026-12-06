@@ -1,8 +1,15 @@
 import {
   finite, phase, oriented, quality, History, trend, relativeSeconds,
-  frequency, dataUTC, receiveCounters, formatCompact, findPeak, phaseStats, binGroupBounds
+  frequency, dataUTC, receiveCounters, formatCompact, findPeak, phaseStats, binGroupBounds, computeZoomRawRange
 } from './model.js';
 import { line, Heatmap, Waterfall, phasor, drawWaterfallOverlay, sparkline, colors } from './plots.js';
+import {
+  C_MPS, SIDEREAL_DAY_S, PREVIEW_PRESETS, sample0ToUtcMs, snapshotAnchorUtcMs, utcMsToJd, lstDeg, wrap180,
+  normalizeObservationMode, modeMeta, resolveDirectionSpec, resolveDelayCenter,
+  angularSeparationDeg, computePerAntennaDelays, sampleTrajectory,
+  predictTransitRiseSet, computeUvwData, computeFringePrediction, alignMeasuredFringeSamples
+} from './astro.js';
+import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison } from './obs3d.js';
 
 const $ = id => document.getElementById(id);
 
@@ -68,6 +75,26 @@ const plotGeoms = {};
 const renderedSeries = {};
 const refinedPeaks = new Map();
 let refineState = null;
+let autoZoomRange = null;
+let zoomSyncTimer = null;
+let matrixLockedRef = null;
+
+let liveGeometry = null;
+let obsPreviewMode = false;
+let obsPlaying = false;
+let obsLastPlayTick = 0;
+let obsTimeOffsetMin = 0;
+let uvwSubTab = 'uv';
+let lastObsState = null;
+let obsSnapshotAnchorMs = null;
+let fringeSamples = [];
+let fringeKey = '';
+let fringeAnchorIndex = 0;
+let fringeZoomX = null;
+const fringeZoomY = { signed: null, amp: null };
+let fringeDrag = null;
+let fringeHoverTs = null;
+const obsScene = new Observation3DScene($('obs3dCanvas'), () => { if (tab === 'observation') dirty = true; });
 
 const units = {
   frequencyUnit: ['mhz', 'fft', 'raw'],
@@ -94,6 +121,7 @@ for (const [id, values] of Object.entries(units)) {
     if (id === 'frequencyUnit') {
       $('frequencyUnitF').value = $('frequencyUnit').value;
       zoom.spectrum = null; zoom.fastSpectrum = null; zoom.autos = null;
+      applyAutoZoomRange(null);
       peakHoldMap.science.clear(); peakHoldMap.fast.clear();
     }
     if (id === 'amplitudeUnit') {
@@ -415,17 +443,113 @@ function matrixAxes(n) {
     el.replaceChildren(...Array.from({ length: n }, (_, index) => {
       const label = document.createElement('span');
       if (index % stride === 0) label.textContent = String(index);
+      if (id === 'matrixRows') {
+        label.title = `点击锁定/解锁参考输入 ${index}`;
+        label.classList.toggle('locked', matrixLockedRef === index);
+        label.onclick = () => {
+          if (!catalog || paused) return;
+          if (matrixLockedRef === index) {
+            setMatrixLockedRef(null);
+          } else {
+            setMatrixLockedRef(index);
+            if (selected.reference !== index) {
+              $('reference').value = String(index);
+              choose();
+            }
+          }
+        };
+      }
       return label;
     }));
   }
+}
+
+function defaultMatrixLegend() {
+  return matrixLockedRef !== null
+    ? `参考 ${matrixLockedRef} 已锁定 · 点击任一输入切换目标 / 双击或点徽章解锁`
+    : '双击锁定参考 · 锁定时单击任选另一目标 · Shift+点击多选';
+}
+
+function updateMatrixLockVisuals() {
+  const n = catalog?.inputs?.length || 0;
+  const badge = $('matrixLockBadge');
+  const rowLock = $('matrixRowLock');
+  if (badge) {
+    if (matrixLockedRef !== null && matrixLockedRef < n) {
+      const ant = catalog?.inputs?.[matrixLockedRef]?.antenna;
+      badge.hidden = false;
+      badge.textContent = `锁定参考 ${matrixLockedRef}${ant ? '·' + ant : ''} ×`;
+    } else {
+      badge.hidden = true;
+    }
+  }
+  if (rowLock) {
+    if (matrixLockedRef !== null && n > 0 && matrixLockedRef < n) {
+      rowLock.hidden = false;
+      rowLock.style.cssText = `top:${100 * matrixLockedRef / n}%;height:${100 / n}%`;
+    } else {
+      rowLock.hidden = true;
+    }
+  }
+  const rowsWrap = $('matrixRows');
+  if (rowsWrap) {
+    [...rowsWrap.children].forEach((el, idx) => el.classList.toggle('locked', idx === matrixLockedRef));
+  }
+  put('matrixLegend', defaultMatrixLegend());
+}
+
+function setMatrixLockedRef(refIndex) {
+  const n = catalog?.inputs?.length || 0;
+  matrixLockedRef = (refIndex !== null && Number.isInteger(refIndex) && refIndex >= 0 && refIndex < n) ? refIndex : null;
+  updateMatrixLockVisuals();
+}
+
+if ($('matrixLockBadge')) {
+  $('matrixLockBadge').onclick = () => setMatrixLockedRef(null);
+}
+
+function mergeObservationGeometry(incoming) {
+  if (!incoming || typeof incoming !== 'object') return;
+  liveGeometry = {
+    ...(liveGeometry || {}),
+    ...incoming,
+    array: incoming.array || liveGeometry?.array || null,
+    band_hz: incoming.band_hz || liveGeometry?.band_hz || null,
+    time: incoming.time || liveGeometry?.time || null,
+    receiver: incoming.receiver || liveGeometry?.receiver || null,
+    source: incoming.source || liveGeometry?.source || null
+  };
+  if (tab === 'observation') dirty = true;
+}
+
+function syncObsBaselineSelectors(inputs) {
+  const refSel = $('obsRefSelect'), tgtSel = $('obsTargetSelect');
+  if (!refSel || !tgtSel) return;
+  const list = inputs?.length ? inputs : (PREVIEW_PRESETS[$('prevPreset')?.value || 'ring8'].array.antennas.map((a, id) => ({ id, antenna: a.id, polarization: 'X' })));
+  const opts = list.map((inp, idx) => new Option(`${idx}·${inp.antenna}${inp.polarization ? '/' + inp.polarization : ''}`, String(idx)));
+  refSel.replaceChildren(...opts);
+  tgtSel.replaceChildren(...list.map((inp, idx) => new Option(`${idx}·${inp.antenna}${inp.polarization ? '/' + inp.polarization : ''}`, String(idx))));
+  const rVal = selected.reference < list.length ? selected.reference : 0;
+  const tVal = selected.spectrum_target < list.length ? selected.spectrum_target : (list.length > 1 ? 1 : 0);
+  refSel.value = String(rVal);
+  tgtSel.value = String(tVal);
 }
 
 function configure(c) {
   if (!c?.inputs?.length || !c.raw_bins?.length) return;
   const key = JSON.stringify([c.observation_id, c.receiver_session_id, c.source_session_id, c.context_hash, c.sky_time?.mapping_id, c.raw_sample0_offsets, c.inputs, c.raw_bins]);
   catalog = c;
+  if (c.observation_geometry || c.array) {
+    mergeObservationGeometry({
+      ...(c.observation_geometry || {}),
+      array: c.observation_geometry?.array || c.array,
+      band_hz: c.observation_geometry?.band_hz || c.band_hz
+    });
+  }
   if (key === identity) return;
   identity = key; invalidated = false; localCoalesced = 0;
+  autoZoomRange = null;
+  if (matrixLockedRef !== null && matrixLockedRef >= c.inputs.length) matrixLockedRef = null;
   clearData();
   ownedBins = new Set(c.raw_bins);
   $('reference').replaceChildren(...c.inputs.map((input, index) => new Option(`${index} · ${input.antenna}/${input.polarization} · B${input.board_id}/ADC${input.board_input}`, index)));
@@ -456,7 +580,9 @@ function configure(c) {
   }
   publishIdentity(c);
   populateInputs(c.inputs);
+  syncObsBaselineSelectors(c.inputs);
   matrixAxes(c.inputs.length);
+  updateMatrixLockVisuals();
   renderTargetChips();
   updateFrequency();
   put('skyTime', c.sky_time?.mapping_id ? `系统时钟与 PPS · ${c.sky_time.mapping_id}` : 'UTC 映射尚未确认');
@@ -550,6 +676,50 @@ function accept(value) {
     }
     scienceSequence = s.sequence;
     meters.science++;
+    if (!obsPreviewMode && s.matrix?.length) {
+      const refIdx = selected.reference ?? 0;
+      const tgtIdx = selected.spectrum_target ?? targetIds()[0] ?? (refIdx === 0 ? 1 : 0);
+      const cell = s.matrix.find(p => matching(p, refIdx, tgtIdx));
+      if (cell?.mean && finite(cell.mean[0]) && finite(cell.mean[1])) {
+        const re = cell.mean[0];
+        const im = cell.mean[1] * (tgtIdx > refIdx ? -1 : 1);
+        const ph = phase(re, im);
+        const amp = Math.hypot(re, im);
+        if (finite(ph) && finite(amp)) {
+          const modeNow = liveGeometry?.receiver ? normalizeObservationMode(liveGeometry.receiver) : 'tracking';
+          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}`;
+          if (fKey !== fringeKey) {
+            fringeSamples = [];
+            fringeKey = fKey;
+            fringeAnchorIndex = 0;
+            fringeZoomX = null;
+          }
+          if (fringeSamples.at(-1)?.sequence !== s.sequence) {
+            let midSample0 = s.end_sample0 || s.start_sample0;
+            if (s.start_sample0 && s.end_sample0) {
+              try {
+                midSample0 = String((BigInt(s.start_sample0) + BigInt(s.end_sample0)) / 2n);
+              } catch {}
+            }
+            const tInfo = midSample0 ? sample0ToUtcMs(midSample0, catalog, liveGeometry) : null;
+            const utcMs = tInfo?.utcMs ?? Date.now();
+            fringeSamples.push({
+              sequence: s.sequence,
+              utcMs,
+              re,
+              im,
+              amp,
+              phaseDeg: ph,
+              coherence: cell.coherence
+            });
+            if (fringeSamples.length > 3600) {
+              fringeSamples.shift();
+              if (fringeAnchorIndex > 0) fringeAnchorIndex--;
+            }
+          }
+        }
+      }
+    }
     if (tab === 'science') {
       histories.science.push({ ...s, matrix: s.matrix.filter(p => targetIds().some(t => matching(p, selected.reference, t))), bins: undefined, traces: undefined, auto_db: undefined }, key);
       const trace = s.traces?.find(t => t.target === selected.spectrum_target);
@@ -575,8 +745,14 @@ function accept(value) {
   }
   const profile = value.profile || $('profile').value;
   put('displayMode', profile === 'low' ? ($('profile').value === 'auto' ? '自动 · 低带宽' : '低带宽') : profile === 'high' ? '高刷' : '自动');
-  connection('实时显示');
-  notice(value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
+  if (tab === 'observation') {
+    const obsHz = profile === 'high' ? 5 : profile === 'low' ? 1 : 2;
+    connection(liveGeometry?.array ? '实时观测几何' : '实时显示');
+    notice(`${obsHz} Hz 状态与矩阵驱动 · 3D、UVW 与条纹预测对比实时计算`);
+  } else {
+    connection('实时显示');
+    notice(value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
+  }
   dirty = true;
 }
 
@@ -614,6 +790,7 @@ function health(value) {
   status = value.backend;
   lastStatus = performance.now();
   publishIdentity(status);
+  if (status?.observation_geometry) mergeObservationGeometry(status.observation_geometry);
   const state = status?.state || '—';
   const labels = { MATCHED: '模型匹配', WAITING: '待首包', STALE: '数据过期', INVALID: '补偿标志异常', FAULT: '接收故障', IDLE: '未接收' };
   const modelRows = Object.entries(status?.model_status || {}).map(([board, model]) => {
@@ -625,10 +802,13 @@ function health(value) {
   $('modelStatus').replaceChildren(...(modelRows.length ? modelRows : ['未接收']));
   if (prior && catalog?.observation_id === prior && status?.observation_id && status.observation_id !== prior) {
     catalog = null;
+    liveGeometry = status?.observation_geometry || null;
+    obsSnapshotAnchorMs = null;
     identity = '';
     clearData();
-    updateSubscription(!paused && tab !== 'overview');
+    updateSubscription(!paused && tab !== 'overview' && tab !== 'observation');
     if (tab === 'overview') readDetails();
+    if (tab === 'observation') refreshObservationDetails();
   }
   put('state', state);
   put('receiveState', state === 'RECEIVING' ? '接收中' : state);
@@ -650,8 +830,46 @@ function health(value) {
   } else if (tab === 'overview') {
     connection('状态已连接');
     notice('节点状态每秒更新');
+  } else if (tab === 'observation') {
+    connection(liveGeometry?.array ? '实时观测几何' : '状态已连接');
+    notice(liveGeometry?.array ? '1 Hz 状态驱动 · 3D 与 UVW 实时计算' : '后端未上报几何 · 可使用演练预览');
   }
   if (tab === 'fengine') compactBoards(value.boards);
+  if (tab === 'observation') dirty = true;
+}
+
+async function refreshObservationDetails() {
+  try {
+    const [stRes, catRes] = await Promise.all([
+      fetch('/api/monitor/v1/status', { cache: 'no-store' }),
+      fetch('/api/monitor/v1/catalog', { cache: 'no-store' })
+    ]);
+    if (stRes.ok) {
+      const stVal = await stRes.json();
+      if (stVal.backend) {
+        status = stVal.backend;
+        lastStatus = performance.now();
+        publishIdentity(status);
+        if (status.observation_geometry) mergeObservationGeometry(status.observation_geometry);
+      }
+    }
+    if (catRes.ok) {
+      const catVal = await catRes.json();
+      if (catVal.observation_geometry || catVal.array) {
+        mergeObservationGeometry({
+          ...(catVal.observation_geometry || {}),
+          array: catVal.observation_geometry?.array || catVal.array,
+          band_hz: catVal.observation_geometry?.band_hz || catVal.band_hz
+        });
+      }
+      if (catVal.inputs?.length) {
+        if (!catalog) catalog = catVal;
+        syncObsBaselineSelectors(catVal.inputs);
+      }
+    }
+  } catch {}
+  if (!catalog?.inputs?.length) syncObsBaselineSelectors(null);
+  dirty = true;
 }
 
 async function readDetails() {
@@ -786,6 +1004,7 @@ function matrixPaint(science) {
   const outline = $('matrixSelection');
   outline.hidden = false;
   outline.style.cssText = `left:${100 * selected.spectrum_target / n}%;top:${100 * selected.reference / n}%;width:${100 / n}%;height:${100 / n}%`;
+  updateMatrixLockVisuals();
 
   const marksWrap = $('matrixTargets');
   if (marksWrap) {
@@ -861,12 +1080,19 @@ function spectrum(science) {
   const { baseWidth, totalWidth, rawCount } = scienceBinGrouping(science);
   const badge = $('downsampleBadge');
   if (badge) {
+    badge.hidden = false;
     if (baseWidth > 1) {
-      badge.hidden = false;
+      badge.className = 'downsample-badge';
       badge.textContent = `${baseWidth}× 合并`;
-      badge.title = `当前订阅范围共 ${rawCount} 个原始 bin，后端每 ${baseWidth} 个相邻 bin 合并显示；点击谱线或「峰值」可自动锁定精确单 bin`;
+      badge.title = `当前订阅范围共 ${rawCount} 个原始 bin，后端每 ${baseWidth} 个相邻 bin 合并显示；拖拽框选或滚轮放大自动切换 1× 源分辨率`;
+    } else if (autoZoomRange || selected.from !== undefined) {
+      badge.className = 'downsample-badge native';
+      badge.textContent = `1× 源分辨率 · ${rawCount} bin`;
+      badge.title = `已锁定局部区间 ${rawCount} 个原始 bin 的 1× 源分辨率显示（无带宽开销）`;
     } else {
-      badge.hidden = true;
+      badge.className = 'downsample-badge native';
+      badge.textContent = `1× 源分辨率`;
+      badge.title = `当前全部 ${rawCount} 个原始 bin 均以 1× 源分辨率显示`;
     }
   }
 
@@ -1217,8 +1443,403 @@ function fPlot(science, fast) {
   }
 }
 
+function resolveObservationContext() {
+  const hasLiveArray = Boolean(liveGeometry?.array?.antennas?.length);
+  const usingPreview = obsPreviewMode || !hasLiveArray;
+  if (usingPreview) {
+    const presetKey = $('prevPreset')?.value || 'ring8';
+    const preset = PREVIEW_PRESETS[presetKey] || PREVIEW_PRESETS.ring8;
+    const array = structuredClone(preset.array);
+    const lon = Number($('prevSiteLon')?.value);
+    const lat = Number($('prevSiteLat')?.value);
+    if (Number.isFinite(lon)) array.origin.longitude_deg = lon;
+    if (Number.isFinite(lat)) array.origin.latitude_deg = lat;
+    const mode = $('prevMode')?.value || 'tracking';
+    const srcRa = Number($('prevSrcRa')?.value ?? 180);
+    const srcDec = Number($('prevSrcDec')?.value ?? 30);
+    const dcRa = Number($('prevDcRa')?.value ?? 180);
+    const dcDec = Number($('prevDcDec')?.value ?? 30);
+    const azVal = Number($('prevAz')?.value ?? 15);
+    const elVal = Number($('prevEl')?.value ?? 10);
+    const nowMs = Date.now();
+    const sourceSpec = mode === 'ephemeris'
+      ? { frame: 'icrs', ra_deg: srcRa, dec_deg: srcDec, ra_rate_deg_per_hour: 4.5, dec_rate_deg_per_hour: -1.8, epoch_utc_ms: nowMs }
+      : { frame: 'icrs', ra_deg: srcRa, dec_deg: srcDec };
+    let delayCenterSpec = { frame: 'icrs', ra_deg: dcRa, dec_deg: dcDec };
+    if (mode === 'fixed_azel') delayCenterSpec = { frame: 'altaz', az_deg: azVal, el_deg: elVal };
+    else if (mode === 'ephemeris') delayCenterSpec = sourceSpec;
+    if (obsSnapshotAnchorMs === null) obsSnapshotAnchorMs = nowMs;
+    const manualChannels = mode === 'manual'
+      ? array.antennas.map((a, idx) => ({ antenna: a.id, delay_ns: Math.round((idx - array.antennas.length / 2) * 14 * 10) / 10 }))
+      : null;
+    const inputs = array.antennas.map((a, id) => ({ id, board_id: id < 8 ? 1 : 2, board_input: id % 8, antenna: a.id, polarization: 'X' }));
+    return {
+      isLive: false,
+      fallbackPreview: !obsPreviewMode && !hasLiveArray,
+      sourceLabel: obsPreviewMode ? '本地演练预览 (非实时)' : '无实时几何 · 演练预览',
+      array,
+      inputs,
+      site: array.origin,
+      bandHz: preset.band_hz,
+      centerHz: catalog?.center_hz || status?.center_hz || 200e6,
+      mode,
+      sourceSpec,
+      receiverSpec: delayCenterSpec,
+      delayCenterSpec,
+      anchorUtcMs: obsSnapshotAnchorMs,
+      manualChannels,
+      offsetAzDeg: mode === 'offset_tracking' ? azVal : 0,
+      offsetElDeg: mode === 'offset_tracking' ? elVal : 0,
+      baseUtcMs: nowMs,
+      clockLabel: '墙钟演练时间'
+    };
+  }
+
+  const array = liveGeometry.array;
+  const receiver = liveGeometry.receiver || {};
+  const source = liveGeometry.source || {};
+  const mode = normalizeObservationMode(receiver);
+  const sample0 = status?.latest_sample0 || frame?.science?.end_sample0 || null;
+  const timeInfo = sample0ToUtcMs(sample0, catalog, liveGeometry);
+  const baseUtcMs = timeInfo?.utcMs ?? Date.now();
+  const anchorCatalog = catalog?.observation_id === status?.observation_id ? catalog : null;
+  const anchorUtcMs = mode === 'snapshot' ? snapshotAnchorUtcMs(anchorCatalog, liveGeometry) : null;
+  const sourceSpec = source.target || receiver.target || null;
+  const receiverSpec = receiver.target || null;
+  const delayCenterSpec = receiver.delay_center || null;
+  const manualChannels = receiver.qualification_step?.channels || null;
+  const inputs = catalog?.inputs?.length ? catalog.inputs : (status?.inputs || []);
+  const liveActive = status?.state === 'RECEIVING' || Boolean(status?.valid_data);
+  const clockLabel = !timeInfo ? '无 sky_time · 墙钟参考' : timeInfo.qualified ? '硬件已标定 UTC' : `${timeInfo.source} · 非独立TAI标定`;
+
+  return {
+    isLive: liveActive,
+    fallbackPreview: false,
+    sourceLabel: liveActive ? '实时遥测' : `合同几何 (${status?.state || '待机'})`,
+    array,
+    inputs,
+    site: array.origin,
+    bandHz: liveGeometry.band_hz || catalog?.band_hz || null,
+    centerHz: catalog?.center_hz || status?.center_hz || 200e6,
+    mode,
+    sourceSpec,
+    receiverSpec,
+    delayCenterSpec,
+    receiverRevision: receiver.revision_id,
+    anchorUtcMs,
+    manualChannels,
+    offsetAzDeg: Number(receiver.delay_center?.offset_az_deg ?? 0),
+    offsetElDeg: Number(receiver.delay_center?.offset_el_deg ?? 0),
+    baseUtcMs,
+    clockLabel
+  };
+}
+
+function fmtUtcShort(ms) {
+  if (!finite(ms)) return '—';
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+function fmtDeg(v, digits = 2) {
+  return finite(v) ? v.toFixed(digits) + '°' : '—';
+}
+
+function observationPlot() {
+  if (!$('obs3dCanvas') || !$('uvwCanvas')) return false;
+  const ctxInfo = resolveObservationContext();
+  const spanHours = Number($('obsSpan')?.value || 6);
+  const halfHours = spanHours / 2;
+  const slider = $('obsTimeSlider');
+  if (slider) {
+    const maxMin = Math.round(halfHours * 60);
+    if (Number(slider.max) !== maxMin) {
+      slider.min = String(-maxMin);
+      slider.max = String(maxMin);
+      obsTimeOffsetMin = clampOffset(obsTimeOffsetMin, -maxMin, maxMin);
+      slider.value = String(obsTimeOffsetMin);
+    }
+  }
+  const evalUtcMs = ctxInfo.baseUtcMs + obsTimeOffsetMin * 60000;
+  const snapshotPending = ctxInfo.mode === 'snapshot' && ctxInfo.anchorUtcMs === null;
+  const stepMin = spanHours <= 2 ? 5 : spanHours <= 6 ? 10 : 15;
+
+  const modeInfo = modeMeta(ctxInfo.mode);
+  const srcBadge = $('obsSourceBadge');
+  if (srcBadge) {
+    srcBadge.textContent = ctxInfo.sourceLabel;
+    srcBadge.classList.toggle('live', ctxInfo.isLive);
+    srcBadge.classList.toggle('preview', !ctxInfo.isLive);
+  }
+  const modeBadge = $('obsModeBadge');
+  if (modeBadge) {
+    modeBadge.textContent = modeInfo.label;
+    modeBadge.className = `badge obs-mode-badge ${modeInfo.tone}`;
+  }
+  const banner = $('obsNoticeBanner');
+  if (banner) {
+    if (obsPreviewMode) {
+      banner.hidden = false;
+      banner.textContent = '演练预览模式（非实时遥测）：当前展示本地设定的观测参数，点击「演练预览」按钮可切回真实节点几何。';
+    } else if (ctxInfo.fallbackPreview) {
+      banner.hidden = false;
+      banner.textContent = '当前后端未上报实时观测几何（可能未启动接收或尚在旧版 X-engine 上）；以下显示默认演练阵列（非实时遥测）。';
+    } else if (snapshotPending) {
+      banner.hidden = false;
+      banner.textContent = '等待冻结模型锚点的 UTC 映射。';
+    } else {
+      banner.hidden = true;
+    }
+  }
+
+  put('obsClockKind', ctxInfo.clockLabel);
+  put('obsModeDesc', modeInfo.desc);
+  put('obsTimeOffset', obsTimeOffsetMin === 0 ? '实时' : `${obsTimeOffsetMin > 0 ? '+' : ''}${(obsTimeOffsetMin / 60).toFixed(2)} h`);
+
+  const stateObj = {
+    site: ctxInfo.site,
+    array: ctxInfo.array,
+    sourceSpec: ctxInfo.sourceSpec,
+    receiverSpec: ctxInfo.receiverSpec,
+    delayCenterSpec: ctxInfo.delayCenterSpec,
+    anchorUtcMs: ctxInfo.anchorUtcMs,
+    manualChannels: ctxInfo.manualChannels,
+    offsetAzDeg: ctxInfo.offsetAzDeg,
+    offsetElDeg: ctxInfo.offsetElDeg
+  };
+
+  const sourceDir = ctxInfo.sourceSpec ? resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, evalUtcMs) : null;
+  const delayCenter = resolveDelayCenter(ctxInfo.mode, stateObj, evalUtcMs);
+  const nextDc = delayCenter?.enu ? resolveDelayCenter(ctxInfo.mode, stateObj, evalUtcMs + 10000) : null;
+  const sepDeg = sourceDir?.enu && delayCenter?.enu ? angularSeparationDeg(sourceDir.enu, delayCenter.enu) : null;
+  const antennaDelays = computePerAntennaDelays(ctxInfo.array, delayCenter, nextDc, 10, ctxInfo.centerHz, ctxInfo.mode, ctxInfo.manualChannels);
+  const sourceTrack = ctxInfo.sourceSpec ? sampleTrajectory(t => resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, t), evalUtcMs, halfHours, halfHours, stepMin) : [];
+  const delayTrack = ctxInfo.mode === 'manual' ? [] : sampleTrajectory(t => resolveDelayCenter(ctxInfo.mode, stateObj, t), evalUtcMs, halfHours, halfHours, stepMin);
+
+  const boardOrder = new Map();
+  ctxInfo.inputs.forEach(i => { if (!boardOrder.has(i.board_id)) boardOrder.set(i.board_id, boardOrder.size); });
+
+  const refInputIdx = Number($('obsRefSelect')?.value ?? selected.reference ?? 0);
+  const targetInputIdx = Number($('obsTargetSelect')?.value ?? selected.spectrum_target ?? (ctxInfo.inputs.length > 1 ? 1 : 0));
+
+  obsScene.render({
+    array: ctxInfo.array,
+    inputs: ctxInfo.inputs,
+    boardOrder,
+    mode: ctxInfo.mode,
+    sourceDir,
+    delayCenter,
+    separationDeg: sepDeg ?? 0,
+    antennaDelays,
+    sourceTrack,
+    delayTrack,
+    focusRefInput: refInputIdx,
+    focusTargetInput: targetInputIdx,
+    showWavefront: $('obsLayerWavefront')?.checked ?? true,
+    showBelowHorizon: $('obsLayerBelow')?.checked ?? true,
+    showLabels: $('obsLayerLabels')?.checked ?? true
+  });
+
+  const uvwRefDir = ($('uvwRef')?.value === 'source' && sourceDir?.enu) ? sourceDir : (delayCenter?.enu ? delayCenter : sourceDir);
+  const uvwData = computeUvwData(ctxInfo.array, ctxInfo.inputs, uvwRefDir, ctxInfo.site, evalUtcMs, ctxInfo.centerHz, ctxInfo.bandHz, spanHours, refInputIdx, targetInputIdx);
+
+  // Map live coherence from science matrix onto antenna pairs if available
+  const coherenceMap = new Map();
+  if (!obsPreviewMode && !ctxInfo.fallbackPreview && frame?.science?.matrix?.length && ctxInfo.inputs.length) {
+    for (const cell of frame.science.matrix) {
+      const a = ctxInfo.inputs[cell.i]?.antenna, b = ctxInfo.inputs[cell.j]?.antenna;
+      if (a && b && a !== b && finite(cell.coherence)) {
+        coherenceMap.set(`${a}-${b}`, cell.coherence);
+        coherenceMap.set(`${b}-${a}`, cell.coherence);
+      }
+    }
+  }
+
+  if (uvwSubTab === 'wdelay') {
+    const focusTrack = uvwData.tracks.find(t => t.isFocus) || uvwData.tracks[0];
+    const focusAntA = ctxInfo.inputs[refInputIdx]?.antenna || ctxInfo.array.reference_antenna;
+    const focusAntB = ctxInfo.inputs[targetInputIdx]?.antenna;
+    drawWDelayProfile($('uvwCanvas'), antennaDelays, focusTrack, { focusRefAnt: focusAntA, focusTargetAnt: focusAntB });
+    put('uvwLegend', '上方：各阵元相对参考时延 (ns) · 下方：聚焦基线 W/c 预测曲线');
+  } else {
+    drawUvwPlane($('uvwCanvas'), uvwData, {
+      unit: $('uvwUnit')?.value === 'm' ? 'm' : 'λ',
+      colorBy: $('uvwColor')?.value || 'w',
+      showMfs: $('uvwMfs')?.checked ?? true,
+      coherenceMap
+    });
+    put('uvwLegend', `参考方向：${$('uvwRef')?.value === 'source' ? '源方向' : 'Delay Center'} · 共轭对称 UV 轨迹`);
+  }
+
+  // Update inspector & footers
+  const jd = utcMsToJd(evalUtcMs);
+  const lst = lstDeg(jd, ctxInfo.site.longitude_deg);
+  put('obsUtc', fmtUtcShort(evalUtcMs));
+  put('obsLst', `${(lst / 15).toFixed(2)}h (${lst.toFixed(1)}°)`);
+  put('obsSourceEq', sourceDir ? `${fmtDeg(sourceDir.raDeg)} / ${sourceDir.decDeg >= 0 ? '+' : ''}${fmtDeg(sourceDir.decDeg)}` : '无绑定源');
+  put('obsSourceHz', sourceDir ? `Az ${fmtDeg(sourceDir.azDeg, 1)} · El ${fmtDeg(sourceDir.elDeg, 1)} · HA ${fmtDeg(sourceDir.haDeg, 1)}` : '—');
+  put('obsDelayEq', delayCenter?.nonPlanar ? '非平面波 (手动)' : delayCenter ? `${fmtDeg(delayCenter.raDeg)} / ${delayCenter.decDeg >= 0 ? '+' : ''}${fmtDeg(delayCenter.decDeg)}` : '—');
+  put('obsDelayHz', delayCenter?.nonPlanar ? (delayCenter.note || '逐路手动') : delayCenter ? `Az ${fmtDeg(delayCenter.azDeg, 1)} · El ${fmtDeg(delayCenter.elDeg, 1)}` : '—');
+  put('obsSeparation', finite(sepDeg) ? `${sepDeg.toFixed(2)}°` : '—');
+  put('obs3dSepBadge', finite(sepDeg) ? `Δθ ${sepDeg.toFixed(2)}°` : 'Δθ —');
+
+  const tr = sourceDir && !sourceDir.fixedInEnu
+    ? predictTransitRiseSet(sourceDir.apparentRaDeg ?? sourceDir.raDeg, sourceDir.apparentDecDeg ?? sourceDir.decDeg,
+      ctxInfo.site.latitude_deg, ctxInfo.site.longitude_deg, evalUtcMs)
+    : null;
+  if (tr) {
+    const transitTxt = `中天 ${fmtUtcShort(tr.nextTransitMs).slice(11, 16)}Z (El ${tr.maxElDeg.toFixed(0)}°)`;
+    const rsTxt = tr.circumpolar ? ' · 拱极恒显' : tr.neverRises ? ' · 永不升起' : ` · 升 ${fmtUtcShort(tr.nextRiseMs).slice(11, 16)}Z / 落 ${fmtUtcShort(tr.nextSetMs).slice(11, 16)}Z`;
+    put('obsTransit', transitTxt + rsTxt);
+  } else {
+    put('obsTransit', delayCenter?.note || '固定地平参考');
+  }
+
+  const fb = uvwData.focusBaseline;
+  if (fb) {
+    put('obsBaselineEnu', `(${fb.dE.toFixed(1)}, ${fb.dN.toFixed(1)}, ${fb.dU.toFixed(1)})`);
+    put('obsBaselineLen', `${fb.lenM.toFixed(2)} m (${(fb.lenM / uvwData.lambdaM).toFixed(1)} λ)`);
+    put('obsUvwVal', `(${fb.u.toFixed(1)}, ${fb.v.toFixed(1)}, ${fb.w.toFixed(1)}) m`);
+    const targetAntDelay = antennaDelays.find(d => d.id === fb.antB);
+    const refAntDelay = antennaDelays.find(d => d.id === fb.antA);
+    const pairRatePs = targetAntDelay && refAntDelay ? (targetAntDelay.delayRatePsPerS - refAntDelay.delayRatePsPerS) : 0;
+    const pairFringeHz = ctxInfo.centerHz * pairRatePs * 1e-12;
+    put('obsGeomDelay', `${fb.delayNs.toFixed(3)} ns`);
+    put('obsDelayRate', `${pairRatePs.toFixed(2)} ps/s · ${pairFringeHz.toFixed(4)} Hz`);
+  } else {
+    for (const id of ['obsBaselineEnu', 'obsBaselineLen', 'obsUvwVal', 'obsGeomDelay', 'obsDelayRate']) put(id, '—');
+  }
+
+  if (!obsPreviewMode && !ctxInfo.fallbackPreview && frame?.science) {
+    const cell = cellFor(targetInputIdx, refInputIdx);
+    const ph = oriented(cell, refInputIdx, targetInputIdx);
+    put('obsLivePhase', cell ? `${phaseText(ph)} · 相干 ${coherenceText(cell.coherence)}` : '更新基线中…');
+  } else {
+    put('obsLivePhase', obsPreviewMode ? '演练模式 (无实测)' : '等待科学帧');
+  }
+
+  put('obsSiteCoord', `${ctxInfo.site.longitude_deg.toFixed(4)}°E, ${ctxInfo.site.latitude_deg.toFixed(4)}°N, ${ctxInfo.site.height_m ?? 0}m`);
+  put('obsRefAnt', ctxInfo.array.reference_antenna || '—');
+  put('obsAntCount', `${ctxInfo.array.antennas?.length ?? 0} 天线 / ${ctxInfo.inputs.length} 输入`);
+  put('obsMaxBaseline', `${uvwData.maxBaselineM.toFixed(2)} m`);
+  const bandTxt = Array.isArray(ctxInfo.bandHz) && ctxInfo.bandHz.length === 2 ? `${(ctxInfo.bandHz[0] / 1e6).toFixed(1)}–${(ctxInfo.bandHz[1] / 1e6).toFixed(1)} MHz` : '—';
+  put('obsRfBand', `${(ctxInfo.centerHz / 1e6).toFixed(2)} MHz · 带宽 ${bandTxt}`);
+  put('uvwResSummary', `λ=${uvwData.lambdaM.toFixed(3)}m · 最长 ${uvwData.maxBaselineM.toFixed(1)}m`);
+
+  // --- Fringe prediction vs live measured comparison ---
+  const fringeCanvas = $('fringeCanvas');
+  if (fringeCanvas && snapshotPending) {
+    drawFringeComparison(fringeCanvas, null);
+    put('fringeRateInfo', '等待冻结模型锚点');
+    put('fringeCountBadge', '—');
+    put('fringeResidualBadge', 'ΔΦ —');
+  } else if (fringeCanvas) {
+    const fBin = frame?.science?.focus_bin ?? selected.bin ?? 3840;
+    const fKeyNow = `${identity}|${obsPreviewMode ? 'prev' : 'live'}|${refInputIdx}-${targetInputIdx}|${fBin}|${ctxInfo.mode}|${ctxInfo.receiverRevision ?? ''}`;
+    if (fKeyNow !== fringeKey) {
+      fringeSamples = [];
+      fringeKey = fKeyNow;
+      fringeAnchorIndex = 0;
+      fringeZoomX = null;
+    }
+    const samplesNow = obsPreviewMode ? [] : fringeSamples;
+    const refAntId = ctxInfo.inputs[refInputIdx]?.antenna || ctxInfo.array.reference_antenna || 'A0';
+    const tgtAntId = ctxInfo.inputs[targetInputIdx]?.antenna || 'A1';
+    const refAntObj = ctxInfo.array.antennas?.find(a => a.id === refAntId);
+    const tgtAntObj = ctxInfo.array.antennas?.find(a => a.id === tgtAntId);
+    const bEnu = refAntObj && tgtAntObj
+      ? [tgtAntObj.enu_m[0] - refAntObj.enu_m[0], tgtAntObj.enu_m[1] - refAntObj.enu_m[1], tgtAntObj.enu_m[2] - refAntObj.enu_m[2]]
+      : fb ? [fb.dE, fb.dN, fb.dU] : [0, 0, 0];
+
+    const timeAxis = $('fringeTimeAxis')?.value || 'anchor';
+    const spanSec = Math.max(60, Number($('fringeSpan')?.value || 600));
+    const ampMode = $('fringeAmpMode')?.value || 'norm';
+
+    let t0UtcMs = samplesNow.length ? samplesNow[0].utcMs : evalUtcMs;
+    if (timeAxis === 'transit' && tr) {
+      const prevTr = tr.nextTransitMs - SIDEREAL_DAY_S * 1000;
+      t0UtcMs = Math.abs(prevTr - evalUtcMs) < Math.abs(tr.nextTransitMs - evalUtcMs) ? prevTr : tr.nextTransitMs;
+    }
+
+    let tMinS = -spanSec * 0.5;
+    let tMaxS = spanSec * 0.5;
+    if (timeAxis === 'anchor' && samplesNow.length) {
+      tMinS = -spanSec * 0.15;
+      tMaxS = spanSec * 0.85;
+      const maxSampleS = Math.max(...samplesNow.map(pt => (pt.utcMs - t0UtcMs) / 1000));
+      if (maxSampleS > tMaxS * 0.88) tMaxS = Math.ceil(maxSampleS * 1.15);
+    }
+
+    const rfHz = (!obsPreviewMode && catalog) ? frequency(fBin, catalog, refInputIdx) : ctxInfo.centerHz;
+    const sense = catalog?.instrument?.[refInputIdx]?.analytic_sense ?? catalog?.instrument?.[0]?.analytic_sense ?? -1;
+    let intSec = 0.1048576;
+    if (finite(frame?.science?.duration_ms) && frame.science.duration_ms > 0) {
+      intSec = frame.science.duration_ms / 1000;
+    } else if (frame?.science?.start_sample0 && frame?.science?.end_sample0) {
+      try {
+        const dtS = Number(BigInt(frame.science.end_sample0) - BigInt(frame.science.start_sample0)) / 320000000;
+        if (finite(dtS) && dtS > 0) intSec = dtS;
+      } catch {}
+    }
+
+    const pred = computeFringePrediction({
+      baselineEnu: bEnu,
+      refId: refAntId,
+      targetId: tgtAntId,
+      freqHz: rfHz,
+      analyticSense: sense,
+      integrationSec: intSec,
+      site: ctxInfo.site,
+      mode: ctxInfo.mode,
+      state: stateObj,
+      t0UtcMs,
+      tMinS: fringeZoomX ? Math.min(tMinS, fringeZoomX[0]) : tMinS,
+      tMaxS: fringeZoomX ? Math.max(tMaxS, fringeZoomX[1]) : tMaxS,
+      numPoints: 361
+    });
+
+    const aligned = alignMeasuredFringeSamples(samplesNow, pred, {
+      anchorIndex: Math.min(fringeAnchorIndex, Math.max(0, samplesNow.length - 1)),
+      ampMode: samplesNow.length ? ampMode : 'coherence'
+    });
+
+    drawFringeComparison(fringeCanvas, {
+      t0UtcMs,
+      alignedPrediction: aligned.alignedPrediction,
+      alignedSamples: aligned.alignedSamples
+    }, {
+      xRange: fringeZoomX,
+      yRanges: fringeZoomY,
+      ampMode: samplesNow.length ? ampMode : 'coherence',
+      showResidual: $('fringeShowResidual').checked,
+      timeAxis,
+      hoverTs: fringeHoverTs,
+      dragBox: fringeDrag?.kind === 'xbox' ? fringeDrag : null
+    });
+
+    put('fringeCountBadge', obsPreviewMode ? '演练理论曲线' : `${aligned.alignedSamples.length} 点`);
+    const rateTxt = `速率 ${pred.centerRateDegPerS.toFixed(3)} °/s`;
+    const periodTxt = pred.periodSec ? `周期 ${pred.periodSec.toFixed(1)} s` : '无条纹周期';
+    const smearTxt = `拖尾 ${(pred.maxSmearingLoss * 100).toFixed(4)}%`;
+    put('fringeRateInfo', `${rateTxt} · ${periodTxt} · ${smearTxt} · ${(rfHz / 1e6).toFixed(2)} MHz`);
+    put('fringeResidualBadge', aligned.alignedSamples.length
+      ? `RMS ${aligned.rmsResidualDeg.toFixed(2)}° · Max ${aligned.maxResidualDeg.toFixed(2)}°`
+      : 'ΔΦ —');
+    if ($('fringeResetZoom')) {
+      $('fringeResetZoom').hidden = !(fringeZoomX || fringeZoomY.signed || fringeZoomY.amp);
+    }
+  }
+
+  lastObsState = { ctxInfo, sourceDir, delayCenter, uvwData, antennaDelays, sepDeg };
+  return true;
+}
+
+function clampOffset(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 function draw() {
   if (tab === 'overview') return false;
+  if (tab === 'observation') return observationPlot();
   if (tab === 'science' && frame?.science) { sciencePlot(frame.science); return true; }
   if (tab === 'fengine' && (frame?.fast || frame?.science)) { fPlot(frame.science, frame.fast); return true; }
   if (tab === 'science') {
@@ -1237,17 +1858,29 @@ function animate(now) {
   requestAnimationFrame(animate);
   if (document.hidden || now - lastPaint < 1000 / 30) return;
   lastPaint = now;
-  const age = tab === 'overview' ? now - lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? now - lastFast : now - lastScience;
-  const hasAge = tab === 'overview' ? lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? lastFast : lastScience;
-  const stale = Boolean(hasAge && age > (tab === 'overview' ? 2500 : tab === 'fengine' && choices.fengine !== 'autos' ? 1700 : scienceBudget()));
+  if (tab === 'observation' && obsPlaying && !paused) {
+    if (!obsLastPlayTick || now - obsLastPlayTick >= 120) {
+      obsLastPlayTick = now;
+      const slider = $('obsTimeSlider');
+      const min = Number(slider?.min ?? -180), max = Number(slider?.max ?? 180);
+      obsTimeOffsetMin += 5;
+      if (obsTimeOffsetMin > max) obsTimeOffsetMin = min;
+      if (slider) slider.value = String(obsTimeOffsetMin);
+      dirty = true;
+    }
+  }
+  const statusOnlyTab = tab === 'overview' || tab === 'observation';
+  const age = statusOnlyTab ? now - lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? now - lastFast : now - lastScience;
+  const hasAge = statusOnlyTab ? lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? lastFast : lastScience;
+  const stale = Boolean(hasAge && age > (statusOnlyTab ? 2500 : tab === 'fengine' && choices.fengine !== 'autos' ? 1700 : scienceBudget()));
   const disconnected = !socket || socket.readyState !== WebSocket.OPEN;
   document.querySelectorAll('.chart').forEach(chart => chart.classList.toggle('stale', stale || disconnected || pendingSelection));
-  if (stale && !paused && !disconnected && !invalidated && !pendingSelection && tab !== 'overview') {
+  if (stale && !paused && !disconnected && !invalidated && !pendingSelection && !statusOnlyTab) {
     connection('数据滞后', true);
     notice('数据滞后 · 保留最后一帧', true);
   }
-  put('ageLabel', tab === 'overview' ? '状态年龄' : '数据年龄');
-  put('age', paused && tab !== 'overview' ? '已冻结' : hasAge ? (age < 1000 ? Math.round(Math.max(0, age)) + ' ms' : (age / 1000).toFixed(1) + ' s') : '—');
+  put('ageLabel', statusOnlyTab ? '状态年龄' : '数据年龄');
+  put('age', paused && !statusOnlyTab ? '已冻结' : hasAge ? (age < 1000 ? Math.round(Math.max(0, age)) + ' ms' : (age / 1000).toFixed(1) + ' s') : '—');
   if (dirty) { if (draw()) meters.render++; dirty = false; }
   if (now - meters.at >= 1000) {
     const seconds = (now - meters.at) / 1000;
@@ -1261,6 +1894,54 @@ function animate(now) {
     if (tab === 'overview') sparkline($('linkSparkline'), bwHistory);
     Object.assign(meters, { at: now, render: 0, science: 0, fast: 0, bytes: 0 });
   }
+}
+
+function parseManualRange() {
+  const range = $('range')?.value.trim();
+  if (!range || !catalog?.raw_bins?.length) return null;
+  const match = range.match(/^(\d+)\s*[-:,]\s*(\d+)$/);
+  if (!match || +match[2] > 0xffffffff || +match[1] > +match[2] || !catalog.raw_bins.some(bin => bin >= +match[1] && bin <= +match[2])) {
+    return null;
+  }
+  return { from: +match[1], to: +match[2] };
+}
+
+function applyAutoZoomRange(nextRange) {
+  clearTimeout(zoomSyncTimer);
+  zoomSyncTimer = null;
+  const effective = nextRange || parseManualRange();
+  const curFrom = selected.from;
+  const curTo = selected.to;
+  autoZoomRange = nextRange ? { from: nextRange.from, to: nextRange.to } : null;
+  if ((effective?.from ?? undefined) === curFrom && (effective?.to ?? undefined) === curTo) return;
+  cancelBinRefine();
+  const next = { ...selected };
+  if (effective) {
+    next.from = effective.from;
+    next.to = effective.to;
+  } else {
+    delete next.from;
+    delete next.to;
+  }
+  selected = next;
+  if (!paused && catalog) updateSubscription(false);
+}
+
+function syncZoomResolution(zoomKey, immediate = false) {
+  if (!['spectrum', 'fastSpectrum', 'autos'].includes(zoomKey) || !catalog?.raw_bins?.length) return;
+  clearTimeout(zoomSyncTimer);
+  const run = () => {
+    zoomSyncTimer = null;
+    const z = zoom[zoomKey];
+    if (!z || !catalog?.raw_bins?.length) {
+      applyAutoZoomRange(null);
+      return;
+    }
+    const target = computeZoomRawRange(catalog.raw_bins, b => freqValue(b, selected.reference), z[0], z[1], parseManualRange());
+    applyAutoZoomRange(target ? { from: target.from, to: target.to } : null);
+  };
+  if (immediate) run();
+  else zoomSyncTimer = setTimeout(run, 180);
 }
 
 function choose() {
@@ -1279,11 +1960,16 @@ function choose() {
       notice('范围需包含节点分配的 bin，格式为 起始bin-结束bin', true);
       return;
     }
+    autoZoomRange = null;
     bounds = { from: +match[1], to: +match[2] };
+  } else if (autoZoomRange) {
+    bounds = { ...autoZoomRange };
   }
   const ids = targets.map(Number), candidate = Number($('spectrumTarget').value);
   selected = { reference: Number($('reference').value), targets: ids.join(','), bin: Number($('bin').value), spectrum_target: ids.includes(candidate) ? candidate : ids[0], ...bounds };
   populateTargets(ids, selected.spectrum_target);
+  if ($('obsRefSelect')) $('obsRefSelect').value = String(selected.reference);
+  if ($('obsTargetSelect')) $('obsTargetSelect').value = String(selected.spectrum_target);
   renderTargetChips();
   if (!paused) clearData();
   updateFrequency();
@@ -1301,6 +1987,7 @@ $('clearRange').onclick = () => {
   if (paused) return;
   $('range').value = '';
   $('clearRange').hidden = true;
+  autoZoomRange = null;
   zoom.spectrum = null; zoom.fastSpectrum = null; zoom.autos = null;
   updateZoomButtons();
   choose();
@@ -1439,7 +2126,7 @@ function togglePause() {
   for (const control of document.querySelectorAll('#selection input,#selection select,#selection button,[data-chart]')) {
     control.disabled = paused;
   }
-  updateSubscription(!paused && tab !== 'overview');
+  updateSubscription(!paused && tab !== 'overview' && tab !== 'observation');
   if (paused) connection('已冻结视图', false);
 }
 $('pause').onclick = togglePause;
@@ -1454,12 +2141,15 @@ function switchTab(nextTab) {
     other.classList.toggle('active', other.dataset.tab === tab);
     other.setAttribute('aria-pressed', String(other.dataset.tab === tab));
   }
-  $('selection').hidden = tab === 'overview';
+  $('selection').hidden = tab === 'overview' || tab === 'observation';
   if (tab === 'overview') {
     readDetails();
     sparkline($('linkSparkline'), bwHistory);
+  } else if (tab === 'observation') {
+    if (!obsPreviewMode && catalog?.inputs?.length) syncObsBaselineSelectors(catalog.inputs);
+    refreshObservationDetails();
   }
-  updateSubscription(!paused && tab !== 'overview');
+  updateSubscription(!paused && tab !== 'overview' && tab !== 'observation');
   dirty = true;
 }
 for (const button of document.querySelectorAll('[data-tab]')) {
@@ -1526,6 +2216,7 @@ $('resetZoom').onclick = () => {
   zoom.spectrum = null;
   zoomY.amplitude = null;
   zoomY.spectrumPhase = null;
+  applyAutoZoomRange(null);
   updateZoomButtons();
   dirty = true;
 };
@@ -1539,18 +2230,31 @@ $('resetFastZoom').onclick = () => {
   const fChart = choices.fengine;
   zoom[fChart] = null;
   zoomY[fChart] = null;
+  if (fChart === 'fastSpectrum' || fChart === 'autos') applyAutoZoomRange(null);
   updateZoomButtons();
   dirty = true;
 };
 
 $('applyZoomRange').onclick = () => {
   if (!zoom.spectrum || !renderedSpectrum.length || paused) return;
-  const [x0, x1] = zoom.spectrum;
-  const inRange = renderedSpectrum.filter(p => p.x >= x0 && p.x <= x1).map(p => p.bin);
-  if (!inRange.length) return;
-  const lo = Math.min(...inRange), hi = Math.max(...inRange);
+  const manual = parseManualRange();
+  const computed = catalog?.raw_bins?.length
+    ? computeZoomRawRange(catalog.raw_bins, b => freqValue(b, selected.reference), zoom.spectrum[0], zoom.spectrum[1], manual)
+    : null;
+  let lo, hi;
+  if (computed) {
+    lo = computed.from;
+    hi = computed.to;
+  } else {
+    const [x0, x1] = zoom.spectrum;
+    const inRange = renderedSpectrum.filter(p => p.x >= x0 && p.x <= x1).map(p => p.bin);
+    if (!inRange.length) return;
+    lo = Math.min(...inRange);
+    hi = Math.max(...inRange);
+  }
   $('range').value = `${lo}-${hi}`;
   $('clearRange').hidden = false;
+  autoZoomRange = null;
   zoom.spectrum = null;
   updateZoomButtons();
   choose();
@@ -1728,7 +2432,13 @@ function attachLineInteraction(canvasId, { zoomKey, geomKey, seriesKey, isSpectr
       if (r1 - r0 > 0.01) {
         zoom[zoomKey] = [geom.xmin + r0 * (geom.xmax - geom.xmin), geom.xmin + r1 * (geom.xmax - geom.xmin)];
         updateZoomButtons();
+        if (isSpectrum) syncZoomResolution(zoomKey, true);
       }
+      dirty = true;
+      return;
+    }
+    if (activeDrag.moved && activeDrag.shift && isSpectrum) {
+      syncZoomResolution(zoomKey, false);
       dirty = true;
       return;
     }
@@ -1775,6 +2485,7 @@ function attachLineInteraction(canvasId, { zoomKey, geomKey, seriesKey, isSpectr
     } else {
       zoomY[canvasId] = null;
     }
+    if (isSpectrum) applyAutoZoomRange(null);
     updateZoomButtons();
     dirty = true;
   };
@@ -1815,10 +2526,26 @@ function attachLineInteraction(canvasId, { zoomKey, geomKey, seriesKey, isSpectr
 
     if (!inPlot) return;
     e.preventDefault();
-    const sList = renderedSeries[seriesKey] || [];
-    const xs = sList.flatMap(s => s.points.filter(p => finite(p.x)).map(p => p.x));
-    const fullMin = zoomKey === 'trend' ? -300 * timeFactor() : zoomKey === 'fastTrend' ? -60 * timeFactor() : (xs.length ? Math.min(...xs) : geom.xmin);
-    const fullMax = (zoomKey === 'trend' || zoomKey === 'fastTrend') ? 0 : (xs.length ? Math.max(...xs) : geom.xmax);
+    let fullMin, fullMax;
+    if (isSpectrum && catalog?.raw_bins?.length) {
+      const manual = parseManualRange();
+      let fLo = Infinity, fHi = -Infinity;
+      for (const b of catalog.raw_bins) {
+        if (manual && (b < manual.from || b > manual.to)) continue;
+        const xv = freqValue(b, selected.reference);
+        if (finite(xv)) {
+          if (xv < fLo) fLo = xv;
+          if (xv > fHi) fHi = xv;
+        }
+      }
+      fullMin = finite(fLo) ? fLo : geom.xmin;
+      fullMax = finite(fHi) ? fHi : geom.xmax;
+    } else {
+      const sList = renderedSeries[seriesKey] || [];
+      const xs = sList.flatMap(s => s.points.filter(p => finite(p.x)).map(p => p.x));
+      fullMin = zoomKey === 'trend' ? -300 * timeFactor() : zoomKey === 'fastTrend' ? -60 * timeFactor() : (xs.length ? Math.min(...xs) : geom.xmin);
+      fullMax = (zoomKey === 'trend' || zoomKey === 'fastTrend') ? 0 : (xs.length ? Math.max(...xs) : geom.xmax);
+    }
     const fullSpan = Math.max(1e-6, fullMax - fullMin);
     const scale = e.deltaY > 0 ? 1.25 : 0.78;
     const newLo = dataX - (dataX - geom.xmin) * scale;
@@ -1830,6 +2557,7 @@ function attachLineInteraction(canvasId, { zoomKey, geomKey, seriesKey, isSpectr
     } else if (clampedHi > clampedLo) {
       zoom[zoomKey] = [clampedLo, clampedHi];
     }
+    if (isSpectrum) syncZoomResolution(zoomKey, false);
     updateZoomButtons();
     dirty = true;
   }, { passive: false });
@@ -1962,9 +2690,18 @@ function matrixPosition(event) {
     Math.min(n - 1, Math.max(0, Math.floor((event.clientX - rect.left) / rect.width * n)))
   ];
 }
+function resolveMatrixPair(row, col) {
+  if (matrixLockedRef !== null) {
+    const tgt = (col === matrixLockedRef && row !== matrixLockedRef) ? row : col;
+    return [matrixLockedRef, tgt];
+  }
+  return [row, col];
+}
 $('matrix').onpointermove = event => {
   if (!catalog || !frame?.science) return;
-  const [r, t] = matrixPosition(event), cell = cellFor(t, r), n = catalog.inputs.length;
+  const [rawR, rawT] = matrixPosition(event);
+  const [r, t] = resolveMatrixPair(rawR, rawT);
+  const cell = cellFor(t, r), n = catalog.inputs.length;
   const hover = $('matrixHover');
   if (hover) {
     hover.hidden = false;
@@ -1973,9 +2710,10 @@ $('matrix').onpointermove = event => {
   const ph = phaseText(oriented(cell, r, t));
   const coh = coherenceText(cell?.coherence);
   const cnt = cell ? `${cell.count} / ${frame.science.expected_spectra ?? '—'}` : '—';
-  put('matrixLegend', `参考 ${r} → 目标 ${t} · ${ph} · ${cell?.count ?? '—'} 谱`);
+  const lockSuffix = matrixLockedRef !== null ? ' (已锁参考)' : '';
+  put('matrixLegend', `参考 ${r}${lockSuffix} → 目标 ${t} · ${ph} · ${cell?.count ?? '—'} 谱`);
   showTooltip(event.clientX, event.clientY, `
-    <div class="tt-title">参考 ${r} → 目标 ${t}</div>
+    <div class="tt-title">参考 ${r}${lockSuffix} → 目标 ${t}</div>
     <div class="tt-row"><span>输入</span><b>${catalog.inputs[r]?.antenna ?? r} × ${catalog.inputs[t]?.antenna ?? t}</b></div>
     <div class="tt-row"><span>相对相位</span><b>${ph}</b></div>
     <div class="tt-row"><span>相干幅度</span><b>${coh}</b></div>
@@ -1985,11 +2723,12 @@ $('matrix').onpointermove = event => {
 $('matrix').onpointerleave = () => {
   if ($('matrixHover')) $('matrixHover').hidden = true;
   hideTooltip();
-  put('matrixLegend', '纵轴参考 · 横轴目标 · 点击切换 / Shift+点击增减目标');
+  put('matrixLegend', defaultMatrixLegend());
 };
 $('matrix').onclick = event => {
   if (!catalog || paused) return;
-  const [r, t] = matrixPosition(event);
+  const [rawR, rawT] = matrixPosition(event);
+  const [r, t] = resolveMatrixPair(rawR, rawT);
   if (event.shiftKey) {
     $('reference').value = r;
     const cur = new Set(targetIds());
@@ -2005,6 +2744,21 @@ $('matrix').onclick = event => {
   $('targets').value = t;
   populateTargets([t], t);
   choose();
+};
+$('matrix').ondblclick = event => {
+  if (!catalog || paused) return;
+  const [rawR, rawT] = matrixPosition(event);
+  if (matrixLockedRef === rawR) {
+    setMatrixLockedRef(null);
+    return;
+  }
+  setMatrixLockedRef(rawR);
+  if (selected.reference !== rawR || selected.spectrum_target !== rawT) {
+    $('reference').value = rawR;
+    $('targets').value = rawT;
+    populateTargets([rawT], rawT);
+    choose();
+  }
 };
 
 $('scale').onclick = () => {
@@ -2112,16 +2866,27 @@ document.addEventListener('keydown', e => {
     if (tab === 'science') {
       zoom.spectrum = null; zoom.trend = null;
       zoomY.amplitude = null; zoomY.spectrumPhase = null; zoomY.trend = null;
+      applyAutoZoomRange(null);
     } else if (tab === 'fengine') {
       zoom.fastSpectrum = null; zoom.fastTrend = null; zoom.autos = null;
       zoomY.fastSpectrum = null; zoomY.fastTrend = null; zoomY.autos = null;
+      if (choices.fengine === 'fastSpectrum' || choices.fengine === 'autos') applyAutoZoomRange(null);
+    } else if (tab === 'observation') {
+      obsScene.resetView();
+      fringeZoomX = null;
+      fringeZoomY.signed = null; fringeZoomY.amp = null;
+      document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b.dataset.cam === 'iso'));
     }
     updateZoomButtons();
     dirty = true;
   }
+  else if (e.key === 'Escape' && matrixLockedRef !== null) {
+    setMatrixLockedRef(null);
+  }
   else if (e.key === '1') switchTab('science');
   else if (e.key === '2') switchTab('fengine');
   else if (e.key === '3') switchTab('overview');
+  else if (e.key === '4') switchTab('observation');
   else if (e.key === '?') {
     e.preventDefault();
     if ($('helpDialog').open) $('helpDialog').close();
@@ -2149,13 +2914,439 @@ window.addEventListener('resize', () => {
   dirty = true;
   Object.values(falls).forEach(f => { f.changed = true; });
 });
-document.addEventListener('visibilitychange', () => updateSubscription(!document.hidden && !paused && tab !== 'overview'));
+document.addEventListener('visibilitychange', () => updateSubscription(!document.hidden && !paused && tab !== 'overview' && tab !== 'observation'));
 window.addEventListener('pagehide', () => {
   clearTimeout(reconnect);
   if (socket) { socket.onclose = null; socket.close(); }
   parser.terminate();
   for (const f of Object.values(falls)) f.dispose();
 });
+
+// 3D Observation & UVW Workspace Interactions
+if ($('obsPreviewToggle')) {
+  $('obsPreviewToggle').onclick = () => {
+    obsPreviewMode = !obsPreviewMode;
+    $('obsPreviewToggle').setAttribute('aria-pressed', String(obsPreviewMode));
+    if (obsPreviewMode && $('obsPreviewPanel')) $('obsPreviewPanel').open = true;
+    syncObsBaselineSelectors(obsPreviewMode ? null : catalog?.inputs);
+    dirty = true;
+  };
+}
+for (const id of ['obsSpan', 'obsLayerWavefront', 'obsLayerBelow', 'obsLayerLabels', 'uvwUnit', 'uvwRef', 'uvwColor', 'uvwMfs']) {
+  const el = $(id);
+  if (el) el.onchange = () => { dirty = true; };
+}
+for (const id of ['prevPreset', 'prevMode', 'prevSrcRa', 'prevSrcDec', 'prevDcRa', 'prevDcDec', 'prevAz', 'prevEl', 'prevSiteLon', 'prevSiteLat']) {
+  const el = $(id);
+  if (el) el.oninput = el.onchange = () => {
+    obsPreviewMode = true;
+    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
+    if (id === 'prevMode' && el.value === 'snapshot') obsSnapshotAnchorMs = Date.now();
+    if (id === 'prevPreset') syncObsBaselineSelectors(null);
+    dirty = true;
+  };
+}
+if ($('prevDcSameBtn')) {
+  $('prevDcSameBtn').onclick = () => {
+    $('prevDcRa').value = $('prevSrcRa').value;
+    $('prevDcDec').value = $('prevSrcDec').value;
+    obsPreviewMode = true;
+    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
+    dirty = true;
+  };
+}
+if ($('prevDcOffsetBtn')) {
+  $('prevDcOffsetBtn').onclick = () => {
+    $('prevMode').value = 'offset_tracking';
+    $('prevAz').value = '15';
+    $('prevEl').value = '10';
+    obsPreviewMode = true;
+    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
+    dirty = true;
+  };
+}
+if ($('obsTimeSlider')) {
+  $('obsTimeSlider').oninput = () => {
+    obsTimeOffsetMin = Number($('obsTimeSlider').value) || 0;
+    dirty = true;
+  };
+}
+if ($('obsTimeNow')) {
+  $('obsTimeNow').onclick = () => {
+    obsPlaying = false;
+    obsTimeOffsetMin = 0;
+    if ($('obsTimeSlider')) $('obsTimeSlider').value = '0';
+    $('obsTimePlay')?.setAttribute('aria-pressed', 'false');
+    if ($('obsTimePlay')) $('obsTimePlay').textContent = '推演';
+    dirty = true;
+  };
+}
+if ($('obsTimePlay')) {
+  $('obsTimePlay').onclick = () => {
+    obsPlaying = !obsPlaying;
+    obsLastPlayTick = 0;
+    $('obsTimePlay').setAttribute('aria-pressed', String(obsPlaying));
+    $('obsTimePlay').textContent = obsPlaying ? '暂停推演' : '推演';
+  };
+}
+document.querySelectorAll('[data-cam]').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b === btn));
+    const follow = lastObsState?.sourceDir || lastObsState?.delayCenter;
+    obsScene.setPreset(btn.dataset.cam, follow);
+  };
+});
+if ($('obsResetCam')) {
+  $('obsResetCam').onclick = () => {
+    document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b.dataset.cam === 'iso'));
+    obsScene.resetView();
+  };
+}
+document.querySelectorAll('[data-uvwtab]').forEach(btn => {
+  btn.onclick = () => {
+    uvwSubTab = btn.dataset.uvwtab;
+    document.querySelectorAll('[data-uvwtab]').forEach(b => {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
+    });
+    dirty = true;
+  };
+});
+if ($('obsRefSelect') && $('obsTargetSelect')) {
+  const onObsPairChange = () => {
+    const r = Number($('obsRefSelect').value);
+    const t = Number($('obsTargetSelect').value);
+    if (!obsPreviewMode && catalog?.inputs?.length && r < catalog.inputs.length && t < catalog.inputs.length) {
+      $('reference').value = String(r);
+      const cur = new Set(targetIds());
+      cur.add(t);
+      const next = [...cur].sort((a, b) => a - b);
+      $('targets').value = next.join(',');
+      populateTargets(next, t);
+      selected = { ...selected, reference: r, targets: next.join(','), spectrum_target: t };
+      renderTargetChips();
+      updateFrequency();
+      updateSubscription(false);
+      dirty = true;
+    } else {
+      selected.reference = r;
+      selected.spectrum_target = t;
+      dirty = true;
+    }
+  };
+  $('obsRefSelect').onchange = onObsPairChange;
+  $('obsTargetSelect').onchange = onObsPairChange;
+}
+if ($('obsExportPng')) {
+  $('obsExportPng').onclick = () => {
+    const c1 = $('obs3dCanvas'), c2 = $('uvwCanvas');
+    if (!c1 || !c2 || !c1.width || !c2.width) return;
+    const out = document.createElement('canvas');
+    out.width = Math.max(c1.width, c2.width);
+    out.height = c1.height + c2.height;
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#070c12';
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(c1, 0, 0);
+    ctx.drawImage(c2, 0, c1.height);
+    const a = document.createElement('a');
+    a.download = `xengine-3d-uvw-${Date.now()}.png`;
+    a.href = out.toDataURL('image/png');
+    a.click();
+  };
+}
+if ($('obs3dCanvas')) {
+  $('obs3dCanvas').addEventListener('pointermove', e => {
+    if (obsScene.drag) { hideTooltip(); return; }
+    const hit = obsScene.hitTest(e.clientX, e.clientY);
+    if (!hit) { hideTooltip(); put('obs3dCursor', '—'); return; }
+    if (hit.kind === 'antenna') {
+      const d = hit.delayInfo;
+      const msg = `${hit.ant.id} ENU(${hit.ant.enu_m.map(v => v.toFixed(1)).join(', ')}) · τ ${d ? d.delayNs.toFixed(2) + ' ns' : '—'}`;
+      put('obs3dCursor', msg);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">阵元 ${hit.ant.id}${hit.isRef ? ' (参考)' : ''}</div><div class="tt-row"><span>ENU (m)</span><b>${hit.ant.enu_m.map(v => v.toFixed(2)).join(', ')}</b></div><div class="tt-row"><span>几何时延 τ</span><b>${d ? d.delayNs.toFixed(3) + ' ns' : '—'}</b></div><div class="tt-row"><span>时延率</span><b>${d ? d.delayRatePsPerS.toFixed(2) + ' ps/s' : '—'}</b></div>`);
+    } else if (hit.kind === 'source') {
+      put('obs3dCursor', `源 Az ${hit.dir.azDeg.toFixed(2)}° · El ${hit.dir.elDeg.toFixed(2)}°`);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">观测源 (Source)</div><div class="tt-row"><span>RA / Dec</span><b>${hit.dir.raDeg.toFixed(2)}° / ${hit.dir.decDeg.toFixed(2)}°</b></div><div class="tt-row"><span>Az / El</span><b>${hit.dir.azDeg.toFixed(2)}° / ${hit.dir.elDeg.toFixed(2)}°</b></div>`);
+    } else if (hit.kind === 'delayCenter') {
+      put('obs3dCursor', `Delay Center Az ${hit.dir.azDeg.toFixed(2)}° · El ${hit.dir.elDeg.toFixed(2)}°`);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">Delay Center (${hit.mode})</div><div class="tt-row"><span>Az / El</span><b>${hit.dir.azDeg.toFixed(2)}° / ${hit.dir.elDeg.toFixed(2)}°</b></div><div class="tt-row"><span>说明</span><b>${hit.dir.note || '—'}</b></div>`);
+    }
+  });
+  $('obs3dCanvas').addEventListener('pointerleave', () => { hideTooltip(); put('obs3dCursor', '—'); });
+}
+if ($('uvwCanvas')) {
+  $('uvwCanvas').addEventListener('pointermove', e => {
+    const el = $('uvwCanvas');
+    const hits = el._uvwHits || [];
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    let best = null, bestD = 16;
+    for (const h of hits) {
+      const d = Math.hypot(h.x - x, h.y - y);
+      if (d < bestD) { bestD = d; best = h; }
+    }
+    if (!best) { hideTooltip(); put('uvwCursor', '—'); return; }
+    if (best.baseline) {
+      const b = best.baseline, sgn = best.conjugate ? -1 : 1;
+      put('uvwCursor', `${b.antA}–${b.antB}${best.conjugate ? '*' : ''} · |b| ${b.lenM.toFixed(1)}m · τ ${(sgn * b.delayNs).toFixed(2)}ns`);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">基线 ${b.antA} × ${b.antB}${best.conjugate ? ' (共轭)' : ''}</div><div class="tt-row"><span>(u, v, w) m</span><b>${(sgn * b.u).toFixed(1)}, ${(sgn * b.v).toFixed(1)}, ${(sgn * b.w).toFixed(1)}</b></div><div class="tt-row"><span>(u, v) λ</span><b>${(sgn * b.uLam).toFixed(1)}, ${(sgn * b.vLam).toFixed(1)}</b></div><div class="tt-row"><span>几何时延 w/c</span><b>${(sgn * b.delayNs).toFixed(3)} ns</b></div>`);
+    } else if (best.delayItem) {
+      const d = best.delayItem;
+      put('uvwCursor', `${d.id} · τ ${d.delayNs.toFixed(2)} ns`);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">阵元 ${d.id}</div><div class="tt-row"><span>几何时延 τ</span><b>${d.delayNs.toFixed(3)} ns</b></div><div class="tt-row"><span>条纹率</span><b>${d.fringeRateHz.toFixed(4)} Hz</b></div>`);
+    }
+  });
+  $('uvwCanvas').addEventListener('pointerleave', () => { hideTooltip(); put('uvwCursor', '—'); });
+}
+
+// Interactive zoom, pan, re-anchor, clear & hover readout for the 3-panel fringe chart
+function updateFringeZoomUi() {
+  if ($('fringeResetZoom')) {
+    $('fringeResetZoom').hidden = !(fringeZoomX || fringeZoomY.signed || fringeZoomY.amp);
+  }
+}
+
+function resetAllFringeZoom() {
+  fringeZoomX = null;
+  fringeZoomY.signed = null;
+  fringeZoomY.amp = null;
+  fringeDrag = null;
+  updateFringeZoomUi();
+  dirty = true;
+}
+
+for (const id of ['fringeSpan', 'fringeTimeAxis', 'fringeAmpMode']) {
+  const el = $(id);
+  if (el) el.onchange = () => {
+    fringeZoomX = null;
+    updateFringeZoomUi();
+    dirty = true;
+  };
+}
+if ($('fringeShowResidual')) {
+  $('fringeShowResidual').onchange = e => {
+    const show = e.currentTarget.checked;
+    $('fringeResidualBadge').hidden = !show;
+    $('fringeCanvas').setAttribute('aria-label', show
+      ? '实测减去对齐预测的复相关、幅度与相位差值'
+      : '理论预期与实测条纹 Re/Im、幅度与相位三联图');
+    fringeZoomY.signed = fringeZoomY.amp = null;
+    fringeHoverTs = null;
+    hideTooltip();
+    put('fringeCursor', '—');
+    updateFringeZoomUi();
+    dirty = true;
+  };
+}
+if ($('fringeRealign')) {
+  $('fringeRealign').onclick = () => {
+    fringeAnchorIndex = Math.max(0, fringeSamples.length - 1);
+    dirty = true;
+  };
+}
+if ($('fringeClear')) {
+  $('fringeClear').onclick = () => {
+    fringeSamples = [];
+    fringeAnchorIndex = 0;
+    resetAllFringeZoom();
+  };
+}
+if ($('fringeResetZoom')) {
+  $('fringeResetZoom').onclick = () => resetAllFringeZoom();
+}
+if ($('fringeExportPng')) {
+  $('fringeExportPng').onclick = () => {
+    const fc = $('fringeCanvas');
+    if (!fc || !fc.width || !fc.height) return;
+    const a = document.createElement('a');
+    a.download = `xengine-fringe-${Date.now()}.png`;
+    a.href = fc.toDataURL('image/png');
+    a.click();
+  };
+}
+if ($('fringeCanvas')) {
+  const fc = $('fringeCanvas');
+  const clampV = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const coordsOf = e => {
+    const rect = fc.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+  const pxToTs = (x, layout) => layout.xMin + ((x - layout.padL) / Math.max(1, layout.plotW)) * (layout.xMax - layout.xMin);
+  const panelAt = (y, layout) => layout.panels.find(p => y >= p.top && y <= p.top + p.height) || layout.panels[0];
+
+  fc.addEventListener('pointerdown', e => {
+    const layout = fc._fringeLayout;
+    if (!layout || e.button !== 0) return;
+    const { x, y } = coordsOf(e);
+    if (x < layout.padL) {
+      const panel = panelAt(y, layout);
+      if (panel.id === 'phase') return;
+      fringeDrag = { kind: 'y', panelId: panel.id, y0: y, origYRange: [panel.yMin, panel.yMax] };
+    } else if (x <= layout.padL + layout.plotW) {
+      if (e.shiftKey) fringeDrag = { kind: 'xpan', x0: x, origRange: [layout.xMin, layout.xMax] };
+      else fringeDrag = { kind: 'xbox', x0: x, x1: x };
+    }
+    if (fringeDrag) fc.setPointerCapture?.(e.pointerId);
+  });
+
+  fc.addEventListener('pointermove', e => {
+    const layout = fc._fringeLayout;
+    if (!layout) return;
+    const { x, y } = coordsOf(e);
+    if (fringeDrag) {
+      hideTooltip();
+      if (fringeDrag.kind === 'xbox') {
+        fringeDrag.x1 = clampV(x, layout.padL, layout.padL + layout.plotW);
+        dirty = true;
+      } else if (fringeDrag.kind === 'xpan') {
+        const dx = x - fringeDrag.x0;
+        const dt = -(dx / Math.max(1, layout.plotW)) * (fringeDrag.origRange[1] - fringeDrag.origRange[0]);
+        fringeZoomX = [fringeDrag.origRange[0] + dt, fringeDrag.origRange[1] + dt];
+        updateFringeZoomUi();
+        dirty = true;
+      } else if (fringeDrag.kind === 'y') {
+        const panel = layout.panels.find(p => p.id === fringeDrag.panelId);
+        if (panel) {
+          const dy = y - fringeDrag.y0;
+          const dv = (dy / Math.max(1, panel.height)) * (fringeDrag.origYRange[1] - fringeDrag.origYRange[0]);
+          fringeZoomY[panel.id] = [fringeDrag.origYRange[0] + dv, fringeDrag.origYRange[1] + dv];
+          updateFringeZoomUi();
+          dirty = true;
+        }
+      }
+      return;
+    }
+
+    if (x < layout.padL) {
+      const phasePanel = panelAt(y, layout).id === 'phase';
+      fc.style.cursor = phasePanel ? 'default' : 'ns-resize';
+      fringeHoverTs = null;
+      hideTooltip();
+      put('fringeCursor', phasePanel ? '相位范围 −180° 到 +180°' : '拖动或滚轮调整纵轴范围 · 双击恢复');
+      return;
+    }
+    if (x > layout.padL + layout.plotW) {
+      fc.style.cursor = 'default';
+      fringeHoverTs = null;
+      hideTooltip();
+      return;
+    }
+
+    fc.style.cursor = e.shiftKey ? 'grab' : 'crosshair';
+    const ts = pxToTs(x, layout);
+    fringeHoverTs = ts;
+    dirty = true;
+
+    let nearPred = null, bestPd = Infinity;
+    for (const p of layout.alignedPrediction || []) {
+      const d = Math.abs(p.tS - ts);
+      if (d < bestPd) { bestPd = d; nearPred = p; }
+    }
+    let nearMeas = null, bestMd = (layout.xMax - layout.xMin) * 0.035;
+    for (const m of layout.alignedSamples || []) {
+      const d = Math.abs(m.tS - ts);
+      if (d < bestMd) { bestMd = d; nearMeas = m; }
+    }
+    if (!nearPred) { hideTooltip(); return; }
+
+    const timeText = `t=${ts >= 0 ? '+' : ''}${ts.toFixed(1)}s`;
+    if (layout.showResidual) {
+      if (!nearMeas) {
+        put('fringeCursor', timeText);
+        hideTooltip();
+        return;
+      }
+      const deltaPhase = `${nearMeas.residualDeg >= 0 ? '+' : ''}${nearMeas.residualDeg.toFixed(2)}°`;
+      put('fringeCursor', `${timeText} · ΔΦ ${deltaPhase}`);
+      showTooltip(e.clientX, e.clientY, `<div class="tt-title">${timeText} · 实测 − 对齐预测</div>`
+        + `<div class="tt-row"><span>ΔRe / ΔIm</span><b>${formatCompact(nearMeas.residualRe, 3)} / ${formatCompact(nearMeas.residualIm, 3)}</b></div>`
+        + `<div class="tt-row"><span>Δ|V| / ΔΦ</span><b>${formatCompact(nearMeas.residualAmp, 3)} / ${deltaPhase}</b></div>`);
+      return;
+    }
+
+    const cursorSummary = nearMeas
+      ? `${timeText} · 实测 Φ=${wrap180(nearMeas.phaseDeg).toFixed(1)}°`
+      : `${timeText} · 理论 Φ=${wrap180(nearPred.phaseDeg).toFixed(1)}° · |V|=${nearPred.amp.toFixed(3)}`;
+    put('fringeCursor', cursorSummary);
+
+    let html = `<div class="tt-title">t = ${ts >= 0 ? '+' : ''}${ts.toFixed(2)} s</div>`
+      + `<div class="tt-row"><span>理论 Re / Im</span><b>${formatCompact(nearPred.re, 3)} / ${formatCompact(nearPred.im, 3)}</b></div>`
+      + `<div class="tt-row"><span>理论 |V| / Φ</span><b>${formatCompact(nearPred.amp, 3)} / ${wrap180(nearPred.phaseDeg).toFixed(2)}°</b></div>`
+      + `<div class="tt-row"><span>理论速率</span><b>${nearPred.rateDegPerS.toFixed(3)} °/s</b></div>`;
+    if (nearMeas) {
+      html += `<div class="tt-row"><span>实测 Re / Im</span><b>${formatCompact(nearMeas.re, 3)} / ${formatCompact(nearMeas.im, 3)}</b></div>`
+        + `<div class="tt-row"><span>实测 |V| / Φ</span><b>${formatCompact(nearMeas.amp, 3)} / ${wrap180(nearMeas.phaseDeg).toFixed(2)}°</b></div>`;
+    }
+    showTooltip(e.clientX, e.clientY, html);
+  });
+
+  fc.addEventListener('pointerup', e => {
+    const layout = fc._fringeLayout;
+    if (fringeDrag?.kind === 'xbox' && layout) {
+      if (Math.abs(fringeDrag.x1 - fringeDrag.x0) >= 8) {
+        const tA = pxToTs(Math.min(fringeDrag.x0, fringeDrag.x1), layout);
+        const tB = pxToTs(Math.max(fringeDrag.x0, fringeDrag.x1), layout);
+        if (tB - tA >= 0.05) {
+          fringeZoomX = [tA, tB];
+          updateFringeZoomUi();
+        }
+      }
+    }
+    fringeDrag = null;
+    try { fc.releasePointerCapture?.(e.pointerId); } catch {}
+    dirty = true;
+  });
+
+  fc.addEventListener('pointerleave', () => {
+    if (!fringeDrag) {
+      fringeHoverTs = null;
+      hideTooltip();
+      put('fringeCursor', '—');
+      dirty = true;
+    }
+  });
+
+  fc.addEventListener('wheel', e => {
+    const layout = fc._fringeLayout;
+    if (!layout) return;
+    e.preventDefault();
+    const { x, y } = coordsOf(e);
+    const factor = e.deltaY < 0 ? 0.8 : 1.25;
+    if (x < layout.padL || e.shiftKey) {
+      const panel = panelAt(y, layout);
+      if (panel.id === 'phase') return;
+      const fracY = clampV((y - panel.top) / Math.max(1, panel.height), 0, 1);
+      const anchorV = panel.yMax - fracY * (panel.yMax - panel.yMin);
+      const nextLo = anchorV - (anchorV - panel.yMin) * factor;
+      const nextHi = anchorV + (panel.yMax - anchorV) * factor;
+      if (nextHi - nextLo > 1e-9) fringeZoomY[panel.id] = [nextLo, nextHi];
+    } else {
+      const cx = clampV(x, layout.padL, layout.padL + layout.plotW);
+      const anchorT = pxToTs(cx, layout);
+      const nextLo = anchorT - (anchorT - layout.xMin) * factor;
+      const nextHi = anchorT + (layout.xMax - anchorT) * factor;
+      if (nextHi - nextLo >= 0.1 && nextHi - nextLo <= 86400) fringeZoomX = [nextLo, nextHi];
+    }
+    updateFringeZoomUi();
+    dirty = true;
+  }, { passive: false });
+
+  fc.addEventListener('dblclick', e => {
+    const layout = fc._fringeLayout;
+    if (!layout) return;
+    const { x, y } = coordsOf(e);
+    if (x < layout.padL) {
+      const panel = panelAt(y, layout);
+      if (panel.id === 'phase') return;
+      fringeZoomY[panel.id] = null;
+      updateFringeZoomUi();
+      dirty = true;
+    } else {
+      resetAllFringeZoom();
+    }
+  });
+}
 
 connect();
 requestAnimationFrame(animate);

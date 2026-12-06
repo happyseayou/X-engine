@@ -18,6 +18,7 @@
       <button data-tab="science" class="active" aria-pressed="true">干涉与相位</button>
       <button data-tab="fengine" aria-pressed="false">F-engine 诊断</button>
       <button data-tab="overview" aria-pressed="false">节点总览</button>
+      <button data-tab="observation" aria-pressed="false">3D 观测示意</button>
     </nav>
     <div class="header-actions">
       <select id="profile" aria-label="刷新模式" title="数据流刷新档位">
@@ -249,7 +250,10 @@
 
         <article class="matrix-panel">
           <div class="plot-title">
-            <h2 id="matrixTitle">基线矩阵</h2>
+            <div class="matrix-title-group">
+              <h2 id="matrixTitle">基线矩阵</h2>
+              <button id="matrixLockBadge" type="button" class="matrix-lock-badge" hidden title="点击解锁参考输入 (Esc)"></button>
+            </div>
             <select id="matrixMode" aria-label="矩阵显示量">
               <option value="phase">相位</option>
               <option value="coherence">相干幅度</option>
@@ -260,6 +264,7 @@
           <div class="matrix-wrap">
             <div id="matrixRows" class="matrix-rows" aria-hidden="true"></div>
             <canvas id="matrix" aria-label="纵轴参考输入，横轴目标输入"></canvas>
+            <span id="matrixRowLock" hidden></span>
             <div id="matrixTargets" aria-hidden="true"></div>
             <span id="matrixSelection" hidden></span>
             <span id="matrixHover" hidden></span>
@@ -269,7 +274,7 @@
             <span class="scale-color" id="matrixColor"></span>
             <span id="matrixScaleMax">+180°</span>
           </div>
-          <div class="muted clip" id="matrixLegend">纵轴参考 · 横轴目标 · 点击切换 / Shift+点击增减目标</div>
+          <div class="muted clip" id="matrixLegend">双击锁定参考 · 锁定时单击任选另一目标 · Shift+点击多选</div>
         </article>
 
         <details id="phasorPanel" class="inspector-detail" open>
@@ -475,6 +480,227 @@
       </aside>
     </div>
   </section>
+
+  <section id="observation" class="workspace" hidden>
+    <div class="obs-toolbar">
+      <div class="obs-badges">
+        <span id="obsSourceBadge" class="badge obs-source-badge">等待几何数据</span>
+        <span id="obsModeBadge" class="badge obs-mode-badge">—</span>
+        <button id="obsPreviewToggle" type="button" class="ghost" aria-pressed="false" title="切换本地观测模式演练预览（非实时遥测）">演练预览</button>
+      </div>
+      <div class="obs-time-controls">
+        <label class="obs-inline-label">
+          <span>轨迹窗</span>
+          <select id="obsSpan" aria-label="轨迹预测时间窗口">
+            <option value="2">±1h (2h)</option>
+            <option value="6" selected>±3h (6h)</option>
+            <option value="12">±6h (12h)</option>
+            <option value="24">±12h (24h)</option>
+          </select>
+        </label>
+        <button id="obsTimePlay" type="button" aria-pressed="false" title="自动推演时间轨迹">推演</button>
+        <input id="obsTimeSlider" type="range" min="-180" max="180" step="5" value="0" aria-label="时间推演偏移（分钟）">
+        <span id="obsTimeOffset" class="obs-time-offset">实时</span>
+        <button id="obsTimeNow" type="button" class="ghost">回到实时</button>
+      </div>
+      <div class="obs-layers">
+        <label class="check-label"><input id="obsLayerWavefront" type="checkbox" checked> 波前面/时延</label>
+        <label class="check-label"><input id="obsLayerBelow" type="checkbox" checked> 地平下轨迹</label>
+        <label class="check-label"><input id="obsLayerLabels" type="checkbox" checked> 阵元标号</label>
+      </div>
+    </div>
+
+    <div id="obsNoticeBanner" class="obs-banner" hidden></div>
+
+    <div class="view-grid obs-grid">
+      <div class="obs-stage">
+        <article class="chart obs-card-3d">
+          <div class="plot-title">
+            <h2>3D 阵列与天球观测示意</h2>
+            <div class="controls">
+              <button type="button" class="ghost cam-btn active" data-cam="iso">3D 斜视</button>
+              <button type="button" class="ghost cam-btn" data-cam="top">俯视 ENU</button>
+              <button type="button" class="ghost cam-btn" data-cam="side">侧视仰角</button>
+              <button type="button" class="ghost cam-btn" data-cam="follow">跟随源</button>
+              <button id="obsResetCam" type="button" class="ghost" title="重置 3D 视角 (R)">重置</button>
+              <button id="obsExportPng" type="button" class="ghost" title="导出 3D 与 UVW 图像">PNG</button>
+            </div>
+          </div>
+          <div class="obs-canvas-wrap">
+            <canvas id="obs3dCanvas" tabindex="0" aria-label="3D 阵列、源、Delay Center 与预测轨迹示意图"></canvas>
+          </div>
+          <footer>
+            <span id="obs3dLegend">阵元坐标 ENU · 天球方位/仰角</span>
+            <output id="obs3dCursor">—</output>
+            <span id="obs3dSepBadge">Δθ —</span>
+          </footer>
+        </article>
+
+        <article class="chart obs-card-fringe">
+          <div class="plot-title">
+            <h2>条纹预测与实测对比 (理论 vs 实时散点)</h2>
+            <div class="controls">
+              <select id="fringeSpan" aria-label="预测时间窗口">
+                <option value="120">±1 min</option>
+                <option value="300">±2.5 min</option>
+                <option value="600" selected>±5 min</option>
+                <option value="1800">±15 min</option>
+                <option value="3600">±30 min</option>
+              </select>
+              <select id="fringeTimeAxis" aria-label="时间参考零点">
+                <option value="anchor" selected>以首点锚定为 t₀</option>
+                <option value="transit">以源中天为 t₀</option>
+              </select>
+              <select id="fringeAmpMode" aria-label="幅度显示模式">
+                <option value="norm" selected>实测幅度尺度</option>
+                <option value="coherence">归一化 |V|/V₀</option>
+              </select>
+              <label class="check-label" title="显示实测减去对齐预测的差值"><input id="fringeShowResidual" type="checkbox"> 显示差值</label>
+              <button id="fringeRealign" type="button" class="ghost" title="重新用最新测量点单点锚定相位与幅度">重锚</button>
+              <button id="fringeClear" type="button" class="ghost" title="清空已累积的测量散点">清空点</button>
+              <button id="fringeResetZoom" type="button" class="ghost" hidden title="重置条纹图缩放 (R)">重置缩放</button>
+              <button id="fringeExportPng" type="button" class="ghost" title="导出条纹对比图 PNG">PNG</button>
+              <span id="fringeCountBadge" class="badge">0 点</span>
+            </div>
+          </div>
+          <div class="obs-fringe-wrap">
+            <canvas id="fringeCanvas" tabindex="0" aria-label="理论预期与实测条纹 Re/Im、幅度与相位三联图"></canvas>
+          </div>
+          <footer>
+            <span id="fringeRateInfo">速率 — · 周期 — · 滚轮/框选缩放，Y 轴拖放单面板缩放，双击重置</span>
+            <output id="fringeCursor">—</output>
+            <span id="fringeResidualBadge" hidden>ΔΦ —</span>
+          </footer>
+        </article>
+
+        <article class="chart obs-card-uvw">
+          <div class="plot-title">
+            <nav aria-label="UVW 视图">
+              <button type="button" data-uvwtab="uv" class="active" aria-pressed="true">UV 覆盖</button>
+              <button type="button" data-uvwtab="wdelay" aria-pressed="false">W 时延剖面</button>
+            </nav>
+            <div class="controls">
+              <select id="uvwUnit" aria-label="UV 坐标单位">
+                <option value="lambda">波长 λ</option>
+                <option value="m">米 m</option>
+              </select>
+              <select id="uvwRef" aria-label="UVW 参考方向">
+                <option value="delay_center">以 Delay Center 为相位中心</option>
+                <option value="source">以源方向为相位中心</option>
+              </select>
+              <select id="uvwColor" aria-label="UV 点着色">
+                <option value="w">按 W 时延</option>
+                <option value="board">同板 / 跨板</option>
+                <option value="coherence">实时相干度</option>
+              </select>
+              <label class="check-label"><input id="uvwMfs" type="checkbox" checked> 带宽径向</label>
+            </div>
+          </div>
+          <div class="obs-uvw-wrap">
+            <canvas id="uvwCanvas" aria-label="UVW 基线覆盖与 W 时延预测图"></canvas>
+          </div>
+          <footer>
+            <span id="uvwLegend">共轭对称 UV 轨迹 · 聚焦基线白圈</span>
+            <output id="uvwCursor">—</output>
+            <span id="uvwResSummary">λ —</span>
+          </footer>
+        </article>
+      </div>
+
+      <aside class="inspector">
+        <article>
+          <div class="plot-title">
+            <h2>观测模式与指向</h2>
+            <span id="obsClockKind" class="muted hint">—</span>
+          </div>
+          <p id="obsModeDesc" class="obs-desc">—</p>
+          <dl>
+            <dt>数据时间 UTC</dt><dd id="obsUtc">—</dd>
+            <dt>恒星时 LST</dt><dd id="obsLst">—</dd>
+            <dt>源 (RA / Dec)</dt><dd id="obsSourceEq">—</dd>
+            <dt>源 (Az / El · HA)</dt><dd id="obsSourceHz">—</dd>
+            <dt>Delay Center</dt><dd id="obsDelayEq">—</dd>
+            <dt>时延中心 Az / El</dt><dd id="obsDelayHz">—</dd>
+            <dt>源–时延中心角距</dt><dd id="obsSeparation">—</dd>
+            <dt>中天 / 升落预测</dt><dd id="obsTransit">—</dd>
+          </dl>
+        </article>
+
+        <article>
+          <div class="plot-title">
+            <h2>聚焦基线与 UVW</h2>
+            <div class="obs-pair-pick">
+              <select id="obsRefSelect" aria-label="参考输入"></select>
+              <span>→</span>
+              <select id="obsTargetSelect" aria-label="目标输入"></select>
+            </div>
+          </div>
+          <dl>
+            <dt>基线 ENU (m)</dt><dd id="obsBaselineEnu">—</dd>
+            <dt>基线长度 |b|</dt><dd id="obsBaselineLen">—</dd>
+            <dt>(U, V, W)</dt><dd id="obsUvwVal">—</dd>
+            <dt>几何时延 τ = w/c</dt><dd id="obsGeomDelay">—</dd>
+            <dt>时延率 / 条纹率</dt><dd id="obsDelayRate">—</dd>
+            <dt>实测相位 / 相干</dt><dd id="obsLivePhase">—</dd>
+          </dl>
+        </article>
+
+        <details class="inspector-detail">
+          <summary>阵列与台址参数</summary>
+          <div class="detail-body">
+            <dl>
+              <dt>台址经纬度</dt><dd id="obsSiteCoord">—</dd>
+              <dt>参考天线</dt><dd id="obsRefAnt">—</dd>
+              <dt>天线 / 输入数</dt><dd id="obsAntCount">—</dd>
+              <dt>最长基线</dt><dd id="obsMaxBaseline">—</dd>
+              <dt>射频中心 / 带宽</dt><dd id="obsRfBand">—</dd>
+            </dl>
+          </div>
+        </details>
+
+        <details class="inspector-detail" id="obsPreviewPanel">
+          <summary>本地模式演练与参数预览（非实时）</summary>
+          <div class="detail-body">
+            <p class="muted hint" style="margin-bottom:8px;">用于对比不同观测模式下的 Delay Center 行为与 UVW 轨迹；开启后标注为演练预览，不代表实际硬件遥测。</p>
+            <div class="preview-grid">
+              <label><span>阵列预设</span>
+                <select id="prevPreset">
+                  <option value="ring8">8 元 100m 圆环阵</option>
+                  <option value="dual16">16 元双板同心环</option>
+                  <option value="cross16">16 元十字阵</option>
+                </select>
+              </label>
+              <label><span>观测模式</span>
+                <select id="prevMode">
+                  <option value="tracking">tracking (连续跟踪)</option>
+                  <option value="delay_only">delay_only (仅时延)</option>
+                  <option value="off">off (过境天顶)</option>
+                  <option value="snapshot">snapshot (快照冻结)</option>
+                  <option value="reverse_sign">reverse_sign (反向校验)</option>
+                  <option value="offset_tracking">offset_tracking (偏置跟踪)</option>
+                  <option value="fixed_azel">fixed_azel (固定 Az/El)</option>
+                  <option value="manual">manual (手动时延)</option>
+                  <option value="ephemeris">ephemeris (移动星历)</option>
+                </select>
+              </label>
+              <label><span>源 RA (°)</span><input id="prevSrcRa" type="number" step="1" min="0" max="360" value="180"></label>
+              <label><span>源 Dec (°)</span><input id="prevSrcDec" type="number" step="1" min="-90" max="90" value="30"></label>
+              <label><span>Delay RA (°)</span><input id="prevDcRa" type="number" step="1" min="0" max="360" value="180"></label>
+              <label><span>Delay Dec (°)</span><input id="prevDcDec" type="number" step="1" min="-90" max="90" value="30"></label>
+              <label><span>固定/偏置 Az (°)</span><input id="prevAz" type="number" step="1" min="-180" max="360" value="15"></label>
+              <label><span>固定/偏置 El (°)</span><input id="prevEl" type="number" step="1" min="-90" max="90" value="10"></label>
+              <label><span>台址经度 (°)</span><input id="prevSiteLon" type="number" step="0.5" min="-180" max="180" value="116"></label>
+              <label><span>台址纬度 (°)</span><input id="prevSiteLat" type="number" step="0.5" min="-90" max="90" value="40"></label>
+            </div>
+            <div class="preview-actions">
+              <button id="prevDcSameBtn" type="button" class="ghost">对齐源坐标</button>
+              <button id="prevDcOffsetBtn" type="button" class="ghost">演示偏置 +15°</button>
+            </div>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </section>
 </main>
 
 <div id="plotTooltip" class="plot-tooltip" role="tooltip" hidden></div>
@@ -486,15 +712,16 @@
   </div>
   <div class="dialog-body">
     <dl>
-      <dt>频谱 / 趋势图拖拽</dt><dd>左右框选区间缩放；Shift+拖拽平移；滚轮以光标为中心缩放；双击重置</dd>
+      <dt>频谱 / 趋势图拖拽</dt><dd>左右框选区间缩放（频谱缩至 ≤512 bin 自动切换 1× 源分辨率）；Shift+拖拽平移；滚轮以光标为中心缩放；双击重置</dd>
       <dt>纵坐标轴交互</dt><dd>鼠标悬停在纵轴刻度区域，滚轮缩放纵轴范围（Shift+滚轮或拖拽纵轴上下平移），双击纵轴重置</dd>
       <dt>频谱 / 瀑布图点击</dt><dd>将聚焦 bin 切换至光标所在频点</dd>
-      <dt>基线矩阵</dt><dd>点击切换参考/目标；Shift+点击将目标加入或移出当前多目标列表</dd>
+      <dt>基线矩阵</dt><dd>点击切换参考/目标；双击（或点击行号）锁定/解锁参考输入；锁定时点击另一输入快速切换目标；Shift+点击增减多目标</dd>
       <dt>图例标签</dt><dd>点击显示/隐藏曲线；悬停高亮对应通道</dd>
       <dt>Space</dt><dd>暂停 / 恢复视图</dd>
       <dt>← / → (Shift)</dt><dd>步进聚焦 bin (Shift 每次步进 16)</dd>
       <dt>P / R</dt><dd>P 跳转到当前谱峰值 bin · R 重置当前图表缩放</dd>
-      <dt>1 / 2 / 3</dt><dd>切换 干涉与相位 / F-engine 诊断 / 节点总览</dd>
+      <dt>1 / 2 / 3 / 4</dt><dd>切换 干涉与相位 / F-engine 诊断 / 节点总览 / 3D 观测示意</dd>
+      <dt>3D 观测画布</dt><dd>左键拖拽旋转天球 · 滚轮缩放 · Shift+拖拽或右键平移 · 双击/R 重置视角</dd>
       <dt>?</dt><dd>打开或关闭本说明</dd>
     </dl>
   </div>

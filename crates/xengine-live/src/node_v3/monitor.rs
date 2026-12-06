@@ -326,7 +326,7 @@ impl Display {
 }
 fn catalog(c: &Contract) -> Value {
     let bins = c.bins();
-    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":c.integration_spectra,"render_hz":30,"fast_window_spectra":8})
+    json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"array":c.science["environment"]["array"],"band_hz":c.science["environment"]["band_hz"],"observation_geometry":super::initial_observation_geometry(c),"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":c.integration_spectra,"render_hz":30,"fast_window_spectra":8})
 }
 fn pair(n: usize, a: usize, b: usize) -> usize {
     let (a, b) = (a.min(b), a.max(b));
@@ -836,5 +836,25 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert!(found, "worker did not publish bound-grid samples");
+    }
+    #[test]
+    fn catalog_includes_array_and_observation_geometry() {
+        let (mut c, _) = super::super::tests::fixture(1, 1, 0, false);
+        c.science["environment"] = json!({
+            "array": {
+                "origin": {"longitude_deg": 116.0, "latitude_deg": 40.0, "height_m": 50.0},
+                "reference_antenna": "A0",
+                "antennas": [{"id": "A0", "enu_m": [0.0, 0.0, 0.0]}]
+            },
+            "band_hz": [180_000_000.0, 220_000_000.0]
+        });
+        c.science["model"] = json!({
+            "target": {"frame": "icrs", "ra_deg": 180.0, "dec_deg": 30.0},
+            "compensation": "tracking"
+        });
+        let cat = catalog(&c);
+        assert_eq!(cat["array"]["reference_antenna"], "A0");
+        assert_eq!(cat["observation_geometry"]["receiver"]["compensation"], "tracking");
+        assert_eq!(cat["band_hz"][0], 180_000_000.0);
     }
 }

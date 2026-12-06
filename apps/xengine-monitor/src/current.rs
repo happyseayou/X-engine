@@ -80,6 +80,30 @@ pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result
                 )
             }),
         )
+        .route(
+            "/astro.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../web/astro.js"),
+                )
+            }),
+        )
+        .route(
+            "/obs3d.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../web/obs3d.js"),
+                )
+            }),
+        )
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/live",
