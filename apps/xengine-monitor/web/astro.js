@@ -887,9 +887,22 @@ function manualBaselineDelaySec(manualChannels, array, refId, targetId) {
  * Evaluate unaligned theoretical residual delay, phase (unwrapped deg),
  * fringe rate (deg/s), and integration-smeared visibility amplitude at one instant.
  */
+export function mappedSourceBaseline(context, reference, target, array) {
+  const paths = context?.signal_paths;
+  if (!Array.isArray(paths) || paths.length === 0) return undefined;
+  const position = input => {
+    const path = paths.find(p => p.board_id === input?.board_id && p.adc === input?.board_input);
+    const output = path && context.outputs?.find(o => o.board_id === path.source_board_id && (o.board_input ?? o.dac) === path.dac);
+    return output && array?.antennas?.find(a => a.id === output.antenna)?.enu_m;
+  };
+  const a = position(reference), b = position(target);
+  return a && b ? b.map((value, i) => value - a[i]) : null;
+}
+
 export function evaluateFringePoint(params, utcMs) {
   const {
     baselineEnu = [0, 0, 0],
+    sourceBaselineEnu = baselineEnu,
     refId = 'A0',
     targetId = 'A1',
     freqHz = 200e6,
@@ -901,8 +914,8 @@ export function evaluateFringePoint(params, utcMs) {
   } = params || {};
 
   const evalPhaseAt = tMs => {
-    const src = state?.sourceSpec ? resolveDirectionSpec(state.sourceSpec, site, tMs) : null;
-    const tauSrcSec = src?.enu ? dot3(src.enu, baselineEnu) / C_MPS : 0;
+    const src = state?.sourceSpec ? resolveDirectionSpec(state.sourceSpec, site, tMs + (state.sourceTimeOffsetMs || 0)) : null;
+    const tauSrcSec = src?.enu ? dot3(src.enu, sourceBaselineEnu) / C_MPS : 0;
 
     let tauDcSec = 0;
     let dc = null;

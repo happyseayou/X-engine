@@ -324,6 +324,10 @@ impl Display {
         json!({"dropped_products":self.dropped.load(Ordering::Relaxed).to_string(),"dropped_packets":self.dropped_packets.load(Ordering::Relaxed).to_string(),"active_clients":self.clients.load(Ordering::Relaxed),"enabled":self.enabled.load(Ordering::Relaxed),"fast_suspended":self.pressure.load(Ordering::Relaxed),"policy":"lossy_no_backpressure","row_limit_bytes":ROW_LIMIT})
     }
 }
+pub async fn get_catalog(State(e): State<Arc<Engine>>) -> Json<Value> {
+    let contract=e.owner.lock().contract.clone();
+    Json(contract.as_ref().map(catalog).unwrap_or_else(|| json!({"inputs":[]})))
+}
 fn catalog(c: &Contract) -> Value {
     let bins = c.bins();
     json!({"node_id":c.node_id,"observation_id":c.observation_id,"receiver_session_id":c.science["receiver_session_id"],"environment_id":c.science["environment_id"],"context_hash":c.science["context_hash"],"hub_base_url":c.science["hub_base_url"],"sky_time":c.science["sky_time"],"raw_sample0_offsets":c.science["raw_sample0_offsets"],"measurement_point":"F_SPEC_output","source_session_id":c.science["source_session_id"],"data_origin":c.data_origin,"time_kind":c.time_kind,"inputs":c.inputs,"boards":c.boards.iter().map(|b|json!({"board_id":b.board_id,"core_version":b.core_version,"synchronization_id":b.synchronization_id})).collect::<Vec<_>>(),"raw_bins":bins,"sample_rate_hz":c.sample_rate_hz,"center_hz":c.center_hz,"frequency_status":"contract_coordinates_not_absolute_RF_qualified","visibility_definition":"Xi*conj(Xj)","phase_definition":"target_minus_reference","power_unit":"SPEC_output_squared","instrument":c.science["environment"]["instrument"],"array":c.science["environment"]["array"],"band_hz":c.science["environment"]["band_hz"],"observation_geometry":super::initial_observation_geometry(c),"base_dump_ms":if c.integration_spectra.is_none(){json!(100)}else{Value::Null},"integration_spectra":c.integration_spectra,"render_hz":30,"fast_window_spectra":8})

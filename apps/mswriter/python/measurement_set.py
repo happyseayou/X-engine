@@ -89,7 +89,12 @@ def time_anchor(contract):
 def phase_center(phase):
     phase = phase or {}
     direction = phase.get("direction") or {}
-    require(direction.get("frame") == "icrs", "MS requires a frozen ICRS phase center")
+    if direction.get("frame") == "altaz":
+        az, el = float(direction["az_deg"]), float(direction["el_deg"])
+        require(math.isfinite(az) and math.isfinite(el) and 0 <= az < 360 and -90 <= el <= 90,
+                "Az/El coordinates outside range")
+        return ("altaz", math.radians(az), math.radians(el)), phase.get("revision_id"), phase.get("compensation")
+    require(direction.get("frame") == "icrs", "MS requires an explicit ICRS or Az/El phase center")
     ra, dec = float(direction["ra_deg"]), float(direction["dec_deg"])
     require(0 <= ra < 360 and -90 <= dec <= 90, "ICRS coordinates outside range")
     return (math.radians(ra), math.radians(dec)), phase.get("revision_id"), phase.get("compensation")
@@ -102,11 +107,16 @@ class Geometry:
         self.anchor_sample, self.anchor_tai, self.utc_origin = time_anchor(contract)
         self.start = unsigned(contract["start_sample0"])
         self.phase = phase_center(science.get("visibility_phase_center"))
+        self.options = (science.get("metadata") or {}).get("ms") or {}
+        require(isinstance(self.options, dict) and not set(self.options) - {"project", "observer", "telescope_name", "field_name"}, "unknown MS settings")
+        require(all(isinstance(v, str) and len(v) <= 128 and all(ord(c) >= 32 and ord(c) != 127 for c in v)
+                    for v in self.options.values()), "MS settings must be printable strings of at most 128 characters")
         array = (science.get("environment") or {}).get("array") or (science.get("model") or {}).get("array")
         require(isinstance(array, dict), "MS requires frozen array geometry")
         site = array["origin"]
         lon, lat = [math.radians(float(site[k])) for k in ("longitude_deg", "latitude_deg")]
         height = float(site["height_m"])
+        self.site = (lon, lat, height)
         require(abs(lon) <= math.pi and abs(lat) <= math.pi / 2 and math.isfinite(height),
                 "non-finite or invalid WGS84 site")
         sl, cl, sp, cp = math.sin(lon), math.cos(lon), math.sin(lat), math.cos(lat)
@@ -171,15 +181,27 @@ class Geometry:
         utc1, utc2 = erfa.taiutc(*self.tai(start_sample0, offset))
         return (utc1 - MJD_JD) + utc2
 
+    def icrs(self, direction, start_sample0, offset):
+        if len(direction) == 2:
+            return direction
+        _, az, el = direction
+        utc = erfa.taiutc(*self.tai(start_sample0, offset))
+        # Vacuum apparent horizon direction -> ICRS. Preserve the original
+        # horizon declaration in the manifest and per-product provenance.
+        return erfa.atoc13("A", az, math.pi / 2 - el, *utc, 0.0, *self.site,
+                          0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
     def uvw(self, start_sample0, offsets, direction):
         coo = self.tai(start_sample0, offsets)
         utc = erfa.taiutc(*coo)
         tt = erfa.taitt(*coo)
         ut1 = erfa.utcut1(*utc, 0.0)
         rotation = erfa.c2t06a(*tt, *ut1, 0.0, 0.0)
-        ra, dec = direction
-        ca, sa, cd, sd = math.cos(ra), math.sin(ra), math.cos(dec), math.sin(dec)
-        basis = [[-sa, -ca * sd, ca * cd], [ca, -sa * sd, sa * cd], [0, cd, sd]]
+        ra, dec = self.icrs(direction, start_sample0, offsets)
+        ca, sa, cd, sd = np.cos(ra), np.sin(ra), np.cos(dec), np.sin(dec)
+        basis = np.stack([np.stack([-sa, -ca * sd, ca * cd], axis=-1),
+                          np.stack([ca, -sa * sd, sa * cd], axis=-1),
+                          np.stack([np.zeros_like(cd), cd, sd], axis=-1)], axis=-2)
         return np.einsum("ai,aij->aj", self.baselines, rotation @ basis)
 
     def coverage(self, runs, block, first, span):
@@ -212,6 +234,7 @@ class MeasurementSet:
         self.path = Path(path)
         require(not os.path.lexists(self.path), "Measurement Set already exists")
         self.geometry = Geometry(manifest["contract"])
+        self.options = self.geometry.options
         self.fields = {}
         self.products = 0
         self.ms = tables.default_ms(str(self.path), tables.maketabdesc([
@@ -282,7 +305,8 @@ class MeasurementSet:
         self.field(g.phase, g.start)
         with self.subtable("OBSERVATION") as t:
             start = float(g.utc_day(g.start, 0) * DAY)
-            self.putrow(t, {"TELESCOPE_NAME": "T510", "OBSERVER": "", "PROJECT": "", "SCHEDULE_TYPE": "",
+            self.putrow(t, {"TELESCOPE_NAME": self.options.get("telescope_name") or "T510",
+                            "OBSERVER": self.options.get("observer", ""), "PROJECT": self.options.get("project", ""), "SCHEDULE_TYPE": "",
                             "SCHEDULE": np.array([], dtype=str), "LOG": np.array([], dtype=str), "TIME_RANGE": [start, start], "RELEASE_DATE": start,
                             "FLAG_ROW": False})
         with self.subtable("PROCESSOR") as t:
@@ -296,17 +320,23 @@ class MeasurementSet:
             table.putcell(name, index, values)
         return index
 
-    def field(self, phase, first):
-        if phase in self.fields:
-            return self.fields[phase]
+    def field(self, phase, first, offset=0):
+        key = phase if len(phase[0]) == 2 else (phase, first, offset)
+        if key in self.fields:
+            return self.fields[key]
         direction, revision, compensation = phase
-        coordinates = np.array([direction], dtype=np.float64)
+        coordinates = np.array([self.geometry.icrs(direction, first, offset)], dtype=np.float64)
         with self.subtable("FIELD") as t:
-            index = self.putrow(t, {"NAME": f"phase-center-{revision or len(self.fields)}",
-                                    "CODE": compensation or "declared", "TIME": float(self.geometry.utc_day(first, 0) * DAY),
+            index = self.putrow(t, {"NAME": self.options.get("field_name") or f"phase-center-{revision or len(self.fields)}",
+                                    "CODE": compensation or "declared", "TIME": float(self.geometry.utc_day(first, offset) * DAY),
                                     "PHASE_DIR": coordinates, "DELAY_DIR": coordinates, "REFERENCE_DIR": coordinates,
                                     "NUM_POLY": 0, "SOURCE_ID": -1, "FLAG_ROW": False})
-        self.fields[phase] = index
+        if len(direction) == 3:
+            # Only the latest horizon field can be reused; avoid accumulating
+            # a Python cache entry for every integration of a long drift scan.
+            for old in [item for item in self.fields if len(item) == 3 and isinstance(item[0], tuple) and len(item[0]) == 3]:
+                del self.fields[old]
+        self.fields[key] = index
         return index
 
     def row(self, payload):
@@ -329,8 +359,8 @@ class MeasurementSet:
                     tags.add(int(context["model_tag"]))
         require(not tags or (phase[1] is not None and tags == {unsigned(phase[1])}),
                 "contributing SPEC model revisions differ from the scheduled phase center")
-        field = self.field(phase, first)
         span = last - first
+        field = self.field(phase, first, span / 2)
         time_mid = float(g.utc_day(first, span / 2) * DAY)
         for spw, block in enumerate(g.blocks):
             sl = slice(spw * 256, (spw + 1) * 256)

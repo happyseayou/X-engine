@@ -251,6 +251,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/api/monitor/v1/status", get(status))
         .route("/api/monitor/v1/catalog", get(catalog))
+        .route("/api/monitor/v1/source-model", get(source_model))
         .route("/api/monitor/v1/snapshot", get(snapshot))
         .route("/api/monitor/v1/stream", get(stream))
         .with_state(shared))
@@ -260,14 +261,27 @@ async fn status(State(s): State<Arc<Shared>>) -> Json<Value> {
         json!({"schema":"xengine.monitor.status.v1","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"clients":s.slots.load(Ordering::Relaxed).count_ones(),"render_hz":30,"max_clients":4}),
     )
 }
-async fn catalog(State(s): State<Arc<Shared>>) -> Json<Value> {
-    let v = s.frames.iter().find_map(|f| {
-        f.read()
-            .as_ref()
-            .and_then(|v| serde_json::from_slice::<Value>(v).ok())
-            .map(|v| v["catalog"].clone())
-    });
-    Json(v.unwrap_or_else(|| json!({"inputs":s.status.read()["inputs"],"render_hz":30})))
+async fn read_catalog(s:&Shared)->anyhow::Result<Value> {
+    let response=s.client.get(format!("{}/api/monitor/v1/catalog",s.url)).send().await?;
+    Ok(serde_json::from_slice(&bounded(response,256*1024).await?)?)
+}
+async fn catalog(State(s):State<Arc<Shared>>)->Json<Value> {
+    Json(read_catalog(&s).await.unwrap_or_else(|_|json!({"inputs":s.status.read()["inputs"],"render_hz":30})))
+}
+async fn source_model(State(s):State<Arc<Shared>>)->Json<Value> {
+    let result=async {
+        let catalog=read_catalog(&s).await?;
+        let mut base=reqwest::Url::parse(catalog["hub_base_url"].as_str().ok_or_else(||anyhow::anyhow!("no Hub model context"))?)?;
+        anyhow::ensure!(matches!(base.scheme(),"http"|"https")&&base.username().is_empty()&&base.password().is_none(),"invalid Hub base URL");
+        let id=catalog["receiver_session_id"].as_str().ok_or_else(||anyhow::anyhow!("no receiver context"))?;
+        anyhow::ensure!(id.len()==36&&id.bytes().all(|c|c.is_ascii_hexdigit()||c==b'-'),"invalid receiver identity");
+        base.set_path(&format!("/api/v3/workbench/runs/{id}/source-model"));base.set_query(None);base.set_fragment(None);
+        let response=s.client.get(base).send().await?;
+        let value:Value=serde_json::from_slice(&bounded(response,256*1024).await?)?;
+        anyhow::ensure!(value["receiver_session_id"]==id && value["semantics"]=="prediction_only","prediction context identity differs");
+        Ok::<Value,anyhow::Error>(value)
+    }.await;
+    Json(result.unwrap_or_else(|e|json!({"availability":"unavailable","semantics":"prediction_only","model":null,"error":e.to_string()})))
 }
 async fn snapshot(State(s): State<Arc<Shared>>) -> impl IntoResponse {
     let frame = s.frames.iter().find_map(|f| f.read().clone());
@@ -458,5 +472,33 @@ async fn session(socket: WebSocket, guard: Slot) {
                 if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Binary(bytes.into()))).await,Ok(Ok(()))){break;}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_model_tests {
+    use super::*;
+    #[tokio::test]
+    async fn source_model_proxy_reads_current_binding_and_checks_receiver_identity() {
+        let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mismatch=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let id="11111111-1111-4111-8111-111111111111";
+        let expected=json!({"receiver_session_id":id,"semantics":"prediction_only","source_run_id":"source-A","model":{"target":{"ra_deg":180}}});
+        let catalog=json!({"hub_base_url":url,"receiver_session_id":id});
+        let app=Router::new().route("/api/monitor/v1/catalog",get(move || {let v=catalog.clone();async move {Json(v)}}))
+            .route("/api/v3/workbench/runs/{id}/source-model",get({let calls=calls.clone();let mismatch=mismatch.clone();let expected=expected.clone();move ||{let calls=calls.clone();let mismatch=mismatch.clone();let mut v=expected.clone();async move {
+                calls.fetch_add(1,Ordering::Relaxed);
+                if mismatch.load(Ordering::Relaxed){v["receiver_session_id"]=json!("another-receiver");}
+                Json(v)
+            }}}));
+        let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        let shared=Arc::new(Shared{url,client:reqwest::Client::new(),slots:AtomicU8::new(0),status:RwLock::new(Value::Null),boards:RwLock::new(Value::Null),network:RwLock::new(Value::Null),frames:std::array::from_fn(|_|RwLock::new(None))});
+        assert_eq!(source_model(State(shared.clone())).await.0,expected);
+        mismatch.store(true,Ordering::Relaxed);
+        let invalid=source_model(State(shared)).await.0;
+        assert_eq!(invalid["availability"],"unavailable");assert!(invalid["model"].is_null());
+        assert_eq!(calls.load(Ordering::Relaxed),2);server.abort();
     }
 }

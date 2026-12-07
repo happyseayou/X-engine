@@ -7,7 +7,7 @@ import {
   C_MPS, SIDEREAL_DAY_S, PREVIEW_PRESETS, sample0ToUtcMs, snapshotAnchorUtcMs, utcMsToJd, lstDeg, wrap180,
   normalizeObservationMode, modeMeta, resolveDirectionSpec, resolveDelayCenter,
   angularSeparationDeg, computePerAntennaDelays, sampleTrajectory,
-  predictTransitRiseSet, computeUvwData, computeFringePrediction, alignMeasuredFringeSamples
+  predictTransitRiseSet, computeUvwData, computeFringePrediction, alignMeasuredFringeSamples, mappedSourceBaseline
 } from './astro.js';
 import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison, FRINGE_PHASE_LIMIT_DEG } from './obs3d.js';
 
@@ -80,6 +80,25 @@ let zoomSyncTimer = null;
 let matrixLockedRef = null;
 
 let liveGeometry = null;
+let sourceModelContext = null;
+let sourceModelKey = '';
+let sourceModelReadPending = false;
+async function refreshSourceModel() {
+  if (sourceModelReadPending) return;
+  sourceModelReadPending = true;
+  try {
+    const response = await fetch('/api/monitor/v1/source-model', { cache: 'no-store' });
+    if (!response.ok) throw new Error('source model unavailable');
+    const value = await response.json();
+    const key = JSON.stringify([value.receiver_session_id, value.source_run_id, value.source_epoch, value.model?.revision_id, value.availability, value.source_state]);
+    if (key !== sourceModelKey) {
+      sourceModelKey = key; fringeSamples = []; fringeKey = ''; fringeAnchorIndex = 0;
+    }
+    sourceModelContext = value;
+  } catch { sourceModelContext = null; sourceModelKey = ''; fringeSamples = []; fringeKey = ''; }
+  finally { sourceModelReadPending = false; dirty = true; }
+}
+setInterval(() => { if (tab === 'observation' && !obsPreviewMode) void refreshSourceModel(); }, 3000);
 let obsPreviewMode = false;
 let obsPlaying = false;
 let obsLastPlayTick = 0;
@@ -687,7 +706,7 @@ function accept(value) {
         const amp = Math.hypot(re, im);
         if (finite(ph) && finite(amp)) {
           const modeNow = liveGeometry?.receiver ? normalizeObservationMode(liveGeometry.receiver) : 'tracking';
-          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}`;
+          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}|${sourceModelKey}`;
           if (fKey !== fringeKey) {
             fringeSamples = [];
             fringeKey = fKey;
@@ -839,6 +858,7 @@ function health(value) {
 }
 
 async function refreshObservationDetails() {
+  void refreshSourceModel();
   try {
     const [stRes, catRes] = await Promise.all([
       fetch('/api/monitor/v1/status', { cache: 'no-store' }),
@@ -1497,14 +1517,23 @@ function resolveObservationContext() {
 
   const array = liveGeometry.array;
   const receiver = liveGeometry.receiver || {};
-  const source = liveGeometry.source || {};
+  const modelContext = sourceModelContext?.receiver_session_id === catalog?.receiver_session_id ? sourceModelContext : null;
+  const source = modelContext?.model || {};
+  const sourceUsable = modelContext?.array_revision_matches !== false && modelContext?.availability !== 'unavailable';
+  const modelMessage = !modelContext?.source_run_id ? '未关联预期源模型' : !sourceUsable ? '预期源模型不可用于当前阵列' :
+    `预期源模型 · ${modelContext.source_state || '状态待确认'}${modelContext.availability === 'retired' ? ' · 已停用' : ''}${modelContext.pending_revision || (modelContext.revision_status?.revision_id && modelContext.revision_status.revision_id !== source.revision_id) ? ' · 修改待生效' : ''}`;
   const mode = normalizeObservationMode(receiver);
   const sample0 = status?.latest_sample0 || frame?.science?.end_sample0 || null;
   const timeInfo = sample0ToUtcMs(sample0, catalog, liveGeometry);
   const baseUtcMs = timeInfo?.utcMs ?? Date.now();
   const anchorCatalog = catalog?.observation_id === status?.observation_id ? catalog : null;
   const anchorUtcMs = mode === 'snapshot' ? snapshotAnchorUtcMs(anchorCatalog, liveGeometry) : null;
-  const sourceSpec = source.target || receiver.target || null;
+  const sourceSpec = sourceUsable ? source.target || null : null;
+  let sourceTimeOffsetMs = 0;
+  if (source.sky_utc_unix_ns && source.sampled_at) {
+    const skySampleMs = Number(BigInt(source.sky_utc_unix_ns) / 1000000n);
+    sourceTimeOffsetMs = skySampleMs - (modelContext?.source_state === 'SOURCE_RUNNING' ? Date.parse(source.sampled_at) : baseUtcMs);
+  }
   const receiverSpec = receiver.target || null;
   const delayCenterSpec = receiver.delay_center || null;
   const manualChannels = receiver.qualification_step?.channels || null;
@@ -1515,7 +1544,10 @@ function resolveObservationContext() {
   return {
     isLive: liveActive,
     fallbackPreview: false,
-    sourceLabel: liveActive ? '实时遥测' : `合同几何 (${status?.state || '待机'})`,
+    sourceLabel: `${liveActive ? '实时遥测' : '合同几何'} · ${modelMessage}`,
+    sourceTimeOffsetMs,
+    sourceModel: modelContext,
+    sourceModelRunning: modelContext?.source_state === 'SOURCE_RUNNING',
     array,
     inputs,
     site: array.origin,
@@ -1599,6 +1631,7 @@ function observationPlot() {
     site: ctxInfo.site,
     array: ctxInfo.array,
     sourceSpec: ctxInfo.sourceSpec,
+    sourceTimeOffsetMs: ctxInfo.sourceTimeOffsetMs || 0,
     receiverSpec: ctxInfo.receiverSpec,
     delayCenterSpec: ctxInfo.delayCenterSpec,
     anchorUtcMs: ctxInfo.anchorUtcMs,
@@ -1607,12 +1640,12 @@ function observationPlot() {
     offsetElDeg: ctxInfo.offsetElDeg
   };
 
-  const sourceDir = ctxInfo.sourceSpec ? resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, evalUtcMs) : null;
+  const sourceDir = ctxInfo.sourceSpec ? resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, evalUtcMs + (ctxInfo.sourceTimeOffsetMs || 0)) : null;
   const delayCenter = resolveDelayCenter(ctxInfo.mode, stateObj, evalUtcMs);
   const nextDc = delayCenter?.enu ? resolveDelayCenter(ctxInfo.mode, stateObj, evalUtcMs + 10000) : null;
   const sepDeg = sourceDir?.enu && delayCenter?.enu ? angularSeparationDeg(sourceDir.enu, delayCenter.enu) : null;
   const antennaDelays = computePerAntennaDelays(ctxInfo.array, delayCenter, nextDc, 10, ctxInfo.centerHz, ctxInfo.mode, ctxInfo.manualChannels);
-  const sourceTrack = ctxInfo.sourceSpec ? sampleTrajectory(t => resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, t), evalUtcMs, halfHours, halfHours, stepMin) : [];
+  const sourceTrack = ctxInfo.sourceSpec ? sampleTrajectory(t => resolveDirectionSpec(ctxInfo.sourceSpec, ctxInfo.site, t + (ctxInfo.sourceTimeOffsetMs || 0)), evalUtcMs, halfHours, halfHours, stepMin) : [];
   const delayTrack = ctxInfo.mode === 'manual' ? [] : sampleTrajectory(t => resolveDelayCenter(ctxInfo.mode, stateObj, t), evalUtcMs, halfHours, halfHours, stepMin);
 
   const boardOrder = new Map();
@@ -1727,14 +1760,19 @@ function observationPlot() {
 
   // --- Fringe prediction vs live measured comparison ---
   const fringeCanvas = $('fringeCanvas');
-  if (fringeCanvas && snapshotPending) {
+  const sourceBaseline = obsPreviewMode ? undefined : mappedSourceBaseline(ctxInfo.sourceModel, ctxInfo.inputs[refInputIdx], ctxInfo.inputs[targetInputIdx], ctxInfo.array);
+  if (fringeCanvas && !obsPreviewMode && (!ctxInfo.sourceSpec || !ctxInfo.sourceModelRunning || sourceBaseline === null)) {
+    drawFringeComparison(fringeCanvas, null);
+    put('fringeRateInfo', !ctxInfo.sourceSpec ? '未提供可用预期源模型' : !ctxInfo.sourceModelRunning ? '源未运行 · 当前仅展示配置模型' : '所选 ADC 没有对应的 DAC 模型接线');
+    put('fringeCountBadge', '预期模型不可比较'); put('fringeResidualBadge', 'ΔΦ —');
+  } else if (fringeCanvas && snapshotPending) {
     drawFringeComparison(fringeCanvas, null);
     put('fringeRateInfo', '等待冻结模型锚点');
     put('fringeCountBadge', '—');
     put('fringeResidualBadge', 'ΔΦ —');
   } else if (fringeCanvas) {
     const fBin = frame?.science?.focus_bin ?? selected.bin ?? 3840;
-    const fKeyNow = `${identity}|${obsPreviewMode ? 'prev' : 'live'}|${refInputIdx}-${targetInputIdx}|${fBin}|${ctxInfo.mode}|${ctxInfo.receiverRevision ?? ''}`;
+    const fKeyNow = `${identity}|${obsPreviewMode ? 'prev' : 'live'}|${refInputIdx}-${targetInputIdx}|${fBin}|${ctxInfo.mode}|${ctxInfo.receiverRevision ?? ''}|${sourceModelKey}`;
     if (fKeyNow !== fringeKey) {
       fringeSamples = [];
       fringeKey = fKeyNow;
@@ -1783,6 +1821,7 @@ function observationPlot() {
 
     const pred = computeFringePrediction({
       baselineEnu: bEnu,
+      sourceBaselineEnu: sourceBaseline ?? bEnu,
       refId: refAntId,
       targetId: tgtAntId,
       freqHz: rfHz,
@@ -1820,7 +1859,7 @@ function observationPlot() {
     const rateTxt = `速率 ${pred.centerRateDegPerS.toFixed(3)} °/s`;
     const periodTxt = pred.periodSec ? `周期 ${pred.periodSec.toFixed(1)} s` : '无条纹周期';
     const smearTxt = `拖尾 ${(pred.maxSmearingLoss * 100).toFixed(4)}%`;
-    put('fringeRateInfo', `${rateTxt} · ${periodTxt} · ${smearTxt} · ${(rfHz / 1e6).toFixed(2)} MHz`);
+    put('fringeRateInfo', `${rateTxt} · ${periodTxt} · ${smearTxt} · ${(rfHz / 1e6).toFixed(2)} MHz${!obsPreviewMode && sourceBaseline === undefined ? " · 未记录接线，按接收阵列几何预测" : ""}`);
     put('fringeResidualBadge', aligned.alignedSamples.length
       ? `RMS ${aligned.rmsResidualDeg.toFixed(2)}° · Max ${aligned.maxResidualDeg.toFixed(2)}°`
       : 'ΔΦ —');

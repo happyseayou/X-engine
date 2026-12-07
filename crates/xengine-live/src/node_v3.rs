@@ -1799,6 +1799,7 @@ async fn live(State(e): State<Arc<Engine>>, Query(q): Query<BTreeMap<String, Str
 }
 fn router(e: Arc<Engine>) -> Router {
     Router::new()
+        .route("/api/monitor/v1/catalog", get(monitor::get_catalog))
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v4/status", get(status))
         .route("/api/managed/v4/capabilities", get(capabilities))

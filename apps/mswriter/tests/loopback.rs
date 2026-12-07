@@ -604,3 +604,40 @@ os.execvp(interpreter, [interpreter, *sys.argv[1:-1], backend])
     let partial = PathBuf::from(failure["files"][0]["path"].as_str().unwrap());
     assert!(partial.is_dir() && !partial.with_extension("").exists());
 }
+
+#[test]
+fn configured_ms_metadata_and_horizon_direction_survive_udp_archive() {
+    let python = ms_python().expect("MS configuration acceptance requires casacore");
+    let mut writer = WriterProcess::launch();
+    let (socket, mut manifest) = manifest(&writer, 901);
+    let direction = json!({"frame":"altaz","az_deg":180,"el_deg":45});
+    manifest.contract.science["visibility_phase_center"] = json!({"direction":direction,"revision_id":"1","compensation":"fixed_azel"});
+    manifest.contract.science["metadata"]["ms"] = json!({"project":"scan-project","observer":"operator","field_name":"south-scan","telescope_name":"Lab"});
+    writer.arm(&manifest, "ms");
+    let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+    for (first, count, revision) in [(0, 4, 1), (4, 3, 2)] {
+        let mut row = (*product(&manifest, first, count, revision, false)).clone();
+        row.provenance["visibility_phase_center"] = json!({"direction":direction,"revision_id":revision.to_string(),"compensation":"fixed_azel"});
+        publisher.row(Arc::new(row));
+    }
+    publisher.finish(EndReason::Completed);
+    let status = writer.wait_for(&["SEALED"]);
+    assert_eq!(status["rows_written"], "2");
+    assert_eq!(status["recording_integrity"], "PASS");
+    let output = Command::new(python).args(["-B", "-c", r#"
+import sys, numpy as np
+from casacore import tables
+with tables.table(sys.argv[1], ack=False) as ms:
+    assert ms.nrows() == 12
+    assert np.isfinite(ms.getcol('UVW')).all()
+    with tables.table(ms.getkeyword('OBSERVATION'), ack=False) as obs:
+        assert obs.getcell('PROJECT',0)=='scan-project'
+        assert obs.getcell('OBSERVER',0)=='operator'
+        assert obs.getcell('TELESCOPE_NAME',0)=='Lab'
+    with tables.table(ms.getkeyword('FIELD'), ack=False) as field:
+        assert set(field.getcol('NAME'))=={'south-scan'}
+        assert set(field.getcol('CODE'))=={'fixed_azel'}
+        assert np.isfinite(field.getcol('PHASE_DIR')).all()
+"#]).arg(status["files"][0]["path"].as_str().unwrap()).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
