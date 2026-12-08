@@ -1808,7 +1808,8 @@ function observationPlot() {
     }
 
     const rfHz = (!obsPreviewMode && catalog) ? frequency(fBin, catalog, refInputIdx) : ctxInfo.centerHz;
-    const sense = catalog?.instrument?.[refInputIdx]?.analytic_sense ?? catalog?.instrument?.[0]?.analytic_sense ?? -1;
+    const sourceFreqHz = (!obsPreviewMode && finite(ctxInfo.sourceModel?.model?.tone_hz)) ? ctxInfo.sourceModel.model.tone_hz : rfHz;
+    const sense = catalog?.instrument?.[refInputIdx]?.analytic_sense ?? catalog?.instrument?.[0]?.analytic_sense ?? 1;
     let intSec = 0.1048576;
     if (finite(frame?.science?.duration_ms) && frame.science.duration_ms > 0) {
       intSec = frame.science.duration_ms / 1000;
@@ -1825,6 +1826,8 @@ function observationPlot() {
       refId: refAntId,
       targetId: tgtAntId,
       freqHz: rfHz,
+      sourceFreqHz,
+      centerHz: ctxInfo.centerHz,
       analyticSense: sense,
       integrationSec: intSec,
       site: ctxInfo.site,

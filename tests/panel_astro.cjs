@@ -67,6 +67,9 @@ const assert = require('node:assert/strict');
   assert.equal(astro.normalizeObservationMode({ compensation: 'off', qualification: { model_mode: 'snapshot' } }), 'off');
   assert.equal(astro.normalizeObservationMode({ compensation: 'tracking', qualification_step: { variant: 'reverse_sign' } }), 'reverse_sign');
   assert.equal(astro.normalizeObservationMode({ observation_mode: 'fixed_azel' }), 'fixed_azel');
+  assert.equal(astro.normalizeObservationMode({ compensation: 'fixed_azel', target: { frame: 'altaz', az_deg: 90, el_deg: 30 } }), 'fixed_azel');
+  assert.equal(astro.normalizeObservationMode({ compensation: 'off', target: { frame: 'altaz', az_deg: 90, el_deg: 30 } }), 'off');
+  assert.equal(astro.normalizeObservationMode({ compensation: 'custom', target: { frame: 'altaz', az_deg: 90, el_deg: 30 } }), 'custom');
 
   const dcOff = astro.resolveDelayCenter('off', { site, array, sourceSpec: srcSpec }, nowMs);
   assert.equal(dcOff.elDeg, 90);
@@ -85,6 +88,19 @@ const assert = require('node:assert/strict');
 
   const dcFixed = astro.resolveDelayCenter('fixed_azel', { site, array, fixedAzDeg: 215, fixedElDeg: 45 }, nowMs);
   assert.ok(Math.abs(dcFixed.azDeg - 215) < 1e-9 && Math.abs(dcFixed.elDeg - 45) < 1e-9);
+
+  const dcHubFixed = astro.resolveDelayCenter('fixed_azel', {
+    site, array, delayCenterSpec: null, receiverSpec: { frame: 'altaz', az_deg: 90, el_deg: 30 }
+  }, nowMs);
+  assert.ok(Math.abs(dcHubFixed.azDeg - 90) < 1e-9 && Math.abs(dcHubFixed.elDeg - 30) < 1e-9);
+  const refAnt = array.antennas.find(a => a.id === array.reference_antenna) || array.antennas[0];
+  const fixedDelays = astro.computePerAntennaDelays(array, dcHubFixed, dcHubFixed, 10, 200e6, 'fixed_azel');
+  const expectedEnu = astro.horizontalToEnu(90, 30);
+  for (const ant of fixedDelays) {
+    const b = [ant.enu[0] - refAnt.enu_m[0], ant.enu[1] - refAnt.enu_m[1], ant.enu[2] - refAnt.enu_m[2]];
+    const expectedNs = astro.dot3(expectedEnu, b) / astro.C_MPS * 1e9;
+    assert.ok(Math.abs(ant.delayNs - expectedNs) < 1e-9, `fixed_azel delay mismatch for ${ant.id}`);
+  }
 
   // Manual planar wave fit recovers exact direction
   const trueDir = astro.horizontalToEnu(140, 55);
@@ -203,6 +219,62 @@ const assert = require('node:assert/strict');
   assert.equal(slip.alignedSamples[2].phaseDeg, 200);
   assert.equal(slip.alignedSamples[2].residualDeg, -160);
   assert.equal(slip.maxResidualDeg, 160);
+
+  // Default analyticSense must be +1 (opposite sign to -1), matching independent_model.py / model.js
+  const fixedState = { sourceSpec: transitSource, receiverSpec: { frame: 'altaz', az_deg: 180, el_deg: 80 } };
+  const defaultSensePt = astro.evaluateFringePoint({
+    baselineEnu: [-100, 0, 0],
+    freqHz: 220e6,
+    site: { longitude_deg: 116.0, latitude_deg: 40.0, height_m: 50.0 },
+    mode: 'fixed_azel',
+    state: fixedState
+  }, transitMs);
+  const posSensePt = astro.evaluateFringePoint({
+    baselineEnu: [-100, 0, 0],
+    freqHz: 220e6,
+    analyticSense: 1,
+    site: { longitude_deg: 116.0, latitude_deg: 40.0, height_m: 50.0 },
+    mode: 'fixed_azel',
+    state: fixedState
+  }, transitMs);
+  const negSensePt = astro.evaluateFringePoint({
+    baselineEnu: [-100, 0, 0],
+    freqHz: 220e6,
+    analyticSense: -1,
+    site: { longitude_deg: 116.0, latitude_deg: 40.0, height_m: 50.0 },
+    mode: 'fixed_azel',
+    state: fixedState
+  }, transitMs);
+  assert.ok(Math.abs(defaultSensePt.phaseDeg - posSensePt.phaseDeg) < 1e-9);
+  assert.ok(Math.abs(defaultSensePt.rateDegPerS - posSensePt.rateDegPerS) < 1e-9);
+  assert.ok(Math.abs(defaultSensePt.rateDegPerS + negSensePt.rateDegPerS) < 1e-9);
+
+  // Separate sourceFreqHz and delay_only centerHz baseband compensation
+  const srcFreqPt = astro.evaluateFringePoint({
+    baselineEnu: [-100, 0, 0],
+    freqHz: 342e6,
+    sourceFreqHz: 220e6,
+    analyticSense: 1,
+    site: { longitude_deg: 116.0, latitude_deg: 40.0, height_m: 50.0 },
+    mode: 'fixed_azel',
+    state: fixedState
+  }, transitMs);
+  const expectedSrcFreqPhase = 360 * (220e6 * (srcFreqPt.tauSrcNs * 1e-9) - 342e6 * (srcFreqPt.tauDcNs * 1e-9));
+  assert.ok(Math.abs(srcFreqPt.phaseDeg - expectedSrcFreqPhase) < 1e-6);
+
+  const delayOnlyPt = astro.evaluateFringePoint({
+    baselineEnu: [-100, 0, 0],
+    freqHz: 219.96875e6,
+    sourceFreqHz: 220e6,
+    centerHz: 342e6,
+    analyticSense: 1,
+    site: { longitude_deg: 116.0, latitude_deg: 40.0, height_m: 50.0 },
+    mode: 'delay_only',
+    state: { sourceSpec: transitSource, delayCenterSpec: transitSource }
+  }, transitMs);
+  const bbHz = 219.96875e6 - 342e6;
+  const expectedDelayOnlyPhase = 360 * (220e6 * (delayOnlyPt.tauSrcNs * 1e-9) - bbHz * (delayOnlyPt.tauDcNs * 1e-9));
+  assert.ok(Math.abs(delayOnlyPt.phaseDeg - expectedDelayOnlyPhase) < 1e-6);
 
   console.log('PASS astro coordinates, precession, UVW identity, multi-mode delay center, trajectory, and fringe prediction tests');
 })().catch(e => {

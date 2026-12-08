@@ -274,14 +274,15 @@ export function normalizeObservationMode(receiver) {
     const m = explicit.trim().toLowerCase();
     return m === 'correct' ? 'tracking' : m;
   }
-  if (receiver.delay_center?.frame === 'altaz' || receiver.target?.frame === 'altaz') {
+  const variant = receiver.qualification_step?.variant || receiver.compensation || 'off';
+  if (variant === 'off') return 'off';
+  if (variant === 'custom') return 'custom';
+  if (variant === 'fixed_azel' || receiver.delay_center?.frame === 'altaz' || receiver.target?.frame === 'altaz') {
     return 'fixed_azel';
   }
   if (receiver.delay_center?.frame === 'ephemeris' || receiver.target?.frame === 'ephemeris') {
     return 'ephemeris';
   }
-  const variant = receiver.qualification_step?.variant || receiver.compensation || 'off';
-  if (variant === 'off') return 'off';
   if (receiver.qualification?.model_mode === 'snapshot') return 'snapshot';
   if (variant === 'correct') return 'tracking';
   return variant;
@@ -443,8 +444,15 @@ export function resolveDelayCenter(mode, state, utcMs) {
   const baseSpec = state?.delayCenterSpec || state?.receiverSpec || state?.sourceSpec;
 
   if (mode === 'off' || mode === 'drift_scan') {
-    if (mode === 'drift_scan' && state?.delayCenterSpec?.frame === 'altaz') {
-      return { ...resolveDirectionSpec(state.delayCenterSpec, site, utcMs), mode, delaySign: 1, note: '固定方位漂移扫描' };
+    const driftAltAz = mode === 'drift_scan'
+      ? (state?.delayCenterSpec?.frame === 'altaz'
+        ? state.delayCenterSpec
+        : state?.receiverSpec?.frame === 'altaz'
+          ? state.receiverSpec
+          : null)
+      : null;
+    if (driftAltAz) {
+      return { ...resolveDirectionSpec(driftAltAz, site, utcMs), mode, delaySign: 1, note: '固定方位漂移扫描' };
     }
     const eq = enuToEquatorial([0, 0, 1], site.latitude_deg, lst);
     return { ...eq, azDeg: 0, elDeg: 90, enu: [0, 0, 1], aboveHorizon: true, fixedInEnu: true, mode, delaySign: 0, note: '本地天顶 (零补偿)' };
@@ -472,7 +480,9 @@ export function resolveDelayCenter(mode, state, utcMs) {
   if (mode === 'fixed_azel') {
     const azElSpec = state?.delayCenterSpec?.frame === 'altaz'
       ? state.delayCenterSpec
-      : { frame: 'altaz', az_deg: state?.fixedAzDeg ?? 180, el_deg: state?.fixedElDeg ?? 60 };
+      : state?.receiverSpec?.frame === 'altaz'
+        ? state.receiverSpec
+        : { frame: 'altaz', az_deg: state?.fixedAzDeg ?? 180, el_deg: state?.fixedElDeg ?? 60 };
     return { ...resolveDirectionSpec(azElSpec, site, utcMs), mode, delaySign: 1, note: '固定地平指向' };
   }
 
@@ -906,12 +916,17 @@ export function evaluateFringePoint(params, utcMs) {
     refId = 'A0',
     targetId = 'A1',
     freqHz = 200e6,
-    analyticSense = -1,
+    sourceFreqHz = null,
+    centerHz = null,
+    analyticSense = 1,
     integrationSec = 0.1048576,
     site = { longitude_deg: 116, latitude_deg: 40, height_m: 50 },
     mode = 'tracking',
     state = {}
   } = params || {};
+
+  const sense = analyticSense === -1 ? -1 : 1;
+  const srcHz = Number.isFinite(sourceFreqHz) && sourceFreqHz > 0 ? sourceFreqHz : freqHz;
 
   const evalPhaseAt = tMs => {
     const src = state?.sourceSpec ? resolveDirectionSpec(state.sourceSpec, site, tMs + (state.sourceTimeOffsetMs || 0)) : null;
@@ -931,9 +946,10 @@ export function evaluateFringePoint(params, utcMs) {
     }
 
     const tauResSec = tauSrcSec - tauDcSec;
-    const sense = analyticSense === 1 ? 1 : -1;
-    // Match the panel phase convention: target minus reference.
-    const phaseRad = 2 * Math.PI * freqHz * sense * tauResSec;
+    // Match the panel phase convention (target minus reference) and backend analytic_sense (+1 default).
+    const phaseRad = (mode === 'delay_only' && Number.isFinite(centerHz))
+      ? 2 * Math.PI * (sense * srcHz * tauSrcSec - sense * (freqHz - centerHz) * tauDcSec)
+      : 2 * Math.PI * sense * (srcHz * tauSrcSec - freqHz * tauDcSec);
     return { tauSrcSec, tauDcSec, tauResSec, phaseRad, src, dc };
   };
 
