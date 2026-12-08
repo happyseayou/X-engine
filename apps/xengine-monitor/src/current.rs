@@ -66,7 +66,10 @@ pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result
             "/model.js",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
                     include_str!("../web/model.js"),
                 )
             }),
@@ -75,7 +78,10 @@ pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result
             "/plots.js",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
                     include_str!("../web/plots.js"),
                 )
             }),

@@ -1064,15 +1064,34 @@ function matrixPaint(science) {
   const mode = $('matrixMode').value, n = catalog.inputs.length;
   put('matrixTitle', frame.profile === 'low' ? '基线矩阵 · 聚焦' : '基线矩阵');
   const cells = Array.from({ length: n }, () => Array(n).fill(null));
+  let cohLo = Infinity, cohHi = -Infinity;
   for (const p of science.matrix) {
+    if (p.i === p.j) continue;
+    if (mode === 'coherence' && finite(p.coherence)) {
+      if (p.coherence < cohLo) cohLo = p.coherence;
+      if (p.coherence > cohHi) cohHi = p.coherence;
+    }
     for (const [reference, target] of [[p.i, p.j], [p.j, p.i]]) {
+      if (reference < 0 || reference >= n || target < 0 || target >= n) continue;
       cells[reference][target] = mode === 'phase' ? oriented(p, reference, target) : mode === 'coherence' ? p.coherence : quality(p, science.expected_spectra);
     }
   }
-  matrix.draw(cells, mode === 'phase' ? 'phase' : 'coverage', [0, 1]);
+  const range = mode === 'phase'
+    ? null
+    : mode === 'coherence'
+      ? (finite(cohLo) && finite(cohHi) && cohHi - cohLo > 1e-9 ? [cohLo, cohHi] : [0, 1])
+      : [0, 1];
+  const drawn = matrix.draw(cells, mode === 'phase' ? 'phase' : 'coverage', range);
+  $('matrix')._matrixState = {
+    mode,
+    n,
+    diagonalIgnored: true,
+    diagNull: Array.from({ length: n }, (_, idx) => cells[idx][idx] === null).every(Boolean),
+    range: mode === 'phase' ? [-180, 180] : [drawn.min, drawn.max]
+  };
   $('matrixColor').classList.toggle('coverage', mode !== 'phase');
-  put('matrixScaleMin', mode === 'phase' ? phaseText(-180) : coherenceText(0));
-  put('matrixScaleMax', mode === 'phase' ? phaseText(180) : coherenceText(1));
+  put('matrixScaleMin', mode === 'phase' ? phaseText(-180) : coherenceText(drawn.min));
+  put('matrixScaleMax', mode === 'phase' ? phaseText(180) : coherenceText(drawn.max));
   const outline = $('matrixSelection');
   outline.hidden = false;
   outline.style.cssText = `left:${100 * selected.spectrum_target / n}%;top:${100 * selected.reference / n}%;width:${100 / n}%;height:${100 / n}%`;
@@ -1936,6 +1955,7 @@ function draw() {
   if (tab === 'fengine' && (frame?.fast || frame?.science)) { fPlot(frame.science, frame.fast); return true; }
   if (tab === 'science') {
     matrix.draw([[null]], 'phase');
+    $('matrix')._matrixState = null;
     $('matrixSelection').hidden = true;
     if ($('matrixTargets')) $('matrixTargets').replaceChildren();
   }
@@ -2803,9 +2823,10 @@ $('matrix').onpointermove = event => {
   const coh = coherenceText(cell?.coherence);
   const cnt = cell ? `${cell.count} / ${frame.science.expected_spectra ?? '—'}` : '—';
   const lockSuffix = matrixLockedRef !== null ? ' (已锁参考)' : '';
-  put('matrixLegend', `参考 ${r}${lockSuffix} → 目标 ${t} · ${ph} · ${cell?.count ?? '—'} 谱`);
+  const diagSuffix = r === t ? ' · 自相关(对角已忽略)' : '';
+  put('matrixLegend', `参考 ${r}${lockSuffix} → 目标 ${t}${diagSuffix} · ${ph} · ${cell?.count ?? '—'} 谱`);
   showTooltip(event.clientX, event.clientY, `
-    <div class="tt-title">参考 ${r}${lockSuffix} → 目标 ${t}</div>
+    <div class="tt-title">参考 ${r}${lockSuffix} → 目标 ${t}${diagSuffix}</div>
     <div class="tt-row"><span>输入</span><b>${catalog.inputs[r]?.antenna ?? r} × ${catalog.inputs[t]?.antenna ?? t}</b></div>
     <div class="tt-row"><span>相对相位</span><b>${ph}</b></div>
     <div class="tt-row"><span>相干幅度</span><b>${coh}</b></div>
