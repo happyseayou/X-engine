@@ -252,6 +252,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         .route("/api/monitor/v1/status", get(status))
         .route("/api/monitor/v1/catalog", get(catalog))
         .route("/api/monitor/v1/source-model", get(source_model))
+        .route("/api/monitor/v1/recording", get(recording))
         .route("/api/monitor/v1/snapshot", get(snapshot))
         .route("/api/monitor/v1/stream", get(stream))
         .with_state(shared))
@@ -282,6 +283,55 @@ async fn source_model(State(s):State<Arc<Shared>>)->Json<Value> {
         Ok::<Value,anyhow::Error>(value)
     }.await;
     Json(result.unwrap_or_else(|e|json!({"availability":"unavailable","semantics":"prediction_only","model":null,"error":e.to_string()})))
+}
+
+// Independent mswriter status is owned by the Hub observation. X's legacy
+// embedded-writer fields do not describe it. This path only reads metadata;
+// it never sends a writer command or queries the data plane.
+async fn recording(State(s): State<Arc<Shared>>) -> Json<Value> {
+    let result = async {
+        let catalog = read_catalog(&s).await?;
+        let id = catalog["receiver_session_id"].as_str()
+            .ok_or_else(|| anyhow::anyhow!("no Hub receiver context"))?;
+        anyhow::ensure!(id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'), "invalid receiver identity");
+        let mut url = reqwest::Url::parse(catalog["hub_base_url"].as_str()
+            .ok_or_else(|| anyhow::anyhow!("no Hub recording context"))?)?;
+        anyhow::ensure!(matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none(), "invalid Hub base URL");
+        url.set_path(&format!("/api/v3/workbench/runs/{id}"));
+        url.set_query(None); url.set_fragment(None);
+        let response = s.client.get(url).send().await?;
+        let run: Value = serde_json::from_slice(&bounded(response, 2 * 1024 * 1024).await?)?;
+        recording_context(id, &run)
+    }.await;
+    Json(result.unwrap_or_else(|error: anyhow::Error| json!({"schema":"xengine.recording-status.v1",
+        "availability":"unavailable","recording":null,"error":error.to_string()})))
+}
+
+fn recording_context(id: &str, run: &Value) -> anyhow::Result<Value> {
+    anyhow::ensure!(run["id"] == id && run["kind"] == "receiver", "recording receiver identity differs");
+    let raw = &run["runtime"]["recording"];
+    if raw.is_null() {
+        return Ok(json!({"schema":"xengine.recording-status.v1","receiver_session_id":id,
+            "availability":"idle","recording":null}));
+    }
+    anyhow::ensure!(raw.is_object() && raw["recording_id"].is_string(), "invalid recording metadata");
+    let mut compact = raw.clone();
+    compact.as_object_mut().unwrap().remove("writers");
+    let mut processes = serde_json::Map::new();
+    for (node, writer) in raw["writers"].as_object().into_iter().flatten() {
+        let instance = writer["instance_id"].as_str().ok_or_else(|| anyhow::anyhow!("missing writer identity"))?;
+        let workload = &run["runtime"]["workloads"][instance];
+        processes.insert(node.clone(), json!({"instance_id":instance,"state":workload["state"],
+            "pid":workload["process"]["pid"],"observed_at":workload["observed_at"]}));
+    }
+    for (node, status) in raw["node_results"].as_object().into_iter().flatten() {
+        anyhow::ensure!(status["recording_id"] == raw["recording_id"]
+            && status["receiver_session_id"] == id && status["observation_id"] == id
+            && status["stream_id"] == raw["writers"][node]["control"]["stream_id"],
+            "writer status identity differs");
+    }
+    Ok(json!({"schema":"xengine.recording-status.v1","receiver_session_id":id,
+        "availability":"available","recording":compact,"processes":processes}))
 }
 async fn snapshot(State(s): State<Arc<Shared>>) -> impl IntoResponse {
     let frame = s.frames.iter().find_map(|f| f.read().clone());
@@ -500,5 +550,48 @@ mod source_model_tests {
         let invalid=source_model(State(shared)).await.0;
         assert_eq!(invalid["availability"],"unavailable");assert!(invalid["model"].is_null());
         assert_eq!(calls.load(Ordering::Relaxed),2);server.abort();
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn independent_recording_proxy_reads_hub_status_and_rejects_stale_writer_identity() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let run = Arc::new(RwLock::new(json!({"id":id,"kind":"receiver","runtime":{
+            "workloads":{"writer-1":{"state":"RUNNING","process":{"pid":42}}},
+            "recording":{"recording_id":"record-A","state":"SEALED","writers":{
+                "spark":{"instance_id":"writer-1","control":{"stream_id":"stream-A"},"manifest":{"large":"omitted"}}},
+                "node_results":{"spark":{"state":"SEALED","recording_id":"record-A","receiver_session_id":id,
+                    "observation_id":id,"stream_id":"stream-A","rows_written":"9007199254740993"}}}}})));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let catalog = json!({"hub_base_url":url,"receiver_session_id":id});
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new().route("/api/monitor/v1/catalog", get(move || {
+            let value = catalog.clone(); async move { Json(value) }
+        })).route("/api/v3/workbench/runs/{id}", get({let run=run.clone();let requests=requests.clone();move || {
+            requests.fetch_add(1, Ordering::Relaxed);let value=run.read().clone();async move {Json(value)}
+        }}));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let shared = Arc::new(Shared { url, client:reqwest::Client::new(),slots:AtomicU8::new(0),
+            status:RwLock::new(json!({"writer_active":false,"recording":null})),boards:RwLock::new(Value::Null),
+            network:RwLock::new(Value::Null),frames:std::array::from_fn(|_| RwLock::new(None)) });
+        let actual = recording(State(shared.clone())).await.0;
+        assert_eq!(actual["availability"], "available");
+        assert_eq!(actual["recording"]["state"], "SEALED");
+        assert_eq!(actual["recording"]["node_results"]["spark"]["rows_written"], "9007199254740993");
+        assert!(actual["recording"]["writers"].is_null());
+        assert_eq!(actual["processes"]["spark"]["state"], "RUNNING");
+        run.write()["runtime"]["recording"]["node_results"]["spark"]["recording_id"] = json!("old-recording");
+        let stale = recording(State(shared.clone())).await.0;
+        assert_eq!(stale["availability"], "unavailable");assert!(stale["recording"].is_null());
+        run.write()["runtime"]["recording"] = Value::Null;
+        assert_eq!(recording(State(shared.clone())).await.0["availability"], "idle");
+        run.write()["id"] = json!("another-observation");
+        assert_eq!(recording(State(shared)).await.0["availability"], "unavailable");
+        assert_eq!(requests.load(Ordering::Relaxed), 4);server.abort();
     }
 }

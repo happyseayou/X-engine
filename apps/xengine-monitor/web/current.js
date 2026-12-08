@@ -83,6 +83,59 @@ let liveGeometry = null;
 let sourceModelContext = null;
 let sourceModelKey = '';
 let sourceModelReadPending = false;
+let recordingContext = null, recordingReadPending = false;
+const recordingLabels = {PREPARING:'准备中',PREPARED:'已准备',SCHEDULED:'已预约，等待数据',
+  RECORDING:'录制中',DRAINING:'封存中',STOPPING:'封存中',SEALED:'已封存',INCOMPLETE:'录制不完整',RECONCILE_REQUIRED:'待对账'};
+function renderRecordingStatus() {
+  const context = recordingContext;
+  const details = $('recordingDetails');
+  if (!context || context.availability === 'unavailable' || context.receiver_session_id !== status?.observation_id) {
+    put('recording', context ? '状态不可用' : '读取中');
+    if (details) details.textContent = context ? '独立 mswriter 状态读取失败，等待刷新' : '正在读取独立 mswriter 状态';
+    return;
+  }
+  const recording = context.recording;
+  if (!recording) {
+    put('recording', '尚未录制');
+    if (details) details.textContent = '当前观测尚未发起录制';
+    return;
+  }
+  const nodes = Object.entries(recording.node_results || {});
+  const writing = nodes.some(([, value]) => value.state === 'RECORDING' && /^[1-9]\d*$/.test(String(value.rows_written)));
+  const draining = nodes.some(([, value]) => ['DRAINING','STOPPING'].includes(value.state));
+  const state = draining ? 'DRAINING' : writing ? 'RECORDING' : recording.state;
+  put('recording', recordingLabels[state] || state || '状态未确认');
+  if (details) {
+    const lines = [document.createElement('div')];
+    lines[0].textContent = `录制 ${recording.recording_id} · ${recording.format || '—'} · ${recording.duration_seconds ?? '—'} 秒`;
+    for (const [node, value] of nodes) {
+      const line = document.createElement('div');
+      const nodeState = value.state === 'RECORDING' && String(value.rows_written ?? '0') === '0' ? 'SCHEDULED' : value.state;
+      line.textContent = `${node} · 进程 ${context.processes?.[node]?.state || '未确认'} · ${recordingLabels[nodeState] || nodeState} · 已写 ${value.rows_written ?? '—'} / 已收 ${value.rows_received ?? '—'} 个积分 · 完整性 ${value.recording_integrity || '待确认'}`;
+      lines.push(line);
+      for (const file of value.files || []) {
+        const path = document.createElement('div'); path.textContent = `${file.format} · ${file.path}`;
+        path.style.overflowWrap = 'anywhere'; lines.push(path);
+      }
+    }
+    if (!nodes.length) {
+      const line = document.createElement('div'); line.textContent = '录制准备中，等待写入器回报'; lines.push(line);
+    }
+    details.replaceChildren(...lines);
+  }
+}
+async function refreshRecording() {
+  if (recordingReadPending || document.hidden) return;
+  recordingReadPending = true;
+  try {
+    const response = await fetch('/api/monitor/v1/recording', {cache:'no-store'});
+    if (!response.ok) throw new Error('recording status unavailable');
+    recordingContext = await response.json();
+  } catch { recordingContext = {availability:'unavailable'}; }
+  finally { recordingReadPending = false; renderRecordingStatus(); }
+}
+setInterval(() => { void refreshRecording(); }, 2500);
+void refreshRecording();
 async function refreshSourceModel() {
   if (sourceModelReadPending) return;
   sourceModelReadPending = true;
@@ -831,8 +884,7 @@ function health(value) {
   }
   put('state', state);
   put('receiveState', state === 'RECEIVING' ? '接收中' : state);
-  const recording = status?.recording;
-  put('recording', status?.writer_active === false ? '未录制' : recording?.recording_id || (recording?.state === 'idle' ? '未录制' : recording?.state) || '—');
+  renderRecordingStatus();
   put('blocks', status?.owned_blocks?.join(', ') || (finite(status?.block_count) ? status.block_count + ' 频块' : '—'));
   const counts = receiveCounters(status);
   put('kernel', counts.kernel ?? '—');

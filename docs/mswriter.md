@@ -9,6 +9,8 @@
 
 The Processor Agent can call the local managed endpoints. An optional `--status-listen` publishes GET `/api/status` on the control interface. The writer uses a separate output root, a root lock, and its own operation receipts. The current X managed v4 `record/start` and `record/stop` paths return HTTP 410 with `RECORDING_MOVED_TO_MSWRITER`. A release using the split recording contract requires the matching Hub and Agent callers.
 
+The Hub pipeline canvas shows the writer process state separately from its recording state, received/written integration counts and sealed file paths. A writer process may stay `RUNNING` after a recording is `SEALED`. The X monitor reads the same observation-scoped Hub metadata through GET `/api/monitor/v1/recording`; X's legacy `writer_active` and `recording` fields describe its retired embedded writer and cannot report independent mswriter activity. The monitor checks receiver, recording and stream identities, omits large manifests and reports unavailable status separately from an idle writer. This display path issues only GET requests and does not query Board hardware or control the writer.
+
 ## Build and local use
 
 ```sh
