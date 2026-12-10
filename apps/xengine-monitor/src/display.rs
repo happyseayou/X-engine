@@ -1,11 +1,12 @@
 //! Independent bounded display transport. Upstream GETs are allowlisted here;
 //! browser selections never become managed actions or Board hardware reads.
 mod projection;
+mod calibrated;
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        State, Query,
     },
     http::StatusCode,
     response::IntoResponse,
@@ -63,10 +64,12 @@ struct Selection {
     chart: Option<String>,
     revision: Option<u32>,
     details: bool,
+    data_source: Option<String>,
 }
 impl Selection {
     fn valid(&self) -> bool {
         self.reference < 256
+            && self.data_source.as_deref().is_none_or(|s| matches!(s,"raw"|"bgcal"|"bgcal_candidate"))
             && !self.targets.is_empty()
             && self.targets.split(',').count() <= 256
             && self
@@ -253,6 +256,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         .route("/api/monitor/v1/catalog", get(catalog))
         .route("/api/monitor/v1/source-model", get(source_model))
         .route("/api/monitor/v1/recording", get(recording))
+        .route("/api/monitor/v1/background", get(background))
         .route("/api/monitor/v1/snapshot", get(snapshot))
         .route("/api/monitor/v1/stream", get(stream))
         .with_state(shared))
@@ -261,6 +265,24 @@ async fn status(State(s): State<Arc<Shared>>) -> Json<Value> {
     Json(
         json!({"schema":"xengine.monitor.status.v1","backend":s.status.read().clone(),"network":s.network.read().clone(),"boards":s.boards.read().clone(),"clients":s.slots.load(Ordering::Relaxed).count_ones(),"render_hz":30,"max_clients":4}),
     )
+}
+#[derive(Deserialize)]
+struct BackgroundQuery {i:Option<u16>,j:Option<u16>,bin:Option<u16>}
+async fn background(State(s):State<Arc<Shared>>,Query(q):Query<BackgroundQuery>)->Json<Value> {
+    let result=async {
+        let i=q.i.unwrap_or(9);let j=q.j.unwrap_or(10);let bin=q.bin.unwrap_or(3164);
+        anyhow::ensure!(i<=j && j<256 && bin<4096,"invalid background selection");
+        let response=s.client.get(format!("http://127.0.0.1:50083/api/bgcal/v1/snapshot?i={i}&j={j}&bin={bin}")).timeout(Duration::from_secs(2)).send().await?.error_for_status()?;
+        let value:Value=serde_json::from_slice(&bounded(response,1024*1024).await?)?;
+        let current=s.status.read();
+        anyhow::ensure!(current["state"]=="RECEIVING" && current["valid_data"]==true,"current X has no valid live data");
+        anyhow::ensure!(value["observation_id"].is_string() && value["observation_id"]==current["observation_id"],"background receiver identity differs from current X");
+        if let (Some(latest),Some(end))=(current["latest_sample0"].as_str().and_then(|s|s.parse::<u64>().ok()),value["end_sample0"].as_str().and_then(|s|s.parse::<u64>().ok())) {
+            anyhow::ensure!(latest.saturating_sub(end)<=3*320_000_000,"background visibility is stale");
+        }
+        Ok::<_,anyhow::Error>(value)
+    }.await;
+    Json(result.unwrap_or_else(|e|json!({"schema":"xengine.calibrated-visibility.v1","state":"UNAVAILABLE","error":e.to_string(),"cells":[]})))
 }
 async fn read_catalog(s:&Shared)->anyhow::Result<Value> {
     let response=s.client.get(format!("{}/api/monitor/v1/catalog",s.url)).send().await?;
@@ -488,9 +510,14 @@ async fn session(socket: WebSocket, guard: Slot) {
                     if sel.view.as_deref()==Some("overview") || std::time::Instant::now()<next_plot {continue;}
                     next_plot=std::time::Instant::now()+projection::period(sel);
                 }
-                let response=s.client.get(format!("{}/api/monitor/v1/snapshot",s.url)).query(&sel.query(guard.1)).timeout(Duration::from_millis(250)).send().await;
-                let bytes=match response {Ok(r)=>bounded(r,8*1024*1024).await,Err(e)=>Err(e.into())};
-                let bytes=match bytes {Ok(v)=>v,Err(_)=>{failures=failures.saturating_add(1);if failures%30==1 {let msg=json!({"type":"unavailable","message":"显示数据暂不可用；等待后端能力或新产品","transport_failures":failures}).to_string();if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(msg.into()))).await,Ok(Ok(()))){break;}}continue;}};
+                let bgcal=matches!(sel.data_source.as_deref(),Some("bgcal"|"bgcal_candidate")) && sel.view.as_deref()!=Some("fengine");
+                let bytes=if bgcal {
+                    calibrated::frame(s,sel).await.and_then(|v|Ok(serde_json::to_vec(&v)?))
+                } else {
+                    let response=s.client.get(format!("{}/api/monitor/v1/snapshot",s.url)).query(&sel.query(guard.1)).timeout(Duration::from_millis(250)).send().await;
+                    match response {Ok(r)=>bounded(r,8*1024*1024).await,Err(e)=>Err(e.into())}
+                };
+                let bytes=match bytes {Ok(v)=>v,Err(error)=>{failures=failures.saturating_add(1);if bgcal {previous_key.clear();s.frames[guard.1].write().take();}if bgcal || failures%30==1 {let label=if sel.data_source.as_deref()==Some("bgcal_candidate") {"bgcal 候选扣除"} else {"bgcal 校正输出"};let message=if bgcal {format!("{label}不可用：{error}")} else {"显示数据暂不可用；等待后端能力或新产品".into()};let msg=json!({"type":"unavailable","data_source":if bgcal {sel.data_source.as_deref().unwrap_or("bgcal")} else {"raw"},"message":message,"transport_failures":failures}).to_string();if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Text(msg.into()))).await,Ok(Ok(()))){break;}}continue;}};
                 if projected {
                     let Ok(mut frame)=serde_json::from_slice::<Value>(&bytes) else {continue;};
                     let catalog=frame["catalog"].take();

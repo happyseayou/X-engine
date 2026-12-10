@@ -12,6 +12,7 @@ members = [
   "crates/xengine-mpi",
   "apps/xengine",
   "apps/mswriter",
+  "apps/bgcal",
   "apps/fengine-sim",
   "apps/xengine-monitor",
   "apps/xengine-mpi-selftest",

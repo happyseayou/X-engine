@@ -1,6 +1,7 @@
 #include "xengine_cuda.h"
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -344,6 +345,7 @@ struct Context {
     uint32_t node_staged = 0;
     uint32_t window_size=0,window_first=0,window_segments=1,window_last=0;
     uint32_t *window_descriptors=nullptr;
+    uint32_t *window_descriptors_host=nullptr;
     size_t window_capacity=0;
     int64_t *window_sum=nullptr;
     uint64_t *window_count=nullptr;
@@ -359,8 +361,9 @@ int fail(cudaError_t code, char *error, size_t capacity, const char *where) {
 
 void release(Context *ctx) {
     if (!ctx) return;
-    cudaFree(ctx->window_sum);cudaFree(ctx->window_count);cudaFree(ctx->window_descriptors);
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    cudaFree(ctx->window_sum);cudaFree(ctx->window_count);cudaFree(ctx->window_descriptors);
+    cudaFreeHost(ctx->window_descriptors_host);
     cudaFree(ctx->iq);
     cudaFree(ctx->valid);
     cudaFree(ctx->phasors);
@@ -596,7 +599,7 @@ extern "C" int xengine_cuda_correlate_windows(void *opaque,
     const xengine_ring_input *inputs,uint32_t spectra,uint32_t staged,uint32_t accumulate,
     const uint32_t *slots,const uint32_t *descriptors,uint32_t segments,char *error,size_t capacity) {
     auto *ctx=static_cast<Context *>(opaque);
-    if(!ctx || !descriptors || !segments || segments>spectra || !spectra)return -1;
+    if(!ctx || !descriptors || !segments || segments>spectra || !spectra || spectra>ctx->max_spectra)return -1;
     uint32_t cursor=0;
     for(uint32_t k=0;k<segments;k++){if(descriptors[2*k]!=cursor || !descriptors[2*k+1] || descriptors[2*k+1]>spectra-cursor)return -1;cursor+=descriptors[2*k+1];}
     if(cursor!=spectra)return -1;
@@ -608,18 +611,27 @@ extern "C" int xengine_cuda_correlate_windows(void *opaque,
         auto rc=cudaMalloc(&ns,sum_bytes*segments);if(rc!=cudaSuccess)return fail(rc,error,capacity,"window sums");
         rc=cudaMalloc(&nc,count_bytes*segments);if(rc!=cudaSuccess){cudaFree(ns);return fail(rc,error,capacity,"window counts");}
         if(accumulate && sum){
-            rc=cudaMemcpy(ns,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice);
-            if(rc==cudaSuccess)rc=cudaMemcpy(nc,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice);
+            rc=cudaMemcpyAsync(ns,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice,ctx->stream);
+            if(rc==cudaSuccess)rc=cudaMemcpyAsync(nc,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice,ctx->stream);
+            // Only growth needs an extra wait: the old buffers must outlive
+            // the queued carry. Normal batches retain just the existing wait
+            // at the end of correlate_node_impl, with no device-wide barrier.
+            const auto finished=cudaStreamSynchronize(ctx->stream);
+            if(rc==cudaSuccess)rc=finished;
             if(rc!=cudaSuccess){cudaFree(ns);cudaFree(nc);return fail(rc,error,capacity,"window carry");}
         }
         cudaFree(sum);cudaFree(count);ctx->window_sum=ns;ctx->window_count=nc;ctx->window_capacity=segments;
     }else if(accumulate && ctx->window_last){
-        auto rc=cudaMemcpy(sum,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice);
-        if(rc==cudaSuccess)rc=cudaMemcpy(count,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice);
+        auto rc=cudaMemcpyAsync(sum,sum+ctx->window_last*ctx->cells*2,sum_bytes,cudaMemcpyDeviceToDevice,ctx->stream);
+        if(rc==cudaSuccess)rc=cudaMemcpyAsync(count,count+ctx->window_last*ctx->cells,count_bytes,cudaMemcpyDeviceToDevice,ctx->stream);
         if(rc!=cudaSuccess)return fail(rc,error,capacity,"window carry");
     }
     if(!ctx->window_descriptors){auto rc=cudaMalloc(&ctx->window_descriptors,ctx->max_spectra*2*sizeof(uint32_t));if(rc!=cudaSuccess)return fail(rc,error,capacity,"window descriptors");}
-    auto copy=cudaMemcpy(ctx->window_descriptors,descriptors,segments*2*sizeof(uint32_t),cudaMemcpyHostToDevice);
+    // Own a tiny pinned staging buffer so asynchronous uploads remain valid
+    // even if a later launch fails and the caller drops its descriptor vector.
+    if(!ctx->window_descriptors_host){auto rc=cudaMallocHost(&ctx->window_descriptors_host,ctx->max_spectra*2*sizeof(uint32_t));if(rc!=cudaSuccess)return fail(rc,error,capacity,"window descriptor staging");}
+    std::memcpy(ctx->window_descriptors_host,descriptors,segments*2*sizeof(uint32_t));
+    auto copy=cudaMemcpyAsync(ctx->window_descriptors,ctx->window_descriptors_host,segments*2*sizeof(uint32_t),cudaMemcpyHostToDevice,ctx->stream);
     if(copy!=cudaSuccess)return fail(copy,error,capacity,"window descriptors upload");
     ctx->window_size=1;ctx->window_first=0;ctx->window_segments=segments;
     const int rc=correlate_node_impl(opaque,rings,valid,boards,inputs,spectra,staged,accumulate,slots,error,capacity);

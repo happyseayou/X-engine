@@ -13,12 +13,23 @@ test "$(systemctl show xengine.service --property=ActiveState --value)" = inacti
 test "$(systemctl show xengine.service --property=MainPID --value)" = 0
 test "$(systemctl show t510-time-rx.service --property=ActiveState --value)" = inactive
 test "$(sha256sum "$binary" | cut -d ' ' -f 1)" = "$expected"
-python3 - "$gpu" "$current" <<'PY'
+python3 - "$gpu" "$current" "$expected" <<'PY'
 import hashlib,json,pathlib,sys
 gate=json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert gate['status']=='PASS' and gate['schema']=='xengine.node-gpu-gate.v1'
+assert gate['status']=='PASS'
+if gate['schema']=='xengine.window-order-gate.v1':
+    assert gate['candidate_sha256']==sys.argv[3]
+    assert gate['counter_regression']=='PASS' and gate['old_negative_control']=='EXPECTED_MISMATCH'
+    assert gate['window_throughput']['realtime_multiple']>=1.2
+    assert gate['window_throughput']['relative_to_baseline']>=0.9
+    profiles=gate['pipeline_profiles']
+    assert {(x['inputs'],x['channels']) for x in profiles}=={(1,4096),(8,4096),(16,2048),(32,1024),(64,512),(128,256)}
+    assert len(profiles)==6
+    assert all(x['realtime_multiple']>=1.5 and x['relative_to_baseline']>=0.9 for x in profiles if x['inputs']<=64)
+else:
+    assert gate['schema']=='xengine.node-gpu-gate.v1'
 p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
-assert m['control_mode']=='managed' and m['protocol_version']==6 and m['managed_contract_version']==3
+assert m['control_mode']=='managed' and m['protocol_version']==6 and m['managed_contract_version'] in (3,4)
 assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
 for name,sha in m['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==sha,name
 PY
@@ -28,7 +39,7 @@ test ! -e "$evidence/install-complete.json"
 python3 - "$evidence/config-validation.json" "$current/release.json" <<'PYTHON'
 import json,pathlib,sys
 v,m=[json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]]
-assert v['component_contracts_sha256']==m['component_contracts_sha256'] and v['contract_version']==3
+assert v['component_contracts_sha256']==m['component_contracts_sha256'] and v['contract_version']==m['managed_contract_version']
 PYTHON
 cp "$current/release.json" "$evidence/release-before.json"
 sha256sum "$current/bin/xengine-monitor" > "$evidence/monitor-before.sha256"
@@ -49,7 +60,14 @@ import datetime,hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
 assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
 path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
-m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+gate=json.loads(pathlib.Path(sys.argv[3]).read_text())
+if gate['schema']=='xengine.window-order-gate.v1':
+ m['window_order_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+  'sha256':sha,'scope':'CUDA window metadata/carry ordering and first count mismatch diagnostics',
+  'global_device_barrier_in_hot_path':False,'batch_and_integration_settings':'unchanged',
+  'science_qualification':'not_assessed','gate':gate}
+else:
+ m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
  'sha256':sha,'scope':'managed-v3-node','science_schema':'xengine.node-observation.v1',
  'completed_operations_by_id':True,
  'managed_operation_storage':'immutable_disk_receipts',
@@ -59,7 +77,7 @@ m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc
  'writer_lifetime':'until_file_sealing_finishes',
  'recording_dump_ms':[100,500,1000],'recording_max_seconds':86400,
  'tracking_plan_max_segments':16384,
- 'gpu_gate':json.loads(pathlib.Path(sys.argv[3]).read_text())}
+ 'gpu_gate':gate}
 temporary=p/'.release.next';temporary.write_text(json.dumps(m,indent=2)+'\n');temporary.replace(path)
 PY
 sha256sum --check "$evidence/monitor-before.sha256"

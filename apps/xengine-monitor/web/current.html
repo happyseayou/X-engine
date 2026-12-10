@@ -45,6 +45,14 @@
 <main>
   <section id="selection" class="selection-bar" aria-label="显示选择">
     <div class="selection">
+      <label>
+        <span>干涉数据源</span>
+        <select id="scienceSource" aria-label="干涉数据源">
+          <option value="raw">X 原始输出</option>
+          <option value="bgcal">bgcal 校正输出</option>
+          <option value="bgcal_candidate">bgcal 候选扣除（人工查看）</option>
+        </select>
+      </label>
       <label class="sel-ref">
         <span>参考</span>
         <select id="reference"></select>
@@ -98,6 +106,7 @@
   <div class="view-status">
     <span class="conn-pill"><i id="statusDot" class="status-dot" aria-hidden="true"></i><span id="connection" role="status">连接中</span></span>
     <span id="notice" class="notice" title="显示状态">等待数据源</span>
+    <span id="scienceSourceStatus">X 原始输出</span>
     <span id="displayMode">自动</span>
     <span id="bandwidth">— KiB/s</span>
   </div>
@@ -151,6 +160,13 @@
             </div>
           </div>
           <canvas id="spectrumPhase" tabindex="0" aria-label="相对相位谱，点击选择频点，拖拽缩放"></canvas>
+          <details id="backgroundComparison">
+            <summary>背景校正对照 · 原始 / 背景 / 校正后</summary>
+            <p id="backgroundStatus" class="hint">等待背景进程</p>
+            <canvas id="backgroundAmplitude" aria-label="同一积分窗口的原始、背景和校正后幅度"></canvas>
+            <canvas id="backgroundPhase" aria-label="同一积分窗口的原始、背景和校正后相位"></canvas>
+            <p class="hint">校正后幅度接近噪声时，相位可能随机分布。仅启用并通过验证的基线显示“已应用”。</p>
+          </details>
         </div>
 
         <div id="trendView" class="chart-body single-view" hidden>

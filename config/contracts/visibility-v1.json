@@ -28,7 +28,8 @@
     "x_prepare_computes_manifest_sha256": true,
     "uint64_control_fields": "decimal_string",
     "recording_and_operation_and_stream_id": "canonical_non_nil_uuid",
-    "manifest_digest": "SHA-256 of the compact serde_json Value representation, sorted object keys"
+    "manifest_digest": "SHA-256 of the compact serde_json Value representation, sorted object keys",
+    "consumer_session_alias": "consumer_session_id is accepted in place of recording_id for independent consumers; if both are present they must match; binary v1 payload is unchanged"
   },
   "transport": {
     "magic_ascii": "XV01",

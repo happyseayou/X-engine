@@ -512,6 +512,7 @@ pub fn validate_coverage(c: &Contract, row: &Row) -> Result<()> {
         "expected time count mismatch"
     );
     let runs: Vec<ValidRun> = serde_json::from_value(row.provenance["valid_runs"].clone())?;
+    let run_count = runs.len();
     let pairs = c.pairs();
     let bins = c.bins();
     let mut totals = BTreeMap::<u16, Vec<u64>>::new();
@@ -608,8 +609,15 @@ pub fn validate_coverage(c: &Contract, row: &Row) -> Result<()> {
         let expected_counts=(0..pairs.len()).map(|p|totals.map(|v|v[p]).unwrap_or(0)).collect::<Vec<_>>();
         let expected_flags=(0..pairs.len()).map(|p|quality.map(|v|v[p]).unwrap_or(0)|missing).collect::<Vec<_>>();
         let start=bi*256*pairs.len();let end=start+channels.len()*pairs.len();
-        for counts in row.count[start..end].chunks_exact(pairs.len()) {
-            ensure!(counts==expected_counts,"GPU count differs from saved valid times");
+        for (channel, counts) in row.count[start..end].chunks_exact(pairs.len()).enumerate() {
+            if counts != expected_counts {
+                let pair = counts.iter().zip(&expected_counts).position(|(actual, expected)| actual != expected).expect("unequal counts have a differing cell");
+                anyhow::bail!(
+                    "GPU count differs from saved valid times: window_start={} window_end={} bin={} pair={:?} expected={} actual={} integration_spectra={:?} valid_runs={}",
+                    row.start, row.end, channels[channel], pairs[pair], expected_counts[pair],
+                    counts[pair], c.integration_spectra, run_count
+                );
+            }
         }
         for flags in row.flags[start..end].chunks_exact(pairs.len()) {
             ensure!(flags==expected_flags,"quality differs from saved valid times");

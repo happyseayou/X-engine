@@ -26,7 +26,8 @@ pub struct Manifest {
     pub source: SocketAddrV4,
     pub destination: SocketAddrV4,
     pub fragment_bytes: u16,
-    /// Archive contract. Its observation_id names the recording, not the live X session.
+    /// Consumer contract. Its observation_id names the consumer session (or
+    /// recording for a writer), separately from the live X session.
     pub contract: Contract,
 }
 
@@ -141,7 +142,8 @@ impl Manifest {
             && body["owner_generation"] == self.contract.owner_generation
             && body["observation_id"] == self.observation_id
             && body["receiver_session_id"] == self.receiver_session_id
-            && body["recording_id"] == self.contract.observation_id
+            && body.get("consumer_session_id").or_else(||body.get("recording_id")) == Some(&Value::String(self.contract.observation_id.clone()))
+            && body.get("recording_id").is_none_or(|id|id==&self.contract.observation_id)
     }
 }
 

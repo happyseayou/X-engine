@@ -1379,7 +1379,9 @@ where
                         let mut v = view.lock();
                         ensure!(start > v.latest.max(v.processed) && end <= decimal(&c.end_sample0)?, "output window must be in the future within the observation");
                         let mut archive = c.clone();
-                        archive.observation_id = text(&cmd.body, "recording_id")?.to_owned();
+                        archive.observation_id = cmd.body.get("consumer_session_id").or_else(||cmd.body.get("recording_id")).and_then(Value::as_str).context("consumer session ID required")?.to_owned();
+                        ensure!(cmd.body.get("recording_id").is_none_or(|id|id==&archive.observation_id),"legacy recording ID differs from consumer session");
+                        archive.science["consumer_role"]=cmd.body.get("consumer_role").cloned().unwrap_or(json!("recording"));
                         archive.start_sample0 = start.to_string();
                         archive.end_sample0 = end.to_string();
                         archive.integration_spectra = Some(v.integration_spectra.to_string());

@@ -251,6 +251,30 @@ function syncColorbar(elId, cmap) {
 }
 
 const targetIds = () => selected.targets.split(',').map(Number).filter(n => Number.isInteger(n) && n >= 0);
+let backgroundBusy=false;
+async function refreshBackground() {
+  if (backgroundBusy || !$('backgroundComparison')?.open || document.hidden) return;
+  backgroundBusy=true;
+  try {
+    const target=selected.spectrum_target ?? targetIds()[0] ?? 10;
+    const pair=[selected.reference,target].sort((a,b)=>a-b);
+    const response=await fetch(`/api/monitor/v1/background?i=${pair[0]}&j=${pair[1]}&bin=${selected.bin}`,{cache:'no-store',signal:AbortSignal.timeout(2500)});
+    const value=await response.json();
+    if (!response.ok || value.state==='UNAVAILABLE' || value.observation_id!==catalog?.observation_id || value.receiver_session_id!==catalog?.receiver_session_id) throw Error(value.error || '背景观测身份不符');
+    if (value.pair?.[0]!==pair[0] || value.pair?.[1]!==pair[1]) throw Error('背景基线身份不符');
+    const cells=value.cells || [];
+    const labels={raw:'原始',background:'背景',corrected:'校正后'};
+    const sign=selected.reference<=target ? -1 : 1;
+    const traces=metric=>Object.keys(labels).map((key,index)=>({key,label:labels[key],color:['#a6b5c3','#f8bf66','#42d8d0'][index],points:cells.map(c=>({bin:c.bin,x:freqValue(c.bin),y:Array.isArray(c[key]) ? metric(c[key],sign) : null}))}));
+    line($('backgroundAmplitude'),traces(v=>amplitudeValue(Math.hypot(...v))),{ylabel:amplitudeUnit(),xlabel:freqUnit()});
+    line($('backgroundPhase'),traces((v,s)=>phaseValue(phase(v[0],s*v[1]))),{min:-phaseLimit(),max:phaseLimit(),phaseAxis:true,phaseUnitRad:$('phaseUnit').value==='rad',ylabel:phaseUnit()});
+    put('backgroundStatus',`${value.applied ? '已应用' : '候选 / 未启用'} · ${value.state} · ${value.template_id || '无模板'} · 年龄 ${(value.age_seconds || 0).toFixed(1)} s · 窗口 ${value.start_sample0}–${value.end_sample0} · 目标 ${target} − 参考 ${selected.reference}`);
+  } catch (e) {
+    put('backgroundStatus',e.message);line($('backgroundAmplitude'),[]);line($('backgroundPhase'),[]);
+  } finally {backgroundBusy=false;}
+}
+$('backgroundComparison')?.addEventListener('toggle',()=>void refreshBackground());
+setInterval(()=>{void refreshBackground();},1000);
 const phaseValue = value => finite(value) ? value * ($('phaseUnit').value === 'rad' ? Math.PI / 180 : 1) : null;
 const phaseUnit = () => $('phaseUnit').value === 'rad' ? 'rad' : '°';
 const phaseText = value => finite(value) ? phaseValue(value).toFixed(3) + (phaseUnit() === '°' ? '°' : ' rad') : '—';
@@ -341,7 +365,8 @@ function send() {
     profile: $('profile').value,
     flow_control: true,
     paused: paused || document.hidden,
-    details: $('models').open
+    details: $('models').open,
+    data_source: $('scienceSource').value
   }));
 }
 
@@ -352,6 +377,13 @@ function updateSubscription(wait = false) {
   if (wait) notice('等待当前选择的产品');
   send();
 }
+
+$('scienceSource').addEventListener('change', () => {
+  clearData();
+  fringeSamples = []; fringeKey = '';
+  put('scienceSourceStatus', $('scienceSource').value === 'bgcal_candidate' ? 'bgcal · 等待候选扣除（人工查看）' : $('scienceSource').value === 'bgcal' ? 'bgcal · 等待已应用模板' : 'X 原始输出');
+  updateSubscription(true);
+});
 
 function populateTargets(values, preferred) {
   const select = $('spectrumTarget');
@@ -740,7 +772,7 @@ function accept(value) {
   if (scienceFresh) lastScience = now - (value.science_age_ms ?? 0);
   if (fastFresh) lastFast = now - (value.fast_age_ms ?? 0);
   frame = { ...value, science: scienceFresh ? s : null, fast: fastFresh ? f : null };
-  const key = identity + JSON.stringify(selected);
+  const key = identity + JSON.stringify(selected) + `|${s?.data_source || 'raw'}|${s?.template_id || ''}`;
 
   if (scienceFresh && s.sequence !== scienceSequence) {
     if (tab === 'science' && scienceSequence && $('profile').value === 'high' && BigInt(s.sequence) > BigInt(scienceSequence) + 1n) {
@@ -759,7 +791,7 @@ function accept(value) {
         const amp = Math.hypot(re, im);
         if (finite(ph) && finite(amp)) {
           const modeNow = liveGeometry?.receiver ? normalizeObservationMode(liveGeometry.receiver) : 'tracking';
-          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}|${sourceModelKey}`;
+          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}|${sourceModelKey}|${s.data_source || 'raw'}|${s.template_id || ''}`;
           if (fKey !== fringeKey) {
             fringeSamples = [];
             fringeKey = fKey;
@@ -823,7 +855,7 @@ function accept(value) {
     notice(`${obsHz} Hz 状态与矩阵驱动 · 3D、UVW 与条纹预测对比实时计算`);
   } else {
     connection('实时显示');
-    notice(value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
+    notice(s?.calibration_preview ? `bgcal 候选扣除 · 人工查看 · ${s.calibration_state}` : value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : s?.data_source === 'bgcal' ? 'bgcal 校正输出 · 同窗复均值' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
   }
   dirty = true;
 }
@@ -1001,7 +1033,13 @@ function connect() {
       try { value = JSON.parse(e.data); } catch { return; }
       if (value.type === 'status') health(value);
       else if (value.type === 'catalog') configure(value.catalog);
-      else if (value.type === 'unavailable') notice(value.message, true);
+      else if (value.type === 'unavailable') {
+        if (value.data_source?.startsWith('bgcal') && value.data_source === $('scienceSource').value) {
+          clearData();
+          put('scienceSourceStatus', 'bgcal · 不可用');
+        }
+        notice(value.message, true);
+      }
       return;
     }
     meters.bytes += e.data.byteLength;
@@ -1029,7 +1067,10 @@ function readout(science) {
   put('phase', phaseText(deg));
   put('coherence', coherenceText(cell?.coherence));
   put('count', cell ? `${cell.count} / ${science.expected_spectra ?? '—'}` : '—');
-  put('flags', cell?.flags ?? '—');
+  put('flags', science.data_source === 'bgcal' && !cell?.mean ? cell?.quality || '本基线未覆盖' : cell?.flags ?? '—');
+  if (science.data_source === 'bgcal') {
+    put('scienceSourceStatus', `bgcal · ${science.calibration_preview ? `候选扣除 / 人工查看 · ${science.calibration_state} · ` : ''}${science.template_id || '无模板'} · ${cell?.mean ? cell.quality === 'AUTO_POWER' ? '自功率（未扣除）' : science.calibration_preview ? '候选信号' : '已校正' : '本基线未覆盖'}`);
+  } else if (tab === 'science') put('scienceSourceStatus', 'X 原始输出');
   put('window', `[${science.start_sample0}, ${science.end_sample0})${dataUTC(science.end_sample0, catalog) ? ' · UTC ' + dataUTC(science.end_sample0, catalog) : ''}`);
   put('integration', `${science.duration_ms?.toFixed(6) ?? '—'} ms · ${science.integration_spectra ?? science.expected_spectra ?? '—'} 谱`);
   put('legend', `目标 ${selected.spectrum_target} − 参考 ${selected.reference}`);
@@ -1154,6 +1195,7 @@ function updateSeriesLegend(containerId, items, hiddenSet, keyName) {
 }
 
 function scienceBinGrouping(science) {
+  if (science?.data_source === 'bgcal') return { baseWidth: 1, totalWidth: 1, rawCount: science.bins?.length || 0 };
   if (!catalog?.raw_bins?.length) return { baseWidth: 1, totalWidth: 1, rawCount: 0 };
   const from = selected.from ?? -Infinity;
   const to = selected.to ?? Infinity;
@@ -1172,7 +1214,11 @@ function spectrum(science) {
   const badge = $('downsampleBadge');
   if (badge) {
     badge.hidden = false;
-    if (baseWidth > 1) {
+    if (science.data_source === 'bgcal') {
+      badge.className = 'downsample-badge';
+      badge.textContent = `${science.spectrum_stride || 1}× 抽样 · bgcal${science.calibration_preview ? ' 候选' : ''}`;
+      badge.title = '逐 bin 校正结果按频点抽样显示；放大到局部范围可查看 1× 分辨率';
+    } else if (baseWidth > 1) {
       badge.className = 'downsample-badge';
       badge.textContent = `${baseWidth}× 合并`;
       badge.title = `当前订阅范围共 ${rawCount} 个原始 bin，后端每 ${baseWidth} 个相邻 bin 合并显示；拖拽框选或滚轮放大自动切换 1× 源分辨率`;

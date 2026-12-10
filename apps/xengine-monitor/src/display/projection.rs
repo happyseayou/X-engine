@@ -388,7 +388,7 @@ pub(super) fn frame(mut frame: Value, selection: &Selection, catalog: &Value) ->
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        science["model_key"] = json!(model_key(runs));
+        science["model_key"] = json!(format!("{}:{}:{}",science["data_source"].as_str().unwrap_or("raw"),science["template_id"].as_str().unwrap_or(""),model_key(runs)));
         if f_view(selection) {
             science["board_coverage"] = coverage(catalog, runs);
         } else if let Some(traces) = science["traces"].as_array_mut() {
