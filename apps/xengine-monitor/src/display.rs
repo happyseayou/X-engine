@@ -427,18 +427,32 @@ async fn stream(
         .max_frame_size(4096)
         .on_upgrade(move |socket| session(socket, guard))
 }
+// Compare scheduled ticks, not their wake-up times. All display profiles
+// divide 30 Hz. Quantize the period to ticks to avoid nanosecond rounding
+// creating a fourth tick at 10 Hz. Late clients never accrue a send backlog.
+const DISPLAY_TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
+
+fn plot_due(next: &mut Option<tokio::time::Instant>, tick: tokio::time::Instant, period: Duration) -> bool {
+    if next.is_some_and(|deadline| tick < deadline) {
+        return false;
+    }
+    let ticks = (period.as_nanos() / DISPLAY_TICK.as_nanos()).max(1) as u32;
+    *next = Some(tick + DISPLAY_TICK * ticks);
+    true
+}
+
 async fn session(socket: WebSocket, guard: Slot) {
     let s = &guard.0;
     let (mut out, mut input) = socket.split();
     let mut selection: Option<Selection> = None;
-    let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
+    let mut tick = tokio::time::interval(DISPLAY_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status_tick = std::time::Instant::now();
     let mut failures = 0u32;
     let mut ready=true;
     let mut previous_key=String::new();
     let mut previous_catalog=Value::Null;
-    let mut next_plot=std::time::Instant::now();
+    let mut next_plot=None;
     let mut auto_low=false;
     let mut slow_acks=0;
     let mut stable_since=None;
@@ -474,7 +488,7 @@ async fn session(socket: WebSocket, guard: Slot) {
                             selection=Some(v);
                             ready=true;
                             sent_at=None;
-                            next_plot=std::time::Instant::now();
+                            next_plot=None;
                             previous_key.clear();
                             s.frames[guard.1].write().take();
                         },
@@ -485,7 +499,7 @@ async fn session(socket: WebSocket, guard: Slot) {
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,
                 _=>(),
             },
-            _=tick.tick()=> {
+            scheduled=tick.tick()=> {
                 if sent_at.is_some_and(|sent|sent.elapsed()>=Duration::from_secs(1)) {
                     auto_low=true;
                     stable_since=None;
@@ -507,8 +521,7 @@ async fn session(socket: WebSocket, guard: Slot) {
                 if sel.paused || (sel.flow_control && !ready){continue;}
                 let projected=sel.profile.is_some();
                 if projected {
-                    if sel.view.as_deref()==Some("overview") || std::time::Instant::now()<next_plot {continue;}
-                    next_plot=std::time::Instant::now()+projection::period(sel);
+                    if sel.view.as_deref()==Some("overview") || !plot_due(&mut next_plot,scheduled,projection::period(sel)) {continue;}
                 }
                 let bgcal=matches!(sel.data_source.as_deref(),Some("bgcal"|"bgcal_candidate")) && sel.view.as_deref()!=Some("fengine");
                 let bytes=if bgcal {
@@ -549,6 +562,22 @@ async fn session(socket: WebSocket, guard: Slot) {
                 if !matches!(tokio::time::timeout(Duration::from_millis(100),out.send(Message::Binary(bytes.into()))).await,Ok(Ok(()))){break;}
             }
         }
+    }
+}
+
+#[test]
+fn display_profiles_keep_cadence_without_catch_up() {
+    let start = tokio::time::Instant::now();
+    for hz in [1, 2, 5, 10, 30] {
+        let period = Duration::from_nanos(1_000_000_000 / hz);
+        let mut next = None;
+        let count = (0..300)
+            .filter(|n| plot_due(&mut next, start + DISPLAY_TICK * *n, period))
+            .count();
+        assert_eq!(count, hz as usize * 10);
+        let resumed = start + Duration::from_secs(120);
+        assert!(plot_due(&mut next, resumed, period));
+        assert!(!plot_due(&mut next, resumed, period));
     }
 }
 

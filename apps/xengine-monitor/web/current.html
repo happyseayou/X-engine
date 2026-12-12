@@ -10,15 +10,18 @@
 <header class="console">
   <div class="header">
     <div class="brand">
-      <span class="logo" aria-hidden="true">×</span>
+      <svg class="logo" aria-hidden="true" viewBox="0 0 36 32" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 23h5L16 7l5 9 5-9h7" stroke="#879fff"/>
+        <path d="M2 10h5l9 15 5-9 5 9h7" stroke="#48e0c7"/>
+      </svg>
       <h1>X-engine</h1>
       <span class="badge muted">只读监控</span>
     </div>
     <nav aria-label="工作区">
-      <button data-tab="science" class="active" aria-pressed="true">干涉与相位</button>
-      <button data-tab="fengine" aria-pressed="false">F-engine 诊断</button>
-      <button data-tab="overview" aria-pressed="false">节点总览</button>
-      <button data-tab="observation" aria-pressed="false">3D 观测示意</button>
+      <button data-tab="science" class="active" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M2 13h4l3-9 5 16 3-11 2 4h3"/></svg>干涉与相位</button>
+      <button data-tab="fengine" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 17V7m5 14V3m6 13V8m5 6v-4"/></svg>F-engine 诊断</button>
+      <button data-tab="overview" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>节点总览</button>
+      <button data-tab="observation" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M12 2 2 7.5v10L12 23l10-5.5v-10L12 2Zm0 21V12L2 7.5M12 12l10-4.5"/></svg>3D 观测示意</button>
     </nav>
     <div class="header-actions">
       <select id="profile" aria-label="刷新模式" title="数据流刷新档位">
@@ -45,12 +48,12 @@
 <main>
   <section id="selection" class="selection-bar" aria-label="显示选择">
     <div class="selection">
-      <label>
+      <label id="sourceField">
         <span>干涉数据源</span>
         <select id="scienceSource" aria-label="干涉数据源">
           <option value="raw">X 原始输出</option>
-          <option value="bgcal">bgcal 校正输出</option>
-          <option value="bgcal_candidate">bgcal 候选扣除（人工查看）</option>
+          <option value="bgcal">已校正 · bgcal</option>
+          <option value="bgcal_candidate">候选扣除 · 仅查看</option>
         </select>
       </label>
       <label class="sel-ref">
@@ -85,6 +88,7 @@
           <span>聚焦 bin</span>
           <select id="bin"></select>
         </label>
+        <button id="locate" type="button" title="按 bin 或 MHz 定位 (G)">定位 <kbd>G</kbd></button>
         <div class="bin-stepper">
           <button id="binPrev" type="button" title="上一频点 (← / Shift+← 步进16)" aria-label="上一频点">‹</button>
           <button id="binNext" type="button" title="下一频点 (→ / Shift+→ 步进16)" aria-label="下一频点">›</button>
@@ -98,15 +102,16 @@
         </label>
         <button id="clearRange" type="button" title="恢复本节点全范围" aria-label="清除范围" hidden>×</button>
       </div>
-      <button id="apply" type="button" class="primary">应用</button>
+      <button id="apply" type="button" class="primary">应用选择</button>
     </div>
-    <div id="targetChips" class="target-chips" hidden></div>
   </section>
 
   <div class="view-status">
     <span class="conn-pill"><i id="statusDot" class="status-dot" aria-hidden="true"></i><span id="connection" role="status">连接中</span></span>
     <span id="notice" class="notice" title="显示状态">等待数据源</span>
-    <span id="scienceSourceStatus">X 原始输出</span>
+    <div id="targetChips" class="target-chips" hidden></div>
+    <span id="scienceSourceStatus" class="source-status">X 原始输出</span>
+    <span id="activeCadence" class="live-rate"></span>
     <span id="displayMode">自动</span>
     <span id="bandwidth">— KiB/s</span>
   </div>
@@ -119,8 +124,10 @@
             <button data-chart="spectrum" class="active" aria-pressed="true">频谱</button>
             <button data-chart="trend" aria-pressed="false">相位趋势</button>
             <button data-chart="waterfall" aria-pressed="false">瀑布</button>
+            <button data-chart="comparison" aria-pressed="false">背景对照</button>
           </nav>
           <div class="controls">
+            <button type="button" class="expand icon-btn" aria-pressed="false" aria-label="展开图表" title="展开图表 (F)"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
             <button id="exportPng" type="button" class="ghost" title="导出当前图表 PNG">PNG</button>
             <button id="exportCsv" type="button" class="ghost" title="导出当前视图 CSV">CSV</button>
             <label class="unit">
@@ -160,14 +167,23 @@
             </div>
           </div>
           <canvas id="spectrumPhase" tabindex="0" aria-label="相对相位谱，点击选择频点，拖拽缩放"></canvas>
-          <details id="backgroundComparison">
-            <summary>背景校正对照 · 原始 / 背景 / 校正后</summary>
-            <p id="backgroundStatus" class="hint">等待背景进程</p>
-            <canvas id="backgroundAmplitude" aria-label="同一积分窗口的原始、背景和校正后幅度"></canvas>
-            <canvas id="backgroundPhase" aria-label="同一积分窗口的原始、背景和校正后相位"></canvas>
-            <p class="hint">校正后幅度接近噪声时，相位可能随机分布。仅启用并通过验证的基线显示“已应用”。</p>
-          </details>
         </div>
+
+        <details id="backgroundComparison" class="chart-body spectrum-view comparison">
+          <summary hidden>背景对照</summary>
+          <div class="plot-title sub">
+            <h2>同窗对照</h2>
+            <div class="comparison-key">
+              <button type="button" data-trace="raw" aria-pressed="true">原始</button>
+              <button type="button" data-trace="background" aria-pressed="true">背景</button>
+              <button type="button" data-trace="corrected" aria-pressed="true">扣除后</button>
+            </div>
+          </div>
+          <div id="backgroundStatus">等待背景进程</div>
+          <canvas id="backgroundAmplitude" aria-label="同一积分窗口的原始、背景和扣除后幅度"></canvas>
+          <canvas id="backgroundPhase" aria-label="同一积分窗口的原始、背景和扣除后相位"></canvas>
+          <p class="muted">本页对照来自 bgcal 最近一次返回的同窗快照。聚焦读数跟随所选干涉数据源。扣除后幅度接近噪声时，相位可能随机分布。</p>
+        </details>
 
         <div id="trendView" class="chart-body single-view" hidden>
           <div class="plot-title sub">
@@ -190,6 +206,11 @@
           <div class="plot-title sub">
             <h2>相关瀑布</h2>
             <div class="controls">
+              <select id="fallDepth" aria-label="X 瀑布历史行数">
+                <option value="60">60 行</option><option value="240" selected>240 行</option>
+                <option value="600">600 行</option>
+              </select>
+              <button id="fallLock" type="button" aria-pressed="false">锁定色阶</button>
               <button id="fallDb" type="button" aria-pressed="true" title="切换幅度瀑布对数 dB / 线性标度">dB 标度</button>
               <select id="fallColormap" aria-label="瀑布色表">
                 <option value="inferno">Inferno</option>
@@ -209,10 +230,11 @@
             <canvas id="scienceFallOverlay" class="waterfall-overlay" aria-hidden="true"></canvas>
           </div>
           <div class="fall-scale">
+            <span id="fallSpan" class="fall-span"></span>
             <span id="fallScaleMin">—</span>
             <span id="fallColorbar" class="scale-color inferno"></span>
             <span id="fallScaleMax">—</span>
-            <span class="muted">旧 ↑ → 新 ↓ · 灰色为缺测 · 点击选 bin</span>
+            <span class="muted">新谱在下 · 灰色缺测</span>
           </div>
         </div>
 
@@ -235,7 +257,7 @@
           <div class="readout-hero">
             <div class="hero-main">
               <div id="frequency" class="frequency">—</div>
-              <div class="hero-sub">目标 − 参考 · <span id="readoutPair">—</span></div>
+              <div class="hero-sub">目标 − 参考 · <span id="readoutPair">—</span> <span id="integrationTime"></span></div>
             </div>
             <svg id="phaseDial" class="phase-dial" viewBox="0 0 64 64" width="56" height="56" aria-hidden="true">
               <circle cx="32" cy="32" r="26" class="dial-ring"></circle>
@@ -309,8 +331,9 @@
               <dt>sample0 / UTC</dt><dd id="window">—</dd>
               <dt>测量位置</dt><dd id="measurementPoint">F 输出 SPEC</dd>
               <dt>时间映射</dt><dd id="skyTime">—</dd>
-              <dt>补偿状态</dt><dd id="modelStatus">待首包</dd>
             </dl>
+            <h2>补偿状态</h2>
+            <div id="modelStatus" class="diagnostics">待首包</div>
           </div>
         </details>
       </aside>
@@ -328,6 +351,7 @@
             <button data-chart="autos" aria-pressed="false">输入自功率</button>
           </nav>
           <div class="controls">
+            <button type="button" class="expand icon-btn" aria-pressed="false" aria-label="展开图表" title="展开图表 (F)"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
             <button id="resetFastZoom" type="button" hidden>重置缩放</button>
             <button id="fastPeakHold" type="button" aria-pressed="false">峰值保持</button>
             <select id="frequencyUnitF" aria-label="频轴单位">
@@ -361,6 +385,12 @@
         </div>
 
         <div id="fastFallBar" class="fall-scale" hidden>
+          <span id="fastFallSpan" class="fall-span"></span>
+          <select id="fastFallDepth" aria-label="F 瀑布历史行数">
+                <option value="60">60 行</option><option value="240" selected>240 行</option>
+                <option value="600">600 行</option><option value="1800">1800 行</option>
+              </select>
+              <button id="fastFallLock" type="button" aria-pressed="false">锁定色阶</button>
           <select id="fastFallColormap" aria-label="F 瀑布色表">
             <option value="inferno">Inferno</option>
             <option value="viridis">Viridis</option>
@@ -373,9 +403,9 @@
         </div>
 
         <footer>
-          <span>F 输出 SPEC · 8 谱抽样</span>
+          <span id="fastLegend">F 输出 SPEC · 8 谱抽样</span>
           <output id="fastCursor">—</output>
-          <span>F 更新 <b id="fastHz">0 Hz</b></span>
+          <span><span id="fastRateLabel">F 更新</span> <b id="fastHz">0 Hz</b></span>
         </footer>
 
         <div class="phase-table">
@@ -401,8 +431,9 @@
       </article>
 
       <aside class="inspector">
-        <article>
+        <article id="fastReadout">
           <h2>短窗读数</h2>
+          <div id="fastFocus" class="frequency">—</div>
           <div class="muted" id="fastWindow">等待共同 sample0 的八谱短窗</div>
           <p id="fastPhaseInfo" class="muted">共同有效谱 ≥ 2 时报告相干幅度</p>
         </article>
@@ -423,15 +454,15 @@
         <details class="inspector-detail" id="boardDetails">
           <summary>板卡缓存详情</summary>
           <div class="detail-body">
-            <div class="detail-actions"><button type="button" data-copy="boardDetailsData">复制 JSON</button></div>
-            <pre id="boardDetailsData">—</pre>
+            <div class="detail-actions"><button type="button" data-copy="boardDetailsData">复制原始数据</button></div>
+            <div class="diagnostics" id="boardDetailsData">—</div>
           </div>
         </details>
         <details class="inspector-detail" id="models">
           <summary>模型与缩放身份</summary>
           <div class="detail-body">
-            <div class="detail-actions"><button type="button" data-copy="fastContexts">复制 JSON</button></div>
-            <pre id="fastContexts">—</pre>
+            <div class="detail-actions"><button type="button" data-copy="fastContexts">复制原始数据</button></div>
+            <div class="diagnostics" id="fastContexts">—</div>
           </div>
         </details>
         <details class="inspector-detail" open>
@@ -451,8 +482,8 @@
       <div class="metric-card"><span>频率分片</span><b id="blocks">—</b></div>
       <div class="metric-card"><span>输入</span><b id="inputCount">—</b></div>
     </div>
-    <article aria-label="mswriter 录制状态">
-      <div class="plot-title"><h2>独立录制器</h2></div>
+    <article class="writer" aria-label="mswriter 录制状态">
+      <div class="plot-title"><h2>独立录制器</h2><span class="muted">计数单位为积分窗口</span></div>
       <div id="recordingDetails">正在读取独立 mswriter 状态</div>
     </article>
     <div class="view-grid">
@@ -476,32 +507,32 @@
       <aside class="inspector">
         <article>
           <h2>接收完整性 · 本次观测</h2>
-          <div id="receiveLoss">—</div>
+          <div id="receiveLoss" class="counter-grid">—</div>
           <div class="muted" id="integrity">—</div>
         </article>
         <article>
           <h2>显示链路</h2>
-          <div id="displayLoss">—</div>
+          <div id="displayLoss" class="counter-grid">—</div>
           <div class="muted" id="drops">—</div>
           <div class="fps-row">绘图 <span id="fps">0 / 30 Hz</span></div>
           <canvas id="linkSparkline" class="sparkline" aria-label="WebSocket 吞吐历史"></canvas>
         </article>
         <details class="inspector-detail" id="networkDetails">
           <summary>OS 网口累计</summary>
-          <div class="detail-body" id="networkSummary">—</div>
+          <div class="detail-body diagnostics" id="networkSummary">—</div>
         </details>
         <details class="inspector-detail" id="nodeDetails">
           <summary>节点与显示诊断</summary>
           <div class="detail-body">
-            <div class="detail-actions"><button type="button" data-copy="details">复制 JSON</button></div>
-            <pre id="details">—</pre>
+            <div class="detail-actions"><button type="button" data-copy="details">复制原始数据</button></div>
+            <div class="diagnostics" id="details">—</div>
           </div>
         </details>
       </aside>
     </div>
   </section>
 
-  <section id="observation" class="workspace" hidden>
+  <section id="geometry" data-workspace="observation" class="workspace" hidden>
     <div class="obs-toolbar">
       <div class="obs-badges">
         <span id="obsSourceBadge" class="badge obs-source-badge">等待几何数据</span>
@@ -725,6 +756,17 @@
 
 <div id="plotTooltip" class="plot-tooltip" role="tooltip" hidden></div>
 
+<dialog id="locateDialog" class="help-dialog" aria-labelledby="locateTitle">
+  <form id="locateForm" class="dialog-body">
+    <div class="plot-title"><h2 id="locateTitle">定位频点</h2><button type="button" id="locateCancel" aria-label="关闭">×</button></div>
+    <div class="locate-fields">
+      <input id="locateValue" aria-label="频点值" inputmode="decimal" autocomplete="off" required>
+      <select id="locateUnit" aria-label="定位单位"><option value="bin">原始 bin</option><option value="mhz">合同 MHz</option></select>
+    </div>
+    <output id="locateMatch" aria-live="polite"></output>
+    <button id="locateGo" class="primary">切换聚焦频点</button>
+  </form>
+</dialog>
 <dialog id="helpDialog" class="help-dialog">
   <div class="dialog-head">
     <h2>交互与快捷键</h2>
@@ -737,6 +779,9 @@
       <dt>频谱 / 瀑布图点击</dt><dd>将聚焦 bin 切换至光标所在频点</dd>
       <dt>基线矩阵</dt><dd>点击切换参考/目标；双击（或点击行号）锁定/解锁参考输入；锁定时点击另一输入快速切换目标；Shift+点击增减多目标</dd>
       <dt>图例标签</dt><dd>点击显示/隐藏曲线；悬停高亮对应通道</dd>
+      <dt>瀑布历史</dt><dd>一行显示一个收到的产品，新谱在下。灰色单元为缺测。悬停查看精确序号，橙色标记表示相邻谱的间隔超过 1.5 秒且超过 3 倍积分时间。</dd>
+      <dt>G</dt><dd>按原始 bin 或合同频率定位频点</dd>
+      <dt>F / Esc</dt><dd>展开图表 / 还原布局</dd>
       <dt>Space</dt><dd>暂停 / 恢复视图</dd>
       <dt>← / → (Shift)</dt><dd>步进聚焦 bin (Shift 每次步进 16)</dd>
       <dt>P / R</dt><dd>P 跳转到当前谱峰值 bin · R 重置当前图表缩放</dd>

@@ -196,6 +196,22 @@ export function colormapRGBA(value, mode = 'inferno') {
  return sampleStops(stops, value);
 }
 
+// Mirror monitor.rs: merge adjacent raw bins within a SPEC block and publish
+// the middle bin. Transport thinning samples whole groups, not wider means.
+export function spectrumGroups(rawBins, from = -Infinity, to = Infinity) {
+  const bins = rawBins.filter(b => b >= from && b <= to);
+  const width = Math.max(1, Math.ceil(bins.length / 512));
+  const groups = new Map();
+  for (let i = 0; i < bins.length;) {
+    let end = i;
+    while (end + 1 < bins.length && end + 1 - i < width &&
+        bins[end + 1] === bins[end] + 1 && bins[end + 1] % 256 !== 0) end++;
+    groups.set(bins[Math.ceil((i + end) / 2)], { start: bins[i], end: bins[end] });
+    i = end + 1;
+  }
+  return { baseWidth: width, rawCount: bins.length, groups };
+}
+
 export function binGroupBounds(bin, width, ownedSet = null) {
  if (!finite(bin) || !finite(width) || width <= 1) return { start: bin, end: bin };
  const b0 = Math.floor(bin / 256) * 256;

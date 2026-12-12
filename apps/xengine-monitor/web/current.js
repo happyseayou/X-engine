@@ -1,6 +1,6 @@
 import {
   finite, phase, oriented, quality, History, trend, relativeSeconds,
-  frequency, dataUTC, receiveCounters, formatCompact, findPeak, phaseStats, binGroupBounds, computeZoomRawRange
+  frequency, dataUTC, receiveCounters, formatCompact, findPeak, phaseStats, spectrumGroups, computeZoomRawRange
 } from './model.js';
 import { line, Heatmap, Waterfall, phasor, drawWaterfallOverlay, sparkline, colors } from './plots.js';
 import {
@@ -11,6 +11,8 @@ import {
 } from './astro.js';
 import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison, FRINGE_PHASE_LIMIT_DEG } from './obs3d.js';
 
+import { diagnostics, copyValue, writerStatus } from './diagnostics.js';
+
 const $ = id => document.getElementById(id);
 
 function put(id, value) {
@@ -20,6 +22,10 @@ function put(id, value) {
   if (el.textContent === text) return;
   el.textContent = text;
   if (el.closest('.status-strip')) el.parentElement.title = text;
+  if (id === 'scienceSourceStatus') {
+    el.title = text;
+    el.classList.toggle('bad', /候选|未覆盖|不可用/.test(text));
+  }
 }
 
 function notice(text, bad = false) {
@@ -38,6 +44,9 @@ function connection(text, bad = false) {
   }
 }
 
+// X, F and geometry get different projections of the same window. A raw
+// matrix projected for F must never be presented as a bgcal science frame.
+const latestByView = new Map();
 const choices = { science: 'spectrum', fengine: 'fastSpectrum' };
 const histories = { science: new History(3000), fast: new History(1800, 16 * 1024 * 1024) };
 const falls = {
@@ -51,6 +60,7 @@ const meters = { at: performance.now(), render: 0, science: 0, fast: 0, bytes: 0
 const bwHistory = [];
 
 let tab = 'science', paused = false, dirty = true, socket, reconnect, frame, catalog, status, identity = '';
+let catalogGeneration = 0;
 let lastStatus = 0, lastScience = 0, lastFast = 0, revision = 0, workerBusy = false, pending;
 let scienceSequence = '', fastSequence = '', localCoalesced = 0, invalidated = false;
 let selected = { reference: 0, targets: '8', bin: 3840, spectrum_target: null };
@@ -61,6 +71,16 @@ let cachedInputs = [], inputBoardFilter = 'all', fallDb = true;
 let peakHoldEnabled = { science: false, fast: false };
 const peakHoldMap = { science: new Map(), fast: new Map() };
 const waterfallBins = { science: [], fast: [] };
+const fallIdentity = { science: null, fast: null };
+function checkFallAxis(kind, bins, key) {
+  const prev = waterfallBins[kind];
+  if (fallIdentity[kind] !== key || prev.length !== bins.length || bins.some((bin, i) => prev[i] !== bin)) {
+    if (kind === 'fast') falls.fastWaterfall.clear();
+    else { falls.amplitudeWaterfall.clear(); falls.phaseWaterfall.clear(); }
+    fallIdentity[kind] = key;
+    waterfallBins[kind] = bins;
+  }
+}
 const waterfallHover = { science: null, fast: null };
 const hiddenSeries = { trend: new Set(), fastSpectrum: new Set(), fastTrend: new Set(), autos: new Set() };
 const highlightSeries = { trend: null, fastSpectrum: null, fastTrend: null, autos: null };
@@ -88,8 +108,11 @@ const recordingLabels = {PREPARING:'准备中',PREPARED:'已准备',SCHEDULED:'�
   RECORDING:'录制中',DRAINING:'封存中',STOPPING:'封存中',SEALED:'已封存',INCOMPLETE:'录制不完整',RECONCILE_REQUIRED:'待对账'};
 function renderRecordingStatus() {
   const context = recordingContext;
+  $('recording').classList.remove('bad', 'healthy');
   const details = $('recordingDetails');
+  if (context?.receiver_session_id !== status?.observation_id) details.context = null;
   if (!context || context.availability === 'unavailable' || context.receiver_session_id !== status?.observation_id) {
+    $('recording').classList.toggle('bad', !!context);
     put('recording', context ? '状态不可用' : '读取中');
     if (details) details.textContent = context ? '独立 mswriter 状态读取失败，等待刷新' : '正在读取独立 mswriter 状态';
     return;
@@ -104,24 +127,12 @@ function renderRecordingStatus() {
   const writing = nodes.some(([, value]) => value.state === 'RECORDING' && /^[1-9]\d*$/.test(String(value.rows_written)));
   const draining = nodes.some(([, value]) => ['DRAINING','STOPPING'].includes(value.state));
   const state = draining ? 'DRAINING' : writing ? 'RECORDING' : recording.state;
+  $('recording').classList.toggle('healthy', state === 'RECORDING' || state === 'SEALED');
+  $('recording').classList.toggle('bad', state === 'INCOMPLETE' || state === 'RECONCILE_REQUIRED');
   put('recording', recordingLabels[state] || state || '状态未确认');
-  if (details) {
-    const lines = [document.createElement('div')];
-    lines[0].textContent = `录制 ${recording.recording_id} · ${recording.format || '—'} · ${recording.duration_seconds ?? '—'} 秒`;
-    for (const [node, value] of nodes) {
-      const line = document.createElement('div');
-      const nodeState = value.state === 'RECORDING' && String(value.rows_written ?? '0') === '0' ? 'SCHEDULED' : value.state;
-      line.textContent = `${node} · 进程 ${context.processes?.[node]?.state || '未确认'} · ${recordingLabels[nodeState] || nodeState} · 已写 ${value.rows_written ?? '—'} / 已收 ${value.rows_received ?? '—'} 个积分 · 完整性 ${value.recording_integrity || '待确认'}`;
-      lines.push(line);
-      for (const file of value.files || []) {
-        const path = document.createElement('div'); path.textContent = `${file.format} · ${file.path}`;
-        path.style.overflowWrap = 'anywhere'; lines.push(path);
-      }
-    }
-    if (!nodes.length) {
-      const line = document.createElement('div'); line.textContent = '录制准备中，等待写入器回报'; lines.push(line);
-    }
-    details.replaceChildren(...lines);
+  if (details && details.context !== context) {
+    details.context = context;
+    writerStatus(details, context, recordingLabels);
   }
 }
 async function refreshRecording() {
@@ -189,7 +200,7 @@ for (const [id, values] of Object.entries(units)) {
   } catch {}
   el.onchange = () => {
     try { localStorage.setItem('xengine-monitor-' + id, el.value); } catch {}
-    if (id === 'profile') { clearHistory(); updateSubscription(!paused); }
+    if (id === 'profile') updateSubscription(!paused);
     if (id === 'frequencyUnit') {
       $('frequencyUnitF').value = $('frequencyUnit').value;
       zoom.spectrum = null; zoom.fastSpectrum = null; zoom.autos = null;
@@ -221,6 +232,7 @@ for (const [id, values] of Object.entries(units)) {
       syncColorbar('fastFallColorbar', el.value);
     }
     updateZoomButtons();
+    drawComparison();
     dirty = true;
   };
 }
@@ -245,35 +257,142 @@ $('frequencyUnitF').onchange = () => {
 
 function syncColorbar(elId, cmap) {
   const el = $(elId);
-  if (!el) return;
+  if (!el || el.dataset.palette === cmap) return;
+  el.dataset.palette = cmap;
   el.classList.remove('inferno', 'viridis', 'teal', 'gray', 'coverage');
   if (cmap) el.classList.add(cmap);
 }
 
 const targetIds = () => selected.targets.split(',').map(Number).filter(n => Number.isInteger(n) && n >= 0);
-let backgroundBusy=false;
+let backgroundBusy = false;
+let comparison = null;
+const comparisonHidden = new Set();
+const comparisonKeys = ['raw', 'background', 'corrected'];
+const comparisonLabels = ['原始', '背景', '扣除后'];
+let comparisonHover = null;
+
+function drawComparison() {
+  if (!comparison || !$('backgroundComparison').open || tab !== 'science') return;
+  const { value, target } = comparison;
+  const sign = selected.reference <= target ? -1 : 1;
+  const cells = value.cells || [];
+  const bins = cells.map(cell => cell.bin);
+  const traces = metric => comparisonKeys.map((key, i) => ({
+    ...series(bins, k => {
+      const v = cells[k][key];
+      return Array.isArray(v) && v.length === 2 && v.every(finite) ? metric(v) : null;
+    }, i),
+    key, color: ['#acbcd3', '#f8bf66', '#42d8d0'][i]
+  }));
+  const axes = { xlabel: freqUnit(), focusX: freqValue(selected.bin), hiddenSet: comparisonHidden };
+  const amp = traces(v => amplitudeValue(Math.hypot(...v)));
+  const angles = traces(v => phaseValue(phase(v[0], sign * v[1])));
+  comparison.amp = amp;
+  comparison.angles = angles;
+  for (const [id, lines] of [['backgroundAmplitude', amp], ['backgroundPhase', angles]]) {
+    const phaseAxis = id === 'backgroundPhase';
+    plotGeoms[id] = line($(id), lines, {
+      ...axes, hoverX: comparisonHover, phaseAxis,
+      ylabel: phaseAxis ? phaseUnit() : amplitudeUnit(),
+      ...(phaseAxis ? {min: -phaseLimit(), max: phaseLimit(), phaseUnitRad: $('phaseUnit').value === 'rad'} : {})
+    });
+  }
+}
+
+for (const button of document.querySelectorAll('[data-trace]')) {
+  button.onclick = () => {
+    const key = button.dataset.trace;
+    if (comparisonHidden.has(key)) comparisonHidden.delete(key);
+    else if (comparisonHidden.size < comparisonKeys.length - 1) comparisonHidden.add(key);
+    button.setAttribute('aria-pressed', String(!comparisonHidden.has(key)));
+    drawComparison();
+  };
+}
+for (const id of ['backgroundAmplitude', 'backgroundPhase']) {
+  const canvas = $(id);
+  function closest(e) {
+    const g = plotGeoms[id];
+    if (!comparison?.amp || !g) return null;
+    const {left, right, top, bottom} = g.plot;
+    if (e.offsetX < left || e.offsetX > right || e.offsetY < top || e.offsetY > bottom) return null;
+    const x = g.xmin + (e.offsetX - left) / (right - left) * (g.xmax - g.xmin);
+    return comparison.amp[0].points.reduce((best, point) =>
+      !best || Math.abs(point.x - x) < Math.abs(best.x - x) ? point : best, null);
+  }
+  canvas.onpointerleave = () => {
+    comparisonHover = null;
+    hideTooltip();
+    drawComparison();
+  };
+  canvas.onpointermove = e => {
+    const point = closest(e);
+    if (!point) return canvas.onpointerleave();
+    const index = comparison.amp[0].points.indexOf(point);
+    const rows = comparisonKeys.map((key, i) => {
+      if (comparisonHidden.has(key)) return '';
+      const amp = comparison.amp[i].points[index].y;
+      const angle = comparison.angles[i].points[index].y;
+      const a = finite(amp) ? formatCompact(amp, 4) : '—';
+      const p = finite(angle) ? angle.toFixed(3) + phaseUnit() : '—';
+      return '<div class="tt-row"><span>' + comparisonLabels[i] + '</span><b>' + a + ' · ' + p + '</b></div>';
+    });
+    showTooltip(e.clientX, e.clientY, '<div class="tt-title">bin ' + Number(point.bin) + ' · ' + amplitudeUnit() + '</div>' + rows.join(''));
+    if (comparisonHover !== point.x) {
+      comparisonHover = point.x;
+      requestAnimationFrame(drawComparison);
+    }
+  };
+  canvas.onclick = e => {
+    const point = closest(e);
+    if (!point || paused || !ownedBins.has(point.bin)) return;
+    $('bin').value = point.bin;
+    choose();
+  };
+}
+
+function resetComparison(message) {
+  comparison = null;
+  comparisonHover = null;
+  put('backgroundStatus', message);
+  if ($('backgroundComparison').open && tab === 'science') {
+    line($('backgroundAmplitude'), []);
+    line($('backgroundPhase'), []);
+  }
+}
 async function refreshBackground() {
-  if (backgroundBusy || !$('backgroundComparison')?.open || document.hidden) return;
-  backgroundBusy=true;
+  if (backgroundBusy || paused || tab !== 'science' || !$('backgroundComparison').open || document.hidden || !catalog) return;
+  const request = revision;
+  backgroundBusy = true;
   try {
-    const target=selected.spectrum_target ?? targetIds()[0] ?? 10;
+    const target = selected.spectrum_target ?? targetIds()[0];
+    if (!Number.isInteger(target)) throw Error('请先选择频谱目标');
     const pair=[selected.reference,target].sort((a,b)=>a-b);
     const response=await fetch(`/api/monitor/v1/background?i=${pair[0]}&j=${pair[1]}&bin=${selected.bin}`,{cache:'no-store',signal:AbortSignal.timeout(2500)});
     const value=await response.json();
+    if (request !== revision || paused || document.hidden) return;
     if (!response.ok || value.state==='UNAVAILABLE' || value.observation_id!==catalog?.observation_id || value.receiver_session_id!==catalog?.receiver_session_id) throw Error(value.error || '背景观测身份不符');
     if (value.pair?.[0]!==pair[0] || value.pair?.[1]!==pair[1]) throw Error('背景基线身份不符');
-    const cells=value.cells || [];
-    const labels={raw:'原始',background:'背景',corrected:'校正后'};
-    const sign=selected.reference<=target ? -1 : 1;
-    const traces=metric=>Object.keys(labels).map((key,index)=>({key,label:labels[key],color:['#a6b5c3','#f8bf66','#42d8d0'][index],points:cells.map(c=>({bin:c.bin,x:freqValue(c.bin),y:Array.isArray(c[key]) ? metric(c[key],sign) : null}))}));
-    line($('backgroundAmplitude'),traces(v=>amplitudeValue(Math.hypot(...v))),{ylabel:amplitudeUnit(),xlabel:freqUnit()});
-    line($('backgroundPhase'),traces((v,s)=>phaseValue(phase(v[0],s*v[1]))),{min:-phaseLimit(),max:phaseLimit(),phaseAxis:true,phaseUnitRad:$('phaseUnit').value==='rad',ylabel:phaseUnit()});
-    put('backgroundStatus',`${value.applied ? '已应用' : '候选 / 未启用'} · ${value.state} · ${value.template_id || '无模板'} · 年龄 ${(value.age_seconds || 0).toFixed(1)} s · 窗口 ${value.start_sample0}–${value.end_sample0} · 目标 ${target} − 参考 ${selected.reference}`);
+    comparison = { value, target };
+    const state = document.createElement('strong');
+    state.textContent = (value.applied ? '已应用' : '候选 / 未启用') + ' · ' + value.state;
+    state.className = value.applied ? 'healthy' : 'bad';
+    const age = finite(value.age_seconds) ? value.age_seconds.toFixed(1) + ' s' : '—';
+    const meta = document.createElement('span');
+    meta.textContent = '模板 ' + (value.template_id || '—') + ' · 年龄 ' + age;
+    const window = document.createElement('span');
+    window.textContent = 'sample0 [' + value.start_sample0 + ', ' + value.end_sample0 + ')';
+    $('backgroundStatus').replaceChildren(state, meta, window);
+    drawComparison();
   } catch (e) {
-    put('backgroundStatus',e.message);line($('backgroundAmplitude'),[]);line($('backgroundPhase'),[]);
-  } finally {backgroundBusy=false;}
+    if (request === revision && !paused) resetComparison(e.message);
+  } finally { backgroundBusy = false; }
 }
-$('backgroundComparison')?.addEventListener('toggle',()=>void refreshBackground());
+$('backgroundComparison').addEventListener('toggle', () => {
+  if ($('backgroundComparison').open && choices.science !== 'comparison') {
+    document.querySelector('[data-chart="comparison"]').click();
+  }
+  void refreshBackground();
+});
 setInterval(()=>{void refreshBackground();},1000);
 const phaseValue = value => finite(value) ? value * ($('phaseUnit').value === 'rad' ? Math.PI / 180 : 1) : null;
 const phaseUnit = () => $('phaseUnit').value === 'rad' ? 'rad' : '°';
@@ -314,9 +433,13 @@ function updateFrequency() {
   $('frequency').title = '合同频率 · ' + (sense === 1 || sense === -1 ? '按输入 I/Q 方向参数' : '标称，I/Q 方向未标定') + ' · 绝对 RF 未独立标定';
 }
 
-function clearHistory() {
+function clearHistory(keepFalls) {
   Object.values(histories).forEach(h => h.clear());
-  Object.values(falls).forEach(f => f.clear());
+  if (!keepFalls) {
+    Object.values(falls).forEach(f => f.clear());
+    waterfallBins.science = []; waterfallBins.fast = [];
+    for (const name of ['fall', 'fastFall']) updateFallInfo(name, name === 'fall' ? falls.amplitudeWaterfall : falls.fastWaterfall);
+  }
   peakHoldMap.science.clear();
   peakHoldMap.fast.clear();
   scienceSequence = ''; fastSequence = ''; cursorBin = null;
@@ -336,12 +459,22 @@ function cancelBinRefine() {
   refineState = null;
 }
 
-function clearData() {
+function clearData(keepFalls = false) {
+  resetComparison('等待同窗快照');
+  put('integrationTime', '');
+  put('fastFocus', '—');
+  put('fastPhaseInfo', '等待短窗产品');
+  diagnostics($('fastContexts'), null, '—');
+  lastContextPaint = 0;
   cancelBinRefine();
   refinedPeaks.clear();
-  clearHistory();
+  clearHistory(keepFalls);
+  latestByView.clear();
+  for (const id of ['phasor', 'fastPhasor', 'scienceFallOverlay', 'fastFallOverlay']) {
+    const canvas = $(id);
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+  }
   frame = null; lastScience = 0; lastFast = 0; renderedSpectrum = []; renderedFastSpectrum = [];
-  waterfallBins.science = []; waterfallBins.fast = [];
   coverageKey = ''; $('coverage').replaceChildren(); put('coverageSummary', '');
   if ($('downsampleBadge')) $('downsampleBadge').hidden = true;
   for (const id of ['phase', 'coherence', 'count', 'integration', 'window', 'flags', 'fastContexts', 'cursor', 'fastCursor', 'readoutPair']) put(id, '—');
@@ -360,7 +493,7 @@ function send() {
   socket.send(JSON.stringify({
     ...(picking ? selected : { reference: 0, targets: '0' }),
     view: tab,
-    chart: choices[tab],
+    chart: choices[tab] === 'comparison' ? 'trend' : choices[tab],
     revision,
     profile: $('profile').value,
     flow_control: true,
@@ -399,7 +532,7 @@ function renderTargetChips() {
     return;
   }
   const ids = targetIds();
-  wrap.hidden = ids.length === 0;
+  wrap.hidden = ids.length <= 1 || !['science','fengine'].includes(tab);
   wrap.replaceChildren(...ids.map(t => {
     const chip = document.createElement('span');
     chip.className = 'target-chip' + (t === selected.spectrum_target ? ' active' : '');
@@ -494,6 +627,8 @@ function renderTargetPicker() {
 }
 
 function populateInputs(inputs) {
+  if (cachedInputs.length === inputs?.length && inputs.every((v,i) =>
+    ['id','board_id','board_input','antenna','polarization'].every(key => cachedInputs[i][key] === v[key]))) return;
   cachedInputs = inputs || [];
   const boards = [...new Set(cachedInputs.map(i => i.board_id))];
   const pills = $('boardFilterPills');
@@ -651,7 +786,7 @@ function configure(c) {
     });
   }
   if (key === identity) return;
-  identity = key; invalidated = false; localCoalesced = 0;
+  identity = key; catalogGeneration++; invalidated = false; localCoalesced = 0;
   autoZoomRange = null;
   if (matrixLockedRef !== null && matrixLockedRef >= c.inputs.length) matrixLockedRef = null;
   clearData();
@@ -713,9 +848,18 @@ function cellFor(target, reference = selected.reference) {
   return frame?.science?.matrix?.find(cell => matching(cell, reference, target));
 }
 
+function fringeIdentity(reference, target, bin, mode, receiverRevision, science) {
+  return JSON.stringify([catalogGeneration, obsPreviewMode, reference, target, bin, mode, receiverRevision ?? '',
+    sourceModelKey, science?.data_source || 'raw', science?.template_id || '', !!science?.calibration_preview]);
+}
+
 function accept(value) {
   if (paused || document.hidden || tab === 'overview' || !catalog || value.revision !== revision) return;
   const s = value.science, f = value.fast;
+  if (s && tab !== 'fengine') {
+    const incoming = s.data_source === 'bgcal' ? (s.calibration_preview ? 'bgcal_candidate' : 'bgcal') : 'raw';
+    if (incoming !== $('scienceSource').value) return;
+  }
   if (s && (s.reference !== selected.reference || s.focus_bin !== selected.bin || (s.targets && s.targets.join(',') !== selected.targets))) return;
   if (f && (f.reference !== selected.reference || f.focus_bin !== selected.bin)) return;
   const scienceFresh = s && (!finite(value.science_age_ms) || value.science_age_ms < scienceBudget(s));
@@ -749,7 +893,7 @@ function accept(value) {
         }
       }
       const exactBin = bestBin ?? refineState.fallbackBin;
-      const peakKey = `${identity}|${selected.reference}|${selected.spectrum_target}|${refineState.targetStart}-${refineState.targetEnd}`;
+      const peakKey = `${catalogGeneration}|${selected.reference}|${selected.spectrum_target}|${refineState.targetStart}-${refineState.targetEnd}`;
       refinedPeaks.set(peakKey, exactBin);
       clearTimeout(refineState.timer);
       const next = { ...selected, bin: exactBin };
@@ -772,7 +916,10 @@ function accept(value) {
   if (scienceFresh) lastScience = now - (value.science_age_ms ?? 0);
   if (fastFresh) lastFast = now - (value.fast_age_ms ?? 0);
   frame = { ...value, science: scienceFresh ? s : null, fast: fastFresh ? f : null };
-  const key = identity + JSON.stringify(selected) + `|${s?.data_source || 'raw'}|${s?.template_id || ''}`;
+  latestByView.set(tab, {frame, lastScience, lastFast});
+  const productIdentity = [catalogGeneration, selected.reference, selected.targets, selected.spectrum_target,
+    selected.from, selected.to, s?.data_source || 'raw', s?.template_id || '', s?.duration_ms].join('|');
+  const key = productIdentity + '|' + selected.bin;
 
   if (scienceFresh && s.sequence !== scienceSequence) {
     if (tab === 'science' && scienceSequence && $('profile').value === 'high' && BigInt(s.sequence) > BigInt(scienceSequence) + 1n) {
@@ -791,7 +938,7 @@ function accept(value) {
         const amp = Math.hypot(re, im);
         if (finite(ph) && finite(amp)) {
           const modeNow = liveGeometry?.receiver ? normalizeObservationMode(liveGeometry.receiver) : 'tracking';
-          const fKey = `${identity}|live|${refIdx}-${tgtIdx}|${s.focus_bin}|${modeNow}|${liveGeometry?.receiver?.revision_id ?? ''}|${sourceModelKey}|${s.data_source || 'raw'}|${s.template_id || ''}`;
+          const fKey = fringeIdentity(refIdx, tgtIdx, s.focus_bin, modeNow, liveGeometry?.receiver?.revision_id, s);
           if (fKey !== fringeKey) {
             fringeSamples = [];
             fringeKey = fKey;
@@ -825,16 +972,21 @@ function accept(value) {
       }
     }
     if (tab === 'science') {
-      histories.science.push({ ...s, matrix: s.matrix.filter(p => targetIds().some(t => matching(p, selected.reference, t))), bins: undefined, traces: undefined, auto_db: undefined }, key);
+      const targets = new Set(targetIds());
+      const cells = s.matrix.filter(p => (p.i === selected.reference && targets.has(p.j)) ||
+        (p.j === selected.reference && targets.has(p.i)));
+      histories.science.push({ start_sample0: s.start_sample0, end_sample0: s.end_sample0,
+        model_key: s.model_key, contexts: s.contexts, matrix: cells }, key);
       const trace = s.traces?.find(t => t.target === selected.spectrum_target);
+      if (choices.science === 'waterfall' && !trace) checkFallAxis('science', [], productIdentity);
       if (trace && choices.science === 'waterfall') {
-        waterfallBins.science = s.bins || [];
+        checkFallAxis('science', s.bins || [], productIdentity);
         falls.amplitudeWaterfall.push(s.sequence, trace.real.map((x, k) => {
           if (!finite(x) || !finite(trace.imag[k])) return null;
           const amp = Math.hypot(x, trace.imag[k]);
           return fallDb ? (amp > 0 ? 10 * Math.log10(amp) : null) : amp;
-        }));
-        falls.phaseWaterfall.push(s.sequence, trace.real.map((x, k) => phase(x, trace.imag[k])));
+        }), s);
+        falls.phaseWaterfall.push(s.sequence, trace.real.map((x, k) => phase(x, trace.imag[k])), s);
       }
     }
   }
@@ -842,9 +994,10 @@ function accept(value) {
     fastSequence = f.sequence;
     meters.fast++;
     histories.fast.push({ start_sample0: f.start_sample0, end_sample0: f.end_sample0, phases: f.phases }, key);
-    if (choices.fengine === 'fastWaterfall') {
-      waterfallBins.fast = f.bins || [];
-      falls.fastWaterfall.push(f.sequence, f.power?.find(p => p.input === selected.reference)?.db || []);
+    if (tab === 'fengine' && choices.fengine === 'fastWaterfall') {
+      const power = f.power?.find(p => p.input === selected.reference)?.db;
+      checkFallAxis('fast', power ? f.bins || [] : [], catalogGeneration + '|' + selected.reference);
+      if (power) falls.fastWaterfall.push(f.sequence, power, f);
     }
   }
   const profile = value.profile || $('profile').value;
@@ -855,13 +1008,13 @@ function accept(value) {
     notice(`${obsHz} Hz 状态与矩阵驱动 · 3D、UVW 与条纹预测对比实时计算`);
   } else {
     connection('实时显示');
-    notice(s?.calibration_preview ? `bgcal 候选扣除 · 人工查看 · ${s.calibration_state}` : value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : s?.data_source === 'bgcal' ? 'bgcal 校正输出 · 同窗复均值' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
+    notice(tab === 'fengine' && choices.fengine === 'autos' ? 'X 科学积分 · 输入自功率' : s?.calibration_preview ? '人工查看 · 候选模板未应用' : value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : s?.data_source === 'bgcal' ? 'bgcal 校正输出 · 同窗复均值' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
   }
   dirty = true;
 }
 
 function compactBoards(boards) {
-  const key = JSON.stringify(boards) + (boards?.length ? Math.floor(Date.now() / 1000) : '');
+  const key = boards?.length ? Math.floor(Date.now() / 1000) : $('profile').value;
   if (key === boardsKey) return;
   boardsKey = key;
   const items = (boards || []).map(board => {
@@ -869,7 +1022,7 @@ function compactBoards(boards) {
     const age = cache.watchdog_updated_at_unix_ms ? Math.max(0, Date.now() - Number(cache.watchdog_updated_at_unix_ms)) / 1000 : null;
     const row = document.createElement('div');
     row.className = 'board';
-    row.title = '点击查看板卡缓存 JSON 详情';
+    row.title = '查看板卡缓存明细';
     row.onclick = () => { $('boardDetails').open = true; readDetails(); };
     const label = row.appendChild(document.createElement('b'));
     label.textContent = 'B' + board.board_id;
@@ -889,6 +1042,24 @@ function compactBoards(boards) {
   $('boards').replaceChildren(...items);
 }
 
+function counters(id, rows) {
+  const box = $(id);
+  if (box.childElementCount !== rows.length * 2) {
+    box.replaceChildren();
+    for (const [label] of rows) {
+      const name = document.createElement('span');
+      name.textContent = label;
+      box.append(name, document.createElement('b'));
+    }
+  }
+  rows.forEach(([, value, alarm], i) => {
+    const field = box.children[2*i+1];
+    const text = String(value ?? '—');
+    if (field.textContent !== text) field.textContent = text;
+    field.classList.toggle('bad', !!alarm && Number(value) > 0);
+  });
+}
+
 function health(value) {
   const prior = status?.observation_id;
   status = value.backend;
@@ -897,13 +1068,15 @@ function health(value) {
   if (status?.observation_geometry) mergeObservationGeometry(status.observation_geometry);
   const state = status?.state || '—';
   const labels = { MATCHED: '模型匹配', WAITING: '待首包', STALE: '数据过期', INVALID: '补偿标志异常', FAULT: '接收故障', IDLE: '未接收' };
-  const modelRows = Object.entries(status?.model_status || {}).map(([board, model]) => {
-    const row = document.createElement('div');
-    const actual = model.actual;
-    row.textContent = `板 ${board} · ${labels[model.state] || '未确认'} · X 已批至 ${model.approved?.receiver?.valid_until_sample0 ?? '—'} · F 已加载至 ${model.loaded?.valid_until_sample0 ?? '—'} · 实收段 ${actual?.segment_id ?? '—'} / 修订 ${actual?.revision_id ?? '—'} · flags ${actual?.correction_flags ?? '—'} · ${model.age_ms ?? '—'} ms`;
-    return row;
-  });
-  $('modelStatus').replaceChildren(...(modelRows.length ? modelRows : ['未接收']));
+  const models = {};
+  for (const [board, model] of Object.entries(status?.model_status || {})) {
+    models['板卡 ' + board + ' · ' + (labels[model.state] || model.state)] = {
+      'X 已批至': model.approved?.receiver?.valid_until_sample0, 'F 已加载至': model.loaded?.valid_until_sample0,
+      segment_id: model.actual?.segment_id, revision_id: model.actual?.revision_id,
+      correction_flags: model.actual?.correction_flags, age_ms: model.age_ms
+    };
+  }
+  diagnostics($('modelStatus'), models);
   if (prior && catalog?.observation_id === prior && status?.observation_id && status.observation_id !== prior) {
     catalog = null;
     liveGeometry = status?.observation_geometry || null;
@@ -915,16 +1088,19 @@ function health(value) {
     if (tab === 'observation') refreshObservationDetails();
   }
   put('state', state);
+  $('state').classList.toggle('healthy', state === 'RECEIVING' && !!status.valid_data);
   put('receiveState', state === 'RECEIVING' ? '接收中' : state);
   renderRecordingStatus();
   put('blocks', status?.owned_blocks?.join(', ') || (finite(status?.block_count) ? status.block_count + ' 频块' : '—'));
   const counts = receiveCounters(status);
   put('kernel', counts.kernel ?? '—');
   put('ring', counts.ring ?? '—');
-  put('receiveLoss', `收包 ${counts.received ?? '—'} · 内核 ${counts.kernel ?? '—'} · 用户环 ${counts.ring ?? '—'}`);
+  for (const key of ['kernel', 'ring']) $(key).classList.toggle('bad', Number(counts[key]) > 0);
+  $('receiveState').classList.toggle('healthy', state === 'RECEIVING' && !!status.valid_data);
+  counters('receiveLoss', [['接收包数', counts.received], ['内核丢弃', counts.kernel, true], ['用户环丢弃', counts.ring, true]]);
   put('integrity', `重复 / 迟到 ${counts.duplicates ?? '—'} · 隔离 ${counts.quarantined ?? '—'} · 预声明预滚动 ${counts.preroll ?? '—'}`);
   const display = status?.display;
-  put('displayLoss', `产品丢弃 ${display?.dropped_products ?? '—'} · 预览包丢弃 ${display?.dropped_packets ?? '—'}`);
+  counters('displayLoss', [['产品丢弃', display?.dropped_products, true], ['预览包丢弃', display?.dropped_packets, true]]);
   put('drops', `浏览器合并 ${localCoalesced} · 传输失败 ${value.transport_failures ?? 0}`);
   if (!status?.valid_data || state !== 'RECEIVING') {
     if (!paused && !invalidated) { clearData(); invalidated = true; }
@@ -937,7 +1113,14 @@ function health(value) {
     connection(liveGeometry?.array ? '实时观测几何' : '状态已连接');
     notice(liveGeometry?.array ? '1 Hz 状态驱动 · 3D 与 UVW 实时计算' : '后端未上报几何 · 可使用演练预览');
   }
-  if (tab === 'fengine') compactBoards(value.boards);
+  if (tab === 'fengine') {
+    compactBoards(value.boards);
+    if ($('boardDetails').open) {
+      if (value.boards?.length) diagnostics($('boardDetailsData'), value.boards);
+      else void readDetails();
+    }
+  }
+  if (tab === 'overview' && ($('nodeDetails').open || $('networkDetails').open)) void readDetails();
   if (tab === 'observation') dirty = true;
 }
 
@@ -976,20 +1159,26 @@ async function refreshObservationDetails() {
   dirty = true;
 }
 
+let readingDetails = false;
 async function readDetails() {
+  if (readingDetails || document.hidden) return;
+  readingDetails = true;
   try {
     const response = await fetch('/api/monitor/v1/status', { cache: 'no-store' });
-    if (!response.ok) return;
+    if (!response.ok) throw Error();
     const value = await response.json();
-    if ($('boardDetails').open) put('boardDetailsData', JSON.stringify(value.boards, null, 2));
+    if (value.backend?.observation_id && status?.observation_id && value.backend.observation_id !== status.observation_id) return;
+    if ($('boardDetails').open) diagnostics($('boardDetailsData'), value.boards);
     if (tab !== 'overview') return;
     if (value.backend?.inputs?.length) populateInputs(value.backend.inputs);
     if (value.backend?.owned_blocks?.length) put('blocks', value.backend.owned_blocks.join(', '));
-    if ($('nodeDetails').open) put('details', JSON.stringify(value, null, 2));
-    if ($('networkDetails').open) put('networkSummary', Object.entries(value.network || {}).map(([name, n]) =>
-      `${name} · 收包 ${n.rx_packets ?? '—'} · 字节 ${n.rx_bytes ?? '—'} · 丢弃 ${n.rx_dropped ?? '—'} · 错误 ${n.rx_errors ?? '—'} · 漏收 ${n.rx_missed_errors ?? '—'}`
-    ).join('；') || 'OS 网口累计尚不可用');
-  } catch { notice('诊断详情暂不可用', true); }
+    if ($('nodeDetails').open) diagnostics($('details'), value);
+    if ($('networkDetails').open) diagnostics($('networkSummary'), value.network, '暂无网口统计');
+  } catch {
+    for (const id of ['boardDetailsData', 'details', 'networkSummary']) diagnostics($(id), null, '诊断详情暂不可用');
+    notice('诊断详情暂不可用', true);
+  }
+  finally { readingDetails = false; }
 }
 
 const workerCode = 'onmessage=e=>{try{postMessage({value:JSON.parse(new TextDecoder().decode(e.data))})}catch{postMessage({error:true})}}';
@@ -1069,10 +1258,12 @@ function readout(science) {
   put('count', cell ? `${cell.count} / ${science.expected_spectra ?? '—'}` : '—');
   put('flags', science.data_source === 'bgcal' && !cell?.mean ? cell?.quality || '本基线未覆盖' : cell?.flags ?? '—');
   if (science.data_source === 'bgcal') {
-    put('scienceSourceStatus', `bgcal · ${science.calibration_preview ? `候选扣除 / 人工查看 · ${science.calibration_state} · ` : ''}${science.template_id || '无模板'} · ${cell?.mean ? cell.quality === 'AUTO_POWER' ? '自功率（未扣除）' : science.calibration_preview ? '候选信号' : '已校正' : '本基线未覆盖'}`);
+    $('sourceField').title = science.template_id || '无模板';
+    put('scienceSourceStatus', `bgcal · ${science.calibration_preview ? `候选扣除 / 人工查看 · ${science.calibration_state} · ` : ''}${cell?.mean ? cell.quality === 'AUTO_POWER' ? '自功率（未扣除）' : science.calibration_preview ? '候选信号' : '已校正' : '本基线未覆盖'}`);
   } else if (tab === 'science') put('scienceSourceStatus', 'X 原始输出');
   put('window', `[${science.start_sample0}, ${science.end_sample0})${dataUTC(science.end_sample0, catalog) ? ' · UTC ' + dataUTC(science.end_sample0, catalog) : ''}`);
   put('integration', `${science.duration_ms?.toFixed(6) ?? '—'} ms · ${science.integration_spectra ?? science.expected_spectra ?? '—'} 谱`);
+  put('integrationTime', finite(science.duration_ms) ? ' · 积分 ' + Number(science.duration_ms.toFixed(6)) + ' ms' : '');
   put('legend', `目标 ${selected.spectrum_target} − 参考 ${selected.reference}`);
   put('readoutPair', `${selected.spectrum_target} − ${selected.reference}`);
 
@@ -1139,7 +1330,9 @@ function matrixPaint(science) {
   updateMatrixLockVisuals();
 
   const marksWrap = $('matrixTargets');
-  if (marksWrap) {
+  const marksKey = [selected.reference, selected.targets, selected.spectrum_target, n].join('|');
+  if (marksWrap && marksWrap.dataset.key !== marksKey) {
+    marksWrap.dataset.key = marksKey;
     const others = targetIds().filter(t => t !== selected.spectrum_target && t < n);
     marksWrap.replaceChildren(...others.map(t => {
       const m = document.createElement('span');
@@ -1173,7 +1366,13 @@ function series(bins, transform, index, input = selected.reference, label = null
 function updateSeriesLegend(containerId, items, hiddenSet, keyName) {
   const wrap = $(containerId);
   if (!wrap) return;
+  const key = keyName + '|' + items.map(s => s.key + ':' + s.label).join('|');
+  if (wrap.dataset.key === key) return;
+  wrap.dataset.key = key;
   if (!items.length) { wrap.replaceChildren(); return; }
+  if (items.every(item => hiddenSet.has(item.key))) hiddenSet.delete(items[0].key);
+  // The event handlers only need the names, never the complete point arrays.
+  items = items.map(({ key, label, color }) => ({ key, label, color }));
   wrap.replaceChildren(...items.map(item => {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1186,6 +1385,7 @@ function updateSeriesLegend(containerId, items, hiddenSet, keyName) {
     btn.onclick = () => {
       if (hiddenSet.has(item.key)) hiddenSet.delete(item.key);
       else if (items.filter(x => !hiddenSet.has(x.key)).length > 1) hiddenSet.add(item.key);
+      btn.classList.toggle('hidden-series', hiddenSet.has(item.key));
       dirty = true;
     };
     btn.onpointerenter = () => { highlightSeries[keyName] = item.key; dirty = true; };
@@ -1194,23 +1394,21 @@ function updateSeriesLegend(containerId, items, hiddenSet, keyName) {
   }));
 }
 
+let groupCache;
 function scienceBinGrouping(science) {
-  if (science?.data_source === 'bgcal') return { baseWidth: 1, totalWidth: 1, rawCount: science.bins?.length || 0 };
-  if (!catalog?.raw_bins?.length) return { baseWidth: 1, totalWidth: 1, rawCount: 0 };
-  const from = selected.from ?? -Infinity;
-  const to = selected.to ?? Infinity;
-  let rawCount = 0;
-  for (const b of catalog.raw_bins) {
-    if (b >= from && b <= to) rawCount++;
+  if (science?.data_source === 'bgcal' || !catalog?.raw_bins?.length) {
+    return { baseWidth: 1, rawCount: science?.bins?.length || 0 };
   }
-  const baseWidth = Math.max(1, Math.ceil(rawCount / 512));
-  const totalWidth = baseWidth * (science?.transport_stride || 1);
-  return { baseWidth, totalWidth, rawCount };
+  const key = [catalogGeneration, selected.from, selected.to].join('|');
+  if (key !== groupCache?.key) {
+    groupCache = { key, ...spectrumGroups(catalog.raw_bins, selected.from, selected.to) };
+  }
+  return groupCache;
 }
 
 function spectrum(science) {
   const traces = science.traces || [], bins = science.bins || [];
-  const { baseWidth, totalWidth, rawCount } = scienceBinGrouping(science);
+  const { baseWidth, rawCount, groups } = scienceBinGrouping(science);
   const badge = $('downsampleBadge');
   if (badge) {
     badge.hidden = false;
@@ -1231,6 +1429,7 @@ function spectrum(science) {
       badge.textContent = `1× 源分辨率`;
       badge.title = `当前全部 ${rawCount} 个原始 bin 均以 1× 源分辨率显示`;
     }
+    if (science.transport_stride > 1) badge.textContent += ' · 传输抽样 ×' + science.transport_stride;
   }
 
   const amp = traces.map((trace, tIdx) => {
@@ -1238,7 +1437,7 @@ function spectrum(science) {
     if (tIdx === 0) {
       const binToIndex = new Map(bins.map((b, idx) => [b, idx]));
       for (const p of s.points) {
-        const bounds = binGroupBounds(p.bin, totalWidth, ownedBins);
+        const bounds = groups?.get(p.bin) || { start: p.bin, end: p.bin };
         p.binStart = bounds.start;
         p.binEnd = bounds.end;
         const k = binToIndex.get(p.bin);
@@ -1248,6 +1447,10 @@ function spectrum(science) {
     return s;
   });
   const angle = traces.map(trace => series(bins, k => phaseValue(phase(trace.real[k], trace.imag[k])), trace.target));
+  if (amp.length === 1) {
+    amp[0].color = '#48ddc8';
+    angle[0].color = '#8da9ff';
+  }
   renderedSpectrum = amp[0]?.points || [];
   renderedSeries.spectrumAmp = amp;
   renderedSeries.spectrumPhase = angle;
@@ -1265,11 +1468,11 @@ function spectrum(science) {
 
   const rawPeak = findPeak(renderedSpectrum);
   let peakPoint = rawPeak;
-  if (rawPeak && totalWidth > 1) {
+  if (rawPeak && baseWidth > 1) {
     const peakBucketPt = renderedSpectrum.find(p => p.bin === rawPeak.bin);
     const bStart = peakBucketPt?.binStart ?? rawPeak.bin;
     const bEnd = peakBucketPt?.binEnd ?? rawPeak.bin;
-    const peakKey = `${identity}|${selected.reference}|${selected.spectrum_target}|${bStart}-${bEnd}`;
+    const peakKey = `${catalogGeneration}|${selected.reference}|${selected.spectrum_target}|${bStart}-${bEnd}`;
 
     // Single-bin confirmation directly from science.matrix when focus_bin is inside the peak bucket
     if (selected.bin >= bStart && selected.bin <= bEnd) {
@@ -1335,15 +1538,21 @@ function spectrum(science) {
   const inspectBin = cursorBin ?? selected.bin;
   const point = renderedSpectrum.find(p => p.bin === inspectBin || (p.binStart !== undefined && inspectBin >= p.binStart && inspectBin <= p.binEnd));
   const phasePoint = angle[0]?.points.find(p => p.bin === (point?.bin ?? inspectBin));
-  const binLabel = point && point.binStart !== undefined && point.binEnd !== point.binStart && !(inspectBin >= point.binStart && inspectBin <= point.binEnd)
-    ? `bin ${point.binStart}–${point.binEnd}`
+  const binLabel = point && point.binStart !== undefined && point.binEnd !== point.binStart
+    ? `合并 bin ${point.binStart}–${point.binEnd}`
     : `bin ${inspectBin}`;
   put('cursor', point ? `${binLabel} · ${point.y?.toPrecision(4) ?? '—'} ${amplitudeUnit()} · ${phasePoint?.y?.toFixed(3) ?? '—'} ${phaseUnit()}` : '—');
 }
 
 function sciencePlot(science) {
-  readout(science);
-  matrixPaint(science);
+  const key = [$('matrixMode').value, $('phaseUnit').value, $('coherenceUnit').value,
+    $('frequencyUnit').value, $('phasorPanel').open, matrixLockedRef, $('matrix').clientWidth].join('|');
+  if (sciencePlot.previous !== science || sciencePlot.key !== key) {
+    readout(science);
+    matrixPaint(science);
+    sciencePlot.previous = science;
+    sciencePlot.key = key;
+  }
   switch (choices.science) {
     case 'spectrum':
       spectrum(science);
@@ -1392,17 +1601,23 @@ function sciencePlot(science) {
       const id = isPhase ? 'phaseWaterfall' : 'amplitudeWaterfall';
       const wf = falls[id];
       wf.draw();
+      updateFallInfo('fall', wf);
+      fallTooltip('science');
       const [lo, hi] = wf.effectiveLevels();
       put('fallScaleMin', isPhase ? phaseText(-180) : (wf.width ? formatCompact(lo, 3) + (fallDb ? ' dB' : '') : '—'));
       put('fallScaleMax', isPhase ? phaseText(180) : (wf.width ? formatCompact(hi, 3) + (fallDb ? ' dB' : '') : '—'));
       syncColorbar('fallColorbar', isPhase ? '' : $('fallColormap').value);
-      const bins = waterfallBins.science.length ? waterfallBins.science : (science.bins || []);
+      const bins = waterfallBins.science;
+      const group = scienceBinGrouping(science).groups;
       drawWaterfallOverlay($('scienceFallOverlay'), {
         bins,
         formatX: b => formatXTick(freqValue(b), b),
         xUnit: freqUnit(),
-        focusIndex: bins.indexOf(selected.bin),
-        hoverNorm: waterfallHover.science
+        focusIndex: bins.findIndex(b => {
+          const bounds = group?.get(b);
+          return b === selected.bin || (bounds && selected.bin >= bounds.start && selected.bin <= bounds.end);
+        }),
+        waterfall: wf, hoverNorm: waterfallHover.science
       });
       break;
     }
@@ -1437,12 +1652,17 @@ function table(fast, science) {
   }
 }
 
+let lastContextPaint = 0;
 function fPlot(science, fast) {
   if (fast) {
-    put('fastWindow', `bin ${fast.focus_bin} · sample0 [${fast.start_sample0}, ${fast.end_sample0})`);
+    put('fastFocus', (frequency(fast.focus_bin, catalog, fast.reference) / 1e6).toFixed(5) + ' MHz · bin ' + fast.focus_bin);
+    put('fastWindow', `sample0 [${fast.start_sample0}, ${fast.end_sample0})`);
     const count = fast.phases?.find(p => p.target === selected.spectrum_target)?.count;
     put('fastPhaseInfo', `共同有效谱 ${count ?? '—'} / ${fast.window_spectra ?? '—'} · 目标 − 参考`);
-    if ($('models').open) put('fastContexts', fast.contexts ? JSON.stringify(fast.contexts, null, 2) : '等待模型详情 · 低带宽档仅送聚焦数据');
+    if ($('models').open && (!lastContextPaint || performance.now() - lastContextPaint >= 950)) {
+      diagnostics($('fastContexts'), fast.contexts, '等待模型详情 · 低带宽档仅送聚焦数据');
+      lastContextPaint = fast.contexts ? performance.now() : 0;
+    }
   }
   const chart = choices.fengine;
   const legendBar = $('fLegendBar');
@@ -1486,16 +1706,18 @@ function fPlot(science, fast) {
     }
     case 'fastWaterfall': {
       falls.fastWaterfall.draw();
+      updateFallInfo('fastFall', falls.fastWaterfall);
+      fallTooltip('fast');
       const [lo, hi] = falls.fastWaterfall.effectiveLevels();
       put('fastFallScaleMin', falls.fastWaterfall.width ? formatCompact(lo, 3) + ' dB' : '—');
       put('fastFallScaleMax', falls.fastWaterfall.width ? formatCompact(hi, 3) + ' dB' : '—');
-      const bins = waterfallBins.fast.length ? waterfallBins.fast : (fast?.bins || []);
+      const bins = waterfallBins.fast;
       drawWaterfallOverlay($('fastFallOverlay'), {
         bins,
         formatX: b => formatXTick(freqValue(b), b),
         xUnit: freqUnit(),
         focusIndex: bins.indexOf(selected.bin),
-        hoverNorm: waterfallHover.fast
+        waterfall: falls.fastWaterfall, hoverNorm: waterfallHover.fast
       });
       break;
     }
@@ -1555,10 +1777,11 @@ function fPlot(science, fast) {
     }
   }
 
-  // Always update fastPhasor dataset.arrows regardless of <details> open state
-  phasor($('fastPhasor'), fast?.phases || []);
+  if ($('fastPhasor').offsetParent) phasor($('fastPhasor'), fast?.phases || []);
   table(fast, science);
 
+  if (fPlot.coverageProduct === science && coverageKey) return;
+  fPlot.coverageProduct = science;
   const coverage = science?.board_coverage || [], key = JSON.stringify([coverage, science?.expected_spectra]);
   if (key !== coverageKey) {
     coverageKey = key;
@@ -1889,7 +2112,7 @@ function observationPlot() {
     put('fringeResidualBadge', 'ΔΦ —');
   } else if (fringeCanvas) {
     const fBin = frame?.science?.focus_bin ?? selected.bin ?? 3840;
-    const fKeyNow = `${identity}|${obsPreviewMode ? 'prev' : 'live'}|${refInputIdx}-${targetInputIdx}|${fBin}|${ctxInfo.mode}|${ctxInfo.receiverRevision ?? ''}|${sourceModelKey}`;
+    const fKeyNow = fringeIdentity(refInputIdx, targetInputIdx, fBin, ctxInfo.mode, ctxInfo.receiverRevision, frame?.science);
     if (fKeyNow !== fringeKey) {
       fringeSamples = [];
       fringeKey = fKeyNow;
@@ -2003,7 +2226,8 @@ function draw() {
     matrix.draw([[null]], 'phase');
     $('matrix')._matrixState = null;
     $('matrixSelection').hidden = true;
-    if ($('matrixTargets')) $('matrixTargets').replaceChildren();
+    $('matrixTargets').replaceChildren();
+    delete $('matrixTargets').dataset.key;
   }
   for (const id of ['amplitude', 'spectrumPhase', 'trend', 'autos', 'fastSpectrum', 'fastTrend']) {
     if ($(id).offsetParent) line($(id), []);
@@ -2011,11 +2235,13 @@ function draw() {
   return false;
 }
 
-let lastPaint = 0;
+let nextPaint = 0, nextAge = 0;
+const charts = document.querySelectorAll('.chart');
 function animate(now) {
   requestAnimationFrame(animate);
-  if (document.hidden || now - lastPaint < 1000 / 30) return;
-  lastPaint = now;
+  if (document.hidden || now + 0.5 < nextPaint) return;
+  const period = 1000 / 30;
+  nextPaint = now - nextPaint >= period ? now + period : nextPaint + period;
   if (tab === 'observation' && obsPlaying && !paused) {
     if (!obsLastPlayTick || now - obsLastPlayTick >= 120) {
       obsLastPlayTick = now;
@@ -2027,24 +2253,29 @@ function animate(now) {
       dirty = true;
     }
   }
-  const statusOnlyTab = tab === 'overview' || tab === 'observation';
-  const age = statusOnlyTab ? now - lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? now - lastFast : now - lastScience;
-  const hasAge = statusOnlyTab ? lastStatus : tab === 'fengine' && choices.fengine !== 'autos' ? lastFast : lastScience;
-  const stale = Boolean(hasAge && age > (statusOnlyTab ? 2500 : tab === 'fengine' && choices.fengine !== 'autos' ? 1700 : scienceBudget()));
-  const disconnected = !socket || socket.readyState !== WebSocket.OPEN;
-  document.querySelectorAll('.chart').forEach(chart => chart.classList.toggle('stale', stale || disconnected || pendingSelection));
-  if (stale && !paused && !disconnected && !invalidated && !pendingSelection && !statusOnlyTab) {
-    connection('数据滞后', true);
-    notice('数据滞后 · 保留最后一帧', true);
+  if (dirty || now >= nextAge) {
+    nextAge = now + 100;
+    const statusOnly = tab === 'overview' || tab === 'observation';
+    const fast = tab === 'fengine' && choices.fengine !== 'autos';
+    const stamp = statusOnly ? lastStatus : fast ? lastFast : lastScience;
+    const age = Math.max(0, now - stamp);
+    const stale = Boolean(stamp && age > (statusOnly ? 2500 : fast ? 1700 : scienceBudget()));
+    const disconnected = !socket || socket.readyState !== WebSocket.OPEN;
+    charts.forEach(chart => chart.classList.toggle('stale', !paused && (stale || disconnected || pendingSelection)));
+    if (stale && !paused && !disconnected && !invalidated && !pendingSelection && !statusOnly) {
+      connection('数据滞后', true);
+      notice('数据滞后 · 保留最后一帧', true);
+    }
+    put('ageLabel', statusOnly ? '状态年龄' : '数据年龄');
+    put('age', paused && !statusOnly ? '已冻结' : stamp ? (age < 1000 ? Math.round(age) + ' ms' : (age / 1000).toFixed(1) + ' s') : '—');
   }
-  put('ageLabel', statusOnlyTab ? '状态年龄' : '数据年龄');
-  put('age', paused && !statusOnlyTab ? '已冻结' : hasAge ? (age < 1000 ? Math.round(Math.max(0, age)) + ' ms' : (age / 1000).toFixed(1) + ' s') : '—');
   if (dirty) { if (draw()) meters.render++; dirty = false; }
   if (now - meters.at >= 1000) {
     const seconds = (now - meters.at) / 1000;
-    for (const [id, key] of [['productHz', 'science'], ['fastHz', 'fast'], ['fps', 'render']]) {
+    for (const [id, key] of [['productHz', 'science'], ['fastHz', choices.fengine === 'autos' ? 'science' : 'fast'], ['fps', 'render']]) {
       put(id, (meters[key] / seconds).toFixed(1) + (id === 'fps' ? ' / 30 Hz' : ' Hz'));
     }
+    put('activeCadence', '绘图 ' + (meters.render / seconds).toFixed(1) + ' Hz');
     const kibPerSec = meters.bytes / seconds / 1024;
     put('bandwidth', kibPerSec.toFixed(1) + ' KiB/s');
     bwHistory.push(kibPerSec);
@@ -2123,18 +2354,68 @@ function choose() {
   } else if (autoZoomRange) {
     bounds = { ...autoZoomRange };
   }
+  const old = selected;
   const ids = targets.map(Number), candidate = Number($('spectrumTarget').value);
   selected = { reference: Number($('reference').value), targets: ids.join(','), bin: Number($('bin').value), spectrum_target: ids.includes(candidate) ? candidate : ids[0], ...bounds };
   populateTargets(ids, selected.spectrum_target);
   if ($('obsRefSelect')) $('obsRefSelect').value = String(selected.reference);
   if ($('obsTargetSelect')) $('obsTargetSelect').value = String(selected.spectrum_target);
   renderTargetChips();
-  if (!paused) clearData();
+  if (!paused) clearData(['reference','targets','spectrum_target','from','to'].every(k => old[k] === selected[k]));
   updateFrequency();
   updateSubscription(!paused);
 }
 
+function locateMatch() {
+  const text = $('locateValue').value.trim();
+  const value = Number(text);
+  const mhz = $('locateUnit').value === 'mhz';
+  let match = null;
+  if (text && finite(value) && catalog) {
+    if (mhz) {
+      let distance = Infinity;
+      for (const bin of catalog.raw_bins) {
+        const delta = Math.abs(frequency(bin, catalog, selected.reference) - value * 1e6);
+        if (delta < distance) { match = bin; distance = delta; }
+      }
+      if (distance > catalog.sample_rate_hz / 8192 + 0.001) match = null;
+    } else if (ownedBins.has(value)) match = value;
+  }
+  const usable = match !== null && !paused;
+  $('locateGo').disabled = !usable;
+  put('locateMatch', usable ? 'bin ' + match + ' · ' +
+    (frequency(match, catalog, selected.reference) / 1e6).toFixed(5) + ' MHz' : '请输入本节点覆盖的频点');
+  return usable ? match : null;
+}
+
+$('locate').onclick = () => {
+  if (!catalog || paused) return;
+  $('locateUnit').value = 'bin';
+  $('locateValue').value = selected.bin;
+  locateMatch();
+  $('locateDialog').showModal();
+  $('locateValue').select();
+};
+$('locateValue').oninput = locateMatch;
+$('locateUnit').onchange = () => {
+  $('locateValue').value = $('locateUnit').value === 'bin' ? selected.bin :
+    (frequency(selected.bin, catalog, selected.reference) / 1e6).toFixed(5);
+  locateMatch();
+  $('locateValue').select();
+};
+$('locateCancel').onclick = () => $('locateDialog').close();
+$('locateForm').onsubmit = e => {
+  e.preventDefault();
+  const match = locateMatch();
+  if (match === null) return;
+  $('locateDialog').close();
+  $('bin').value = String(match);
+  choose();
+};
 $('apply').onclick = choose;
+for (const id of ['targets', 'range']) $(id).onkeydown = e => {
+  if (e.key === 'Enter') { e.preventDefault(); choose(); }
+};
 for (const id of ['reference', 'spectrumTarget', 'bin']) $(id).onchange = choose;
 $('targets').onchange = () => {
   const values = $('targets').value.split(',').map(t => t.trim()).filter(Boolean);
@@ -2169,7 +2450,7 @@ function startBinRefine(binStart, binEnd, fallbackBin) {
     choose();
     return;
   }
-  const peakKey = `${identity}|${selected.reference}|${selected.spectrum_target}|${binStart}-${binEnd}`;
+  const peakKey = `${catalogGeneration}|${selected.reference}|${selected.spectrum_target}|${binStart}-${binEnd}`;
   const cached = refinedPeaks.get(peakKey);
   if (cached !== undefined && ownedBins.has(cached)) {
     $('bin').value = String(cached);
@@ -2222,8 +2503,8 @@ function jumpToPeak() {
   }
   if ((tab === 'science' && choices.science === 'spectrum') || (tab === 'fengine' && choices.fengine === 'autos')) {
     const pt = pts.find(p => p.bin === peak.bin);
-    const { totalWidth } = scienceBinGrouping(frame?.science);
-    const bounds = pt?.binStart !== undefined ? { start: pt.binStart, end: pt.binEnd } : binGroupBounds(peak.bin, totalWidth, ownedBins);
+    const { groups } = scienceBinGrouping(frame?.science);
+    const bounds = pt?.binStart !== undefined ? { start: pt.binStart, end: pt.binEnd } : groups?.get(peak.bin) || { start: peak.bin, end: peak.bin };
     if (bounds.end > bounds.start) {
       startBinRefine(bounds.start, bounds.end, peak.bin);
       return;
@@ -2289,18 +2570,52 @@ function togglePause() {
 }
 $('pause').onclick = togglePause;
 
+function setExpanded(area, on) {
+  const button = area.querySelector('.expand');
+  if (!button) return;
+  area.classList.toggle('expanded', on);
+  button.setAttribute('aria-pressed', String(on));
+  button.setAttribute('aria-label', on ? '还原布局' : '展开图表');
+  button.title = on ? '还原布局 (Esc)' : '展开图表 (F)';
+  dirty = true;
+  requestAnimationFrame(drawComparison);
+}
+for (const button of document.querySelectorAll('.expand')) {
+  button.onclick = () => {
+    const area = button.closest('.workspace');
+    setExpanded(area, !area.classList.contains('expanded'));
+  };
+}
+
 function switchTab(nextTab) {
   if (tab === nextTab) return;
   cancelBinRefine();
   tab = nextTab;
+  const saved = latestByView.get(tab);
+  frame = saved?.frame ?? null;
+  lastScience = saved?.lastScience ?? 0;
+  lastFast = saved?.lastFast ?? 0;
+  scienceSequence = frame?.science?.sequence ?? '';
+  fastSequence = frame?.fast?.sequence ?? '';
+  renderTargetChips();
   hideTooltip();
-  for (const area of document.querySelectorAll('.workspace')) area.hidden = area.id !== tab;
+  for (const area of document.querySelectorAll('.workspace')) area.hidden = (area.dataset.workspace || area.id) !== tab;
   for (const other of document.querySelectorAll('[data-tab]')) {
     other.classList.toggle('active', other.dataset.tab === tab);
     other.setAttribute('aria-pressed', String(other.dataset.tab === tab));
   }
+  $('sourceField').hidden = tab !== 'science';
+  if (tab === 'science' && choices.science === 'comparison') drawComparison();
+  if (paused) connection('已冻结视图');
+  $('scienceSourceStatus').hidden = tab !== 'science';
+  $('selection').querySelector('.selection').classList.toggle('fast', tab === 'fengine');
+  $('activeCadence').hidden = !['science', 'fengine'].includes(tab);
   $('selection').hidden = tab === 'overview' || tab === 'observation';
   if (tab === 'overview') {
+    if (socket?.readyState === WebSocket.OPEN && lastStatus) {
+      connection('状态已连接');
+      notice('节点状态每秒更新');
+    }
     readDetails();
     sparkline($('linkSparkline'), bwHistory);
   } else if (tab === 'observation') {
@@ -2325,16 +2640,29 @@ for (const button of document.querySelectorAll('[data-chart]')) {
       sibling.setAttribute('aria-pressed', String(sibling === button));
     }
     if (tab === 'science') {
+      $('backgroundComparison').open = chart === 'comparison';
+      $('exportCsv').hidden = ['comparison', 'waterfall'].includes(chart);
+      put('cursor', '—');
       for (const kind of ['spectrum', 'trend', 'waterfall']) $(kind + 'View').hidden = chart !== kind;
     } else {
+      const isSpectrum = chart === 'fastSpectrum' || chart === 'autos';
+      $('fastReadout').hidden = chart === 'autos';
+      $('fastPhasor').closest('details').hidden = chart === 'autos';
+      $('models').hidden = chart === 'autos';
+      put('fastRateLabel', chart === 'autos' ? 'X 更新' : 'F 更新');
+      $('powerUnit').hidden = !isSpectrum;
+      $('fastPeakHold').hidden = chart !== 'fastSpectrum';
+      $('frequencyUnitF').hidden = chart === 'fastTrend';
+      put('fastCursor', '—');
+      put('fastLegend', chart === 'autos' ? 'X 积分 · 输入自功率' : 'F 输出 SPEC · 8 谱抽样');
       $('fastSpectrum').hidden = chart !== 'fastSpectrum';
       $('fastWaterfallWrap').hidden = chart !== 'fastWaterfall';
       $('fastFallBar').hidden = chart !== 'fastWaterfall';
       $('fastTrend').hidden = chart !== 'fastTrend';
       $('autos').hidden = chart !== 'autos';
     }
-    if (chart === 'waterfall') { falls.amplitudeWaterfall.clear(); falls.phaseWaterfall.clear(); scienceSequence = ''; }
-    if (chart === 'fastWaterfall') { falls.fastWaterfall.clear(); fastSequence = ''; }
+    if (chart === 'waterfall') scienceSequence = '';
+    if (chart === 'fastWaterfall') fastSequence = '';
     cursorBin = null;
     updateZoomButtons();
     dirty = true;
@@ -2358,6 +2686,7 @@ function showTooltip(clientX, clientY, html) {
   tip.style.top = Math.max(8, top) + 'px';
 }
 function hideTooltip() {
+  waterfallHover.fast = waterfallHover.science = null;
   const tip = $('plotTooltip');
   if (tip) tip.hidden = true;
 }
@@ -2743,10 +3072,10 @@ function spectrumTooltipHtml(snapX, bin) {
   const bStart = ampPt?.binStart ?? bin;
   const bEnd = ampPt?.binEnd ?? bin;
   const isMerged = bEnd > bStart;
-  const peakKey = `${identity}|${selected.reference}|${selected.spectrum_target}|${bStart}-${bEnd}`;
+  const peakKey = `${catalogGeneration}|${selected.reference}|${selected.spectrum_target}|${bStart}-${bEnd}`;
   const refined = isMerged ? refinedPeaks.get(peakKey) : undefined;
-  const displayBin = refined ?? (isMerged ? `${bStart}–${bEnd}` : String(bin));
-  const fBin = refined ?? bin;
+  const displayBin = isMerged ? `${bStart}–${bEnd}` : String(bin);
+  const fBin = bin;
   const fMhz = catalog ? (frequency(fBin, catalog, selected.reference) / 1e6).toFixed(4) + ' MHz' : '—';
   const ampStr = finite(ampPt?.y) ? `${ampPt.y.toPrecision(4)} ${amplitudeUnit()}` : '—';
   const phStr = finite(phPt?.y) ? `${phPt.y.toFixed(3)} ${phaseUnit()}` : '—';
@@ -2798,6 +3127,34 @@ attachLineInteraction('autos', {
   onHoverInfo: (snapX, bin, sList) => multiSeriesTooltipHtml(snapX, bin, sList, '', powerUnit(), hiddenSeries.autos)
 });
 
+function updateFallInfo(prefix, wf) {
+  const first = wf.infoAt(0), last = wf.infoAt(1);
+  const span = first?.start != null && last?.end != null ? relativeSeconds(last.end, first.start) : null;
+  const elapsed = finite(span) ? ' · ' + span.toFixed(2) + ' s' : '';
+  put(prefix + 'Span', wf.visible ? '抽样 ' + wf.visible + ' 行' + elapsed : '等待谱数据');
+  const lock = $(prefix + 'Lock');
+  if (lock.disabled === wf.initialized) lock.disabled = !wf.initialized;
+  const locked = String(!!wf.rangeOverride);
+  if (lock.getAttribute('aria-pressed') !== locked) lock.setAttribute('aria-pressed', locked);
+  put(prefix + 'Lock', wf.rangeOverride ? '解锁色阶' : '锁定色阶');
+}
+for (const prefix of ['fall', 'fastFall']) {
+  const wf = prefix === 'fall' ? falls.amplitudeWaterfall : falls.fastWaterfall;
+  $(prefix + 'Lock').onclick = () => {
+    wf.setRangeOverride(wf.rangeOverride ? null : wf.effectiveLevels());
+    dirty = true;
+  };
+  $(prefix + 'Depth').onchange = e => {
+    for (const item of prefix === 'fall' ? [wf, falls.phaseWaterfall] : [wf]) {
+      item.limit = Number(e.target.value);
+      item.changed = true;
+    }
+    dirty = true;
+  };
+  $(prefix + 'Span').title = '每行对应一份收到的产品，按行等距显示。时间跨度按 sample0 计算，跨序不等于丢包。';
+  updateFallInfo(prefix, wf);
+}
+
 // Waterfall interactions (hover readout + click to focus bin)
 function bindWaterfallInteraction(canvasId, kind) {
   const el = $(canvasId);
@@ -2808,15 +3165,7 @@ function bindWaterfallInteraction(canvasId, kind) {
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(0.9999, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    waterfallHover[kind] = { x: nx, y: ny };
-    const idx = Math.min(bins.length - 1, Math.max(0, Math.floor(nx * bins.length)));
-    const bin = bins[idx];
-    const wf = kind === 'fast' ? falls.fastWaterfall : ($('fallMode').value === 'phase' ? falls.phaseWaterfall : falls.amplitudeWaterfall);
-    const val = wf.sampleAt(nx, ny);
-    const unit = kind === 'fast' ? 'dB(SPEC²)' : ($('fallMode').value === 'phase' ? phaseUnit() : (fallDb ? 'dB(SPEC²)' : 'SPEC²'));
-    const valText = finite(val) ? (kind === 'science' && $('fallMode').value === 'phase' ? phaseText(val) : `${formatCompact(val, 4)} ${unit}`) : '缺测 / 空帧';
-    const fMhz = catalog ? (frequency(bin, catalog, selected.reference) / 1e6).toFixed(4) + ' MHz' : '';
-    showTooltip(e.clientX, e.clientY, `<div class="tt-title">bin ${bin}${fMhz ? ' · ' + fMhz : ''}</div><div class="tt-row"><span>瀑布读数</span><b>${valText}</b></div>`);
+    waterfallHover[kind] = { x: nx, y: ny, clientX: e.clientX, clientY: e.clientY };
     dirty = true;
   };
   el.onpointerleave = () => {
@@ -2829,12 +3178,34 @@ function bindWaterfallInteraction(canvasId, kind) {
     if (!bins?.length || paused) return;
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const bin = bins[Math.min(bins.length - 1, Math.max(0, Math.floor(nx * bins.length)))];
+    const bin = bins[Math.floor(nx * bins.length)];
     if (ownedBins.has(bin)) {
       $('bin').value = String(bin);
       choose();
     }
   };
+}
+
+// Resolve the current row on paint, including when the pointer is stationary.
+function fallTooltip(kind) {
+  const e = waterfallHover[kind];
+  const bins = waterfallBins[kind];
+  if (!e || !bins.length) return;
+  const { x: nx, y: ny } = e;
+  const bin = bins[Math.floor(nx * bins.length)];
+  const group = kind === 'science' && scienceBinGrouping(frame?.science).groups?.get(bin);
+  const label = group && group.end > group.start ? '合并 bin ' + group.start + '–' + group.end : 'bin ' + bin;
+  const wf = kind === 'fast' ? falls.fastWaterfall : ($('fallMode').value === 'phase' ? falls.phaseWaterfall : falls.amplitudeWaterfall);
+  const val = wf.sampleAt(nx, ny);
+  const row = wf.infoAt(ny);
+  if (!row) return;
+  const latest = wf.infoAt(1);
+  const when = latest.end != null && row.end != null ? relativeSeconds(row.end, latest.end).toFixed(3) + ' s' : '—';
+  const skipped = row.skipped ? ' · 跨过 ' + row.skipped + ' 个序号' : '';
+  const unit = kind === 'fast' ? 'dB(SPEC²)' : ($('fallMode').value === 'phase' ? phaseUnit() : (fallDb ? 'dB(SPEC²)' : 'SPEC²'));
+  const valText = finite(val) ? (kind === 'science' && $('fallMode').value === 'phase' ? phaseText(val) : `${formatCompact(val, 4)} ${unit}`) : '缺测 / 空帧';
+  const fMhz = catalog ? (frequency(bin, catalog, selected.reference) / 1e6).toFixed(4) + ' MHz' : '';
+  showTooltip(e.clientX, e.clientY, `<div class="tt-title">${label}${fMhz ? ' · ' + fMhz : ''}</div><div class="tt-row"><span>瀑布读数</span><b>${valText}</b></div><div class="tt-row"><span>距最新谱</span><b>${when}</b></div><div>序号 ${row.sequence}${skipped}</div>`);
 }
 bindWaterfallInteraction('amplitudeWaterfall', 'science');
 bindWaterfallInteraction('phaseWaterfall', 'science');
@@ -2929,6 +3300,7 @@ $('matrixMode').onchange = $('unwrap').onchange = () => { zoom.trend = null; upd
 $('fallMode').onchange = () => {
   $('phaseWaterfall').hidden = $('fallMode').value !== 'phase';
   $('amplitudeWaterfall').hidden = !$('phaseWaterfall').hidden;
+  $('fallLock').hidden = $('fallMode').value === 'phase';
   $('fallDb').hidden = $('fallMode').value === 'phase';
   $('fallColormap').hidden = $('fallMode').value === 'phase';
   Object.values(falls).forEach(f => { f.changed = true; });
@@ -2938,7 +3310,13 @@ $('fallMode').onchange = () => {
 // Export PNG & CSV
 $('exportPng').onclick = () => {
   const chart = choices.science;
-  const srcList = chart === 'spectrum' ? [$('amplitude'), $('spectrumPhase')] :
+  if (chart === 'waterfall') {
+    const wf = $('fallMode').value === 'phase' ? falls.phaseWaterfall : falls.amplitudeWaterfall;
+    wf.changed = true;
+    wf.draw();
+  }
+  const srcList = chart === 'comparison' ? [$('backgroundAmplitude'), $('backgroundPhase')] :
+    chart === 'spectrum' ? [$('amplitude'), $('spectrumPhase')] :
     chart === 'trend' ? [$('trend')] :
     [$('fallMode').value === 'phase' ? $('phaseWaterfall') : $('amplitudeWaterfall')];
   const valid = srcList.filter(c => c && c.width > 0 && c.height > 0);
@@ -2998,11 +3376,22 @@ document.querySelectorAll('[data-copy]').forEach(btn => {
     const src = $(btn.dataset.copy);
     if (!src) return;
     try {
-      await navigator.clipboard.writeText(src.textContent);
+      const raw = copyValue(src);
+      if (!raw) return notice('尚无可复制的数据', true);
+      if (navigator.clipboard) await navigator.clipboard.writeText(raw);
+      else {
+        const field = document.createElement('textarea');
+        field.value = raw;
+        document.body.append(field);
+        field.select();
+        const copied = document.execCommand('copy');
+        field.remove();
+        if (!copied) throw Error();
+      }
       const old = btn.textContent;
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = old; }, 1200);
-    } catch {}
+    } catch { notice('浏览器未允许复制', true); }
   };
 });
 
@@ -3018,7 +3407,12 @@ $('helpDialog').onclick = e => { if (e.target === $('helpDialog')) $('helpDialog
 document.addEventListener('keydown', e => {
   if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.key === ' ') { e.preventDefault(); togglePause(); }
+  if ($('locateDialog').open || ($('helpDialog').open && e.key !== '?')) return;
+  const active = document.querySelector('.workspace:not([hidden])');
+  if (e.key === 'Escape' && active.classList.contains('expanded')) setExpanded(active, false);
+  else if (e.key.toLowerCase() === 'g' && !$('selection').hidden) { e.preventDefault(); $('locate').click(); }
+  else if (e.key.toLowerCase() === 'f' && !$('helpDialog').open) active.querySelector('.expand')?.click();
+  else if (e.key === ' ') { e.preventDefault(); togglePause(); }
   else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); jumpToPeak(); }
   else if (e.key === 'r' || e.key === 'R') {
     e.preventDefault();
@@ -3063,12 +3457,13 @@ document.addEventListener('keydown', e => {
 for (const el of document.querySelectorAll('details')) {
   el.ontoggle = () => {
     if (el.open && ['boardDetails', 'nodeDetails', 'networkDetails'].includes(el.id)) readDetails();
-    if (el.id === 'models' && tab === 'fengine') updateSubscription();
+    if (el.id === 'models' && tab === 'fengine') { lastContextPaint = 0; updateSubscription(); }
     dirty = true;
   };
 }
 
 window.addEventListener('resize', () => {
+  drawComparison();
   dirty = true;
   Object.values(falls).forEach(f => { f.changed = true; });
 });

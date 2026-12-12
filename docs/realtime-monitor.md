@@ -2,26 +2,53 @@
 
 `xengine-monitor` serves the read-only local signal display on port 8080. It
 neither controls observations nor forwards science arrays through Center-HUB.
-The existing managed v3 control API, 100 ms integration and HDF5 schema stay
-unchanged. This is the Sites local-project workflow; no external hosting or
-cloud data forwarding is used.
+The display leaves the managed v3 control API, integration settings and
+recording pipeline unchanged.
+
+## Using the monitor
+
+- The status bar distinguishes data age, browser redraws, and received product
+  rate. The browser schedules at most 30 paints per second. Science updates
+  follow completed integrations. Auto / high / low request caps are 5 / 10 / 2 Hz
+  for X products and 10 / 30 / 2 Hz for F previews. The stream waits for
+  browser credit. Slow clients skip products without building a backlog.
+- Use **G** to focus a raw bin or find the nearest covered bin in contract MHz.
+  **F** expands the chart, **Esc** restores the inspector, and **Space** freezes
+  or resumes the local display. The spectrum cursor identifies grouped values.
+  The focus inspector reports the single bin.
+- Waterfalls use one equally spaced row per received product with the newest
+  row at the bottom. The elapsed span and hover time use the original sample
+  coordinates. Sequence jumps are visible on hover and can reflect display
+  sampling. Gray cells have no measurement. Amber edge marks indicate a
+  separation exceeding both 1.5 seconds and three integration periods.
+  Use the receive counters to check for actual packet loss.
+- Choose the row depth and lock the color scale when comparing levels. The
+  ring retains at most 600 X rows or 1800 F rows. Changing just the focus
+  bin preserves rows. A new catalog, source, template or frequency grid resets
+  the affected history.
+- **背景对照** compares the raw, template and residual vectors from a single
+  bgcal snapshot. Toggle legend entries and hover to inspect values. The main
+  inspector follows the selected source and can refer to a newer integration.
+  Candidate inspection is explicitly labeled and does not enable a template.
+- Node, board, writer and model panels present typed fields. Expand nested
+  records on demand. Copying a diagnostic record serializes the original payload.
 
 ## Sources and timing
 
-- The browser schedules rendering at 30 Hz. Slow display frames may be dropped.
-- X products are the completed 100 ms integer accumulations. `mean=sum/count`;
-  zero counts remain missing. Frequency groups combine integer sums and counts
-  before computing phase. Groups never cross a SPEC block or frequency gap.
+- X products are completed integer accumulations. The display computes
+  `mean=sum/count` and leaves zero counts missing. Frequency groups combine
+  integer sums and counts before computing phase. Groups never cross a SPEC
+  block or frequency gap.
 - F preview selects the first eight spectra of each 1/30-second interval on the
   explicitly bound common sample grid. It copies selected-board SPEC payloads
   into an 8 MiB preallocated packet pool. No science IQ slot is borrowed or
   retained by the display. Current previews use at most four boards across all
-  subscriptions; other inputs still have complete 100 ms spectra. At most 512
+  subscriptions. Other inputs retain the configured science integrations. At most 512
   frequency samples are sent for quicklook, with the decimation declared.
 - Only approved, correction-valid packets enter preview calculations. Cross
   products require matching common sample0 and homogeneous model/scale context.
   Preview coherence requires at least two common spectra. The short window is
-  explicitly different from a 100 ms scientific integration.
+  independent of the configured science integration.
 - Board health is read from the existing resident watchdog cache. Cache timestamps
   are shown; unavailable or old cache data are not treated as live hardware reads.
 
@@ -86,6 +113,16 @@ the server carry status or unavailable notices. Browser-origin checks protect
 websocket entry; only display subscription fields are accepted. JSON uint64 time,
 count and model identities are decimal strings. Derived display numbers are
 floating-point; scientific integers remain in their existing archive.
+
+## Offline UI regression
+
+Build with `cargo build --locked -p xengine-monitor` and run
+`node tests/waterfall_browser.cjs` with the test Playwright dependencies
+available. The loopback fixture uses 16 simulated inputs, a 512-bin F preview
+and deliberate sequence jumps. It checks both the default browser renderer
+and forced Canvas2D, saves screenshots and reports observed rows per second
+in `build/waterfall-browser/`. The measurement depends on the browser, binary
+build and host load. It does not establish receiver throughput.
 
 ## Board cache bindings
 

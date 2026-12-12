@@ -88,34 +88,37 @@ export function line(canvas, series, options = {}) {
   const visibleSeries = (series || []).filter(s => !(hiddenSet && s.key !== undefined && hiddenSet.has(s.key)));
 
   const xRangeRef = viewX || fixedX;
-  const xs = [];
-  const ys = [];
-  for (const s of visibleSeries) {
-    for (const p of s.points || []) {
-      if (finite(p.x)) {
-        xs.push(p.x);
-        if (finite(p.y) && (!viewX || (p.x >= viewX[0] && p.x <= viewX[1]))) {
-          ys.push(p.y);
-        }
-      }
-    }
-  }
-  if (!ys.length) {
+  // Compute bounds in one pass without allocating an X and Y array every
+  // paint. Fixed-axis trends can skip the bounds pass entirely.
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  let allMin = Infinity, allMax = -Infinity;
+  if (!xRangeRef || (min == null || max == null)) {
     for (const s of visibleSeries) {
       for (const p of s.points || []) {
-        if (finite(p.y)) ys.push(p.y);
+        if (!finite(p.x)) continue;
+        xMin = Math.min(xMin, p.x);
+        xMax = Math.max(xMax, p.x);
+        if (!finite(p.y)) continue;
+        allMin = Math.min(allMin, p.y);
+        allMax = Math.max(allMax, p.y);
+        if (viewX && (p.x < viewX[0] || p.x > viewX[1])) continue;
+        yMin = Math.min(yMin, p.y);
+        yMax = Math.max(yMax, p.y);
       }
     }
   }
+  if (!finite(yMin)) { yMin = allMin; yMax = allMax; }
   if (peakHoldPoints?.length && min === undefined && max === undefined) {
     for (const p of peakHoldPoints) {
-      if (finite(p?.y) && (!viewX || (p.x >= viewX[0] && p.x <= viewX[1]))) ys.push(p.y);
+      if (!finite(p?.y) || (viewX && (p.x < viewX[0] || p.x > viewX[1]))) continue;
+      yMin = Math.min(yMin, p.y);
+      yMax = Math.max(yMax, p.y);
     }
   }
 
   const hasViewY = Array.isArray(viewY) && viewY.length === 2 && finite(viewY[0]) && finite(viewY[1]) && viewY[1] > viewY[0];
-  let lo = hasViewY ? viewY[0] : (min ?? (ys.length ? ys.reduce((a, b) => Math.min(a, b), Infinity) : 0));
-  let hi = hasViewY ? viewY[1] : (max ?? (ys.length ? ys.reduce((a, b) => Math.max(a, b), -Infinity) : 1));
+  let lo = hasViewY ? viewY[0] : (min ?? (finite(yMin) ? yMin : 0));
+  let hi = hasViewY ? viewY[1] : (max ?? (finite(yMax) ? yMax : 1));
   if (lo === hi) {
     lo -= 1;
     hi += 1;
@@ -126,8 +129,8 @@ export function line(canvas, series, options = {}) {
     hi += pad;
   }
 
-  let xmin = xRangeRef?.[0] ?? (xs.length ? xs.reduce((a, b) => Math.min(a, b), Infinity) : 0);
-  let xmax = xRangeRef?.[1] ?? (xs.length ? xs.reduce((a, b) => Math.max(a, b), -Infinity) : 1);
+  let xmin = xRangeRef?.[0] ?? (finite(xMin) ? xMin : 0);
+  let xmax = xRangeRef?.[1] ?? (finite(xMax) ? xMax : 1);
   if (xmin === xmax) xmax += 1;
 
   const ySpan = hi - lo;
@@ -510,8 +513,9 @@ export class Heatmap {
       }
     }
     const canvas = this.canvas;
-    canvas.width = Math.max(200, canvas.clientWidth);
-    canvas.height = Math.max(160, canvas.clientHeight);
+    const w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight);
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
     if (this.gl) {
       const g = this.gl;
       g.viewport(0, 0, canvas.width, canvas.height);
@@ -521,7 +525,9 @@ export class Heatmap {
       g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, width, height, 0, g.RGBA, g.UNSIGNED_BYTE, data);
       g.drawArrays(g.TRIANGLES, 0, 3);
     } else {
-      const tmp = new OffscreenCanvas(width, height);
+      const tmp = this.bitmap ??= new OffscreenCanvas(width, height);
+      if (tmp.width !== width) tmp.width = width;
+      if (tmp.height !== height) tmp.height = height;
       tmp.getContext('2d').putImageData(new ImageData(data, width, height), 0, 0);
       this.fallback.imageSmoothingEnabled = false;
       this.fallback.drawImage(tmp, 0, 0, canvas.width, canvas.height);
@@ -537,6 +543,11 @@ export class Waterfall {
   constructor(canvas, capacity = 600, mode = 'power') {
     this.canvas = canvas;
     this.capacity = capacity;
+    this.limit = Math.min(capacity, 240);
+    this.metadata = new Array(capacity);
+    this.gaps = new Set();
+    this.count = 0;
+    this.pendingRows = 0;
     this.mode = mode;
     this.colormap = mode === 'phase' ? 'twilight' : 'inferno';
     this.rangeOverride = null;
@@ -579,6 +590,7 @@ out vec4 color;
 uniform sampler2D image;
 uniform int cursor;
 uniform int rows;
+uniform int visible;
 uniform int cols;
 uniform int phaseMode;
 uniform int colormapId;
@@ -627,7 +639,7 @@ vec3 twilight(float v) {
 }
 
 void main() {
-  int y = (cursor + min(rows - 1, int(uv.y * float(rows)))) % rows;
+  int y = (cursor + min(visible - 1, int(uv.y * float(visible)))) % rows;
   float v = texelFetch(image, ivec2(min(cols - 1, int(uv.x * float(cols))), y), 0).r;
   if (isnan(v)) {
     color = vec4(30.0/255.0, 41.0/255.0, 54.0/255.0, 1.0);
@@ -649,6 +661,8 @@ void main() {
     if (!g.getProgramParameter(p, g.LINK_STATUS)) throw Error(g.getProgramInfoLog(p));
     this.program = p;
     this.texture = g.createTexture();
+    this.locations = Object.fromEntries(['cursor', 'rows', 'visible', 'cols', 'phaseMode', 'colormapId', 'levels']
+      .map(name => [name, g.getUniformLocation(p, name)]));
   }
 
   setColormap(name) {
@@ -663,12 +677,27 @@ void main() {
     this.changed = true;
   }
 
+  get visible() {
+    return Math.min(this.count, this.limit);
+  }
+
+  get first() {
+    return (this.next + this.capacity - this.visible) % this.capacity;
+  }
+
+  rowAt(y) {
+    const offset = Math.max(0, Math.min(this.visible - 1, Math.floor(y * this.visible)));
+    return (this.first + offset) % this.capacity;
+  }
+
+  infoAt(y) {
+    return this.visible ? this.metadata[this.rowAt(y)] : null;
+  }
+
   sampleAt(normX, normY) {
-    if (!this.data || !this.width) return null;
+    if (!this.visible) return null;
     const col = Math.min(this.width - 1, Math.max(0, Math.floor(normX * this.width)));
-    const rowOff = Math.min(this.capacity - 1, Math.max(0, Math.floor(normY * this.capacity)));
-    const row = (this.next + rowOff) % this.capacity;
-    const v = this.data[row * this.width + col];
+    const v = this.data[this.rowAt(normY) * this.width + col];
     return finite(v) ? v : null;
   }
 
@@ -676,11 +705,21 @@ void main() {
     if (this.rangeOverride && finite(this.rangeOverride[0]) && finite(this.rangeOverride[1])) {
       return this.rangeOverride;
     }
+    if (this.mode === 'phase') return [-180, 180];
+    if (!this.gl && this.bitmap && this.initialized) {
+      const tolerance = (this.high - this.low) * 0.025;
+      if (Math.abs(this.rasterLow - this.low) < tolerance && Math.abs(this.rasterHigh - this.high) < tolerance) {
+        return [this.rasterLow, this.rasterHigh];
+      }
+    }
     return [this.low, this.high];
   }
 
   clear() {
     this.sequence = null;
+    this.count = this.pendingRows = 0;
+    this.gaps.clear();
+    this.rangeOverride = null;
     this.next = 0;
     this.width = 0;
     this.changed = true;
@@ -693,7 +732,10 @@ void main() {
     }
   }
 
-  push(sequence, values) {
+  // The server samples the latest product at the selected display cadence.
+  // A sequence jump is not evidence of dropped packets. Keep sample times and
+  // sequence numbers intact, one row per received product, NaN per missing cell.
+  push(sequence, values, product = {}) {
     const key = BigInt(sequence);
     if (this.sequence !== null && key <= this.sequence) return false;
     const width = values.length;
@@ -703,8 +745,10 @@ void main() {
       this.next = 0;
       this.sequence = null;
       this.row = new Float32Array(width);
-      this.empty = new Float32Array(width).fill(NaN);
-      this.data = new Float32Array(width * this.capacity).fill(NaN);
+      this.data = new Float32Array(width * this.capacity);
+      this.count = this.pendingRows = 0;
+      this.gaps.clear();
+      this.bitmap = null;
       this.initialized = false;
       if (this.gl) {
         const g = this.gl;
@@ -716,24 +760,21 @@ void main() {
         g.texImage2D(g.TEXTURE_2D, 0, g.R32F, width, this.capacity, 0, g.RED, g.FLOAT, this.data);
       }
     }
-    const upload = row => {
-      this.data.set(row, this.next * width);
-      if (this.gl) {
-        const g = this.gl;
-        g.bindTexture(g.TEXTURE_2D, this.texture);
-        g.texSubImage2D(g.TEXTURE_2D, 0, 0, this.next, width, 1, g.RED, g.FLOAT, row);
-      }
-      this.next = (this.next + 1) % this.capacity;
-    };
-    if (this.sequence !== null) {
-      const missing = Number(key - this.sequence - 1n);
-      for (let i = 0; i < Math.min(this.capacity, missing); i++) upload(this.empty);
+    const previous = this.infoAt(1);
+    this.gaps.delete(this.next);
+    if (previous?.end != null && product.end_sample0 != null) {
+      const elapsedMs = Number(BigInt(product.end_sample0) - BigInt(previous.end)) / 320000;
+      if (elapsedMs > Math.max(1500, 3 * (product.duration_ms || 0))) this.gaps.add(this.next);
     }
+    this.metadata[this.next] = {
+      sequence: key.toString(), start: product.start_sample0, end: product.end_sample0,
+      skipped: this.sequence === null ? 0n : key - this.sequence - 1n
+    };
     const sample = [];
     for (let i = 0; i < width; i++) {
       const v = values[i];
       this.row[i] = finite(v) ? v : NaN;
-      if (finite(v)) sample.push(v);
+      if (this.mode === 'power' && finite(v)) sample.push(v);
     }
     if (this.mode === 'power' && sample.length) {
       sample.sort((a, b) => a - b);
@@ -744,10 +785,63 @@ void main() {
       if (this.high <= this.low) this.high = this.low + 1;
       this.initialized = true;
     }
-    upload(this.row);
+    this.data.set(this.row, this.next * width);
+    if (this.gl) {
+      const g = this.gl;
+      g.bindTexture(g.TEXTURE_2D, this.texture);
+      g.texSubImage2D(g.TEXTURE_2D, 0, 0, this.next, width, 1, g.RED, g.FLOAT, this.row);
+    } else {
+      this.pendingRows = Math.min(this.capacity, this.pendingRows + 1);
+    }
+    this.next = (this.next + 1) % this.capacity;
+    this.count = Math.min(this.capacity, this.count + 1);
     this.sequence = key;
     this.changed = true;
     return true;
+  }
+
+  // Canvas2D keeps a circular raster too. Recolor the history only on palette
+  // or significant scale changes, using the same levels as the legend.
+  paintRaster(w, h, lo, hi, map) {
+    const width = this.width;
+    if (!this.bitmap) {
+      this.bitmap = new OffscreenCanvas(width, this.capacity);
+      this.raster = this.bitmap.getContext('2d');
+      this.scanline = this.raster.createImageData(width, 1);
+      this.pixels = new Uint32Array(this.scanline.data.buffer);
+    }
+    if (map !== this.palette) {
+      this.palette = map;
+      const rgba = new Uint8ClampedArray(1025 * 4);
+      for (let i = 0; i < 1024; i++) {
+        const v = i / 1023;
+        rgba.set(colormapRGBA(map === 'twilight' ? v * 360 - 180 : v, map), i * 4);
+      }
+      rgba.set(colormapRGBA(null, map), 4096);
+      this.lut = new Uint32Array(rgba.buffer);
+      this.pendingRows = this.count;
+    }
+    if (lo !== this.rasterLow || hi !== this.rasterHigh) {
+      this.pendingRows = this.count;
+      this.rasterLow = lo;
+      this.rasterHigh = hi;
+    }
+    const scale = 1023 / Math.max(0.0001, hi - lo);
+    for (let k = this.pendingRows; k > 0; k--) {
+      const row = (this.next + this.capacity - k) % this.capacity;
+      const start = row * width;
+      for (let x = 0; x < width; x++) {
+        const v = this.data[start + x];
+        this.pixels[x] = this.lut[Number.isFinite(v) ? Math.max(0, Math.min(1023, Math.round((v - lo) * scale))) : 1024];
+      }
+      this.raster.putImageData(this.scanline, 0, row);
+    }
+    this.pendingRows = 0;
+    this.ctx.imageSmoothingEnabled = false;
+    const rows = Math.min(this.visible, this.capacity - this.first);
+    const split = Math.round(rows * h / this.visible);
+    this.ctx.drawImage(this.bitmap, 0, this.first, width, rows, 0, 0, w, split);
+    if (rows < this.visible) this.ctx.drawImage(this.bitmap, 0, 0, width, this.visible - rows, 0, split, w, h - split);
   }
 
   draw() {
@@ -770,38 +864,20 @@ void main() {
       g.useProgram(p);
       g.bindTexture(g.TEXTURE_2D, this.texture);
       const uniforms = {
-        cursor: this.next,
+        cursor: this.first,
+        visible: this.visible,
         rows: this.capacity,
         cols: this.width,
         phaseMode: this.mode === 'phase' ? 1 : 0,
         colormapId: COLORMAP_IDS[cmapMode] ?? 0
       };
       for (const [k, v] of Object.entries(uniforms)) {
-        g.uniform1i(g.getUniformLocation(p, k), v);
+        g.uniform1i(this.locations[k], v);
       }
-      g.uniform2f(g.getUniformLocation(p, 'levels'), lo, hi);
+      g.uniform2f(this.locations.levels, lo, hi);
       g.drawArrays(g.TRIANGLES, 0, 3);
     } else {
-      if (this.lastFallback && performance.now() - this.lastFallback < 200 && !resized) return;
-      this.lastFallback = performance.now();
-      this.bitmap ??= new OffscreenCanvas(this.width, this.capacity);
-      if (this.bitmap.width !== this.width) this.bitmap.width = this.width;
-      this.pixels ??= new Uint8ClampedArray(this.width * this.capacity * 4);
-      if (this.pixels.length !== this.width * this.capacity * 4) {
-        this.pixels = new Uint8ClampedArray(this.width * this.capacity * 4);
-      }
-      for (let y = 0; y < this.capacity; y++) {
-        for (let x = 0; x < this.width; x++) {
-          const v = this.data[((this.next + y) % this.capacity) * this.width + x];
-          const mapped = finite(v)
-            ? (this.mode === 'phase' ? v : (v - lo) / Math.max(0.0001, hi - lo))
-            : null;
-          this.pixels.set(colormapRGBA(mapped, cmapMode), (y * this.width + x) * 4);
-        }
-      }
-      this.bitmap.getContext('2d').putImageData(new ImageData(this.pixels, this.width, this.capacity), 0, 0);
-      this.ctx.imageSmoothingEnabled = false;
-      this.ctx.drawImage(this.bitmap, 0, 0, w, h);
+      this.paintRaster(w, h, lo, hi, cmapMode);
     }
     this.changed = false;
   }
@@ -821,12 +897,24 @@ export function drawWaterfallOverlay(canvas, {
   formatX = null,
   xUnit = '',
   focusIndex = -1,
-  hoverNorm = null
+  hoverNorm = null,
+  waterfall = null
 } = {}) {
   if (!canvas || !canvas.offsetParent) return;
   const { ctx: c, w, h } = surface(canvas);
   const count = bins.length;
   if (!count) return;
+
+  // Mark long intervals at the edge without painting over measured rows.
+  if (waterfall?.visible) {
+    c.fillStyle = '#ffbf61';
+    for (const index of waterfall.gaps) {
+      const offset = (index - waterfall.first + waterfall.capacity) % waterfall.capacity;
+      if (offset > 0 && offset < waterfall.visible) {
+        c.fillRect(0, Math.round(offset * (h - 22) / waterfall.visible) - 1, 12, 3);
+      }
+    }
+  }
 
   // Focus vertical guide
   if (focusIndex >= 0 && focusIndex < count) {
@@ -845,7 +933,7 @@ export function drawWaterfallOverlay(canvas, {
   // Hover crosshair
   if (hoverNorm && finite(hoverNorm.x) && finite(hoverNorm.y)) {
     const hx = hoverNorm.x * w;
-    const hy = hoverNorm.y * h;
+    const hy = hoverNorm.y * (h - 22);
     c.save();
     c.strokeStyle = 'rgba(225, 235, 243, 0.6)';
     c.lineWidth = 1;

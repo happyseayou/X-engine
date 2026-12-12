@@ -1,5 +1,5 @@
 const fs=require('node:fs'),assert=require('node:assert/strict');
-(async()=>{const src=fs.readFileSync('apps/xengine-monitor/web/model.js','utf8');const {phase,wrap,oriented,relativeSeconds,History,trend,computeZoomRawRange}=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
+(async()=>{const src=fs.readFileSync('apps/xengine-monitor/web/model.js','utf8');const {phase,wrap,oriented,relativeSeconds,History,trend,spectrumGroups,computeZoomRawRange}=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
 assert.equal(phase(0,1),90);assert.equal(phase(0,0),null);assert.equal(phase(null,0),null);assert.equal(wrap(181),-179);
 assert.equal(oriented({mean:[0,-1]},0,1),90);assert.equal(oriented({mean:[0,-1]},1,0),-90);
 assert.equal(relativeSeconds('18446744073709551615','18446744073677551615'),.1);
@@ -8,6 +8,13 @@ const r=(start,end,degrees,model='M')=>({start_sample0:String(start),end_sample0
 const values=trend([r(0,32000000,179),r(32000000,64000000,-179),r(96000000,128000000,-170),r(128000000,160000000,-160,'N')],0,1,0,true);
 assert.ok(Math.abs(values[1].y-181)<1e-6);assert.ok(values[2].break);assert.ok(Math.abs(values[2].y+170)<1e-6);assert.ok(values[3].break);
 const allBins=[...Array.from({length:1024},(_,i)=>3072+i),...Array.from({length:1024},(_,i)=>i)];
+const split=spectrumGroups(allBins.filter(b=>b!==103),0,830);
+assert.equal(split.baseWidth,2);
+assert.deepEqual(split.groups.get(102),{start:102,end:102});
+assert.deepEqual(split.groups.get(105),{start:104,end:105});
+assert.deepEqual(split.groups.get(255),{start:254,end:255});
+assert.deepEqual(split.groups.get(257),{start:256,end:257});
+assert.deepEqual(split.groups.get(830),{start:830,end:830});
 const xMhz=b=>200-((b<2048?b:b-4096)*320/4096);
 const zoomed=computeZoomRawRange(allBins,xMhz,220,235);
 assert.ok(zoomed&&zoomed.from>=3072&&zoomed.to<=4095&&zoomed.baseWidth===1&&zoomed.count<512);

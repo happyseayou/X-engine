@@ -75,6 +75,18 @@ pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result
             }),
         )
         .route(
+            "/diagnostics.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../web/diagnostics.js"),
+                )
+            }),
+        )
+        .route(
             "/plots.js",
             get(|| async {
                 (

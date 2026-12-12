@@ -46,6 +46,16 @@ const out=process.env.XENGINE_TEST_OUTPUT || 'build/background-browser';fs.mkdir
    assert.ok((await page.locator('#scienceSourceStatus').textContent()).includes('VALIDATION_FAILED'));
    assert.ok((await page.locator('#phase').textContent()).includes('45'));
    await page.screenshot({path:out+'/bgcal-candidate.png',fullPage:false});
+   // F receives raw data. While frozen, returning to X must restore the
+   // matching calibrated view without exposing the F matrix as X data.
+   await page.click('[data-tab="fengine"]');
+   await page.waitForFunction(()=>document.querySelector('#phaseRows tr') !== null);
+   await page.click('#pause');
+   await page.click('[data-tab="science"]');
+   await page.waitForTimeout(100);
+   assert.match(await page.textContent('#scienceSourceStatus'),/候选信号/);
+   assert.match(await page.textContent('#phase'),/45/);
+   await page.click('#pause');
    await page.selectOption('#scienceSource','bgcal');
    await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent.includes('不可用'));
    assert.equal(await page.locator('#phase').textContent(),'—');
