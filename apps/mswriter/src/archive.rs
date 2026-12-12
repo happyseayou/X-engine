@@ -224,6 +224,10 @@ impl Capture {
                         let event: Value = serde_json::from_slice(&message.bytes)?;
                         ensure!(event.is_object(), "visibility event must be an object");
                         if let Some(hdf5) = &mut self.hdf5 {
+                            // Locate loaded-model evidence in the ordered stream. Offline
+                            // replay can prune old segments as it crosses each boundary.
+                            let mut event = event;
+                            event["before_row"] = json!(self.rows.to_string());
                             hdf5.event(&event)?;
                         }
                         if let Some(ms) = &mut self.ms {

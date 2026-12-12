@@ -430,7 +430,7 @@ impl Writer {
         let complete = self.rows > 0
             && self.end == decimal(&self.contract.end_sample0)?
             && reason == "completed";
-        let events = self.file.dataset("events/bytes")?.read_raw::<u8>()?;
+
         let result = json!({"scope":"node","complete":complete,"reason":reason,"rows":self.rows,"end_sample0":self.end.to_string(),"cluster_complete":null,"acquisition_result":if self.acquisition_failed {"FAIL"} else if complete {"PASS"}else{"ABORTED"},"science_qualification":"not_assessed"});
         let bytes = serde_json::to_vec(&result)?;
         append(&self.file, "observation/result", &bytes, bytes.len())?;
@@ -438,7 +438,13 @@ impl Writer {
         for value in self.file.dataset("events/index")?.read_raw::<u64>()? {
             h.update(value.to_le_bytes());
         }
-        h.update(events);
+        // Avoid buffering a night's model events in RAM at seal time.
+        let events = self.file.dataset("events/bytes")?;
+        const CHUNK:usize=4*1024*1024;
+        for start in (0..events.size()).step_by(CHUNK) {
+            let chunk=events.read_slice_1d::<u8,_>(start..(start+CHUNK).min(events.size()))?;
+            h.update(chunk.as_slice().context("event layout")?);
+        }
         h.update(&bytes);
         let hash = h.finalize();
         append(&self.file, "integrity/seal", hash.as_slice(), 32)?;
@@ -451,14 +457,43 @@ impl Writer {
 }
 /// Independent, bounded scientific-array reads; never loads the full observation.
 pub fn review(path: &Path) -> Result<Value> {
-    inspect(path, false)
+    inspect(path, false, |_,_|Ok(()))
 }
 /// Read and verify only committed products from a live/interrupted file. This
 /// never repairs, truncates, resumes, renames or claims the observation complete.
 pub fn review_committed(path: &Path) -> Result<Value> {
-    inspect(path, true)
+    inspect(path, true, |_,_|Ok(()))
 }
-fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
+/// Stream one integration from a previously verified node archive.
+pub fn integration(f: &hdf5::File, i: usize) -> Result<Row> {
+    let idx = read::<u64>(f, "provenance/index", i, 1)?;
+    read_integration(f, i, &idx)
+}
+
+fn read_integration(f: &hdf5::File, i: usize, idx: &[u64]) -> Result<Row> {
+    ensure!(idx.len() == 2, "invalid provenance index");
+    Ok(Row {
+            start: read::<u64>(f, "time/start_sample0", i, 1)?[0],
+            end: read::<u64>(f, "time/end_sample0", i, 1)?[0],
+            dump_index: read::<u64>(f, "time/dump_index", i, 1)?[0],
+            sum: read(f, "visibility/sum", i, 1)?,
+            count: read(f, "visibility/valid_count", i, 1)?,
+            flags: read(f, "visibility/flags", i, 1)?,
+            provenance: serde_json::from_slice(&read::<u8>(
+                f,
+                "provenance/bytes",
+                idx[0] as usize,
+                idx[1] as usize,
+            )?)?,
+    })
+}
+
+/// Inspect rows during seal verification. Publish derived evidence only after
+/// this returns success. The final event and file checks run after the rows.
+pub fn review_rows(path:&Path, visit:impl FnMut(&Contract,&Row)->Result<()>) -> Result<Value>{
+    inspect(path, false, visit)
+}
+fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row)->Result<()>) -> Result<Value> {
     let f = hdf5::File::open_as(
         path,
         if allow_partial {
@@ -538,20 +573,7 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
         provenance_end = idx[0]
             .checked_add(idx[1])
             .context("provenance index overflow")?;
-        let r = Row {
-            start: read::<u64>(&f, "time/start_sample0", i, 1)?[0],
-            end: read::<u64>(&f, "time/end_sample0", i, 1)?[0],
-            dump_index: read::<u64>(&f, "time/dump_index", i, 1)?[0],
-            sum: read(&f, "visibility/sum", i, 1)?,
-            count: read(&f, "visibility/valid_count", i, 1)?,
-            flags: read(&f, "visibility/flags", i, 1)?,
-            provenance: serde_json::from_slice(&read::<u8>(
-                &f,
-                "provenance/bytes",
-                idx[0] as usize,
-                idx[1] as usize,
-            )?)?,
-        };
+        let r = read_integration(&f, i, &idx)?;
         validate_row(&c, &r, end)?;
         ensure!(r.dump_index==i as u64,"row sequence mismatch");
         if c.integration_spectra.is_some() {
@@ -572,6 +594,7 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
             read::<u64>(&f, "integrity/commits", i, 1)? == [i as u64, r.start, r.end],
             "commit identity mismatch"
         );
+        visit(&c,&r)?;
         end = r.end;
         h.update(hash);
     }
@@ -601,24 +624,21 @@ fn inspect(path: &Path, allow_partial: bool) -> Result<Value> {
         "uncommitted provenance tail"
     );
     let event_index = f.dataset("events/index")?.read_raw::<u64>()?;
-    let events = f.dataset("events/bytes")?.read_raw::<u8>()?;
+    let events=f.dataset("events/bytes")?;
+    for value in &event_index {h.update(value.to_le_bytes());}
     let mut event_end = 0usize;
     for index in event_index.chunks_exact(2) {
         let start = usize::try_from(index[0])?;
         let length = usize::try_from(index[1])?;
         ensure!(start == event_end, "event index discontinuity");
         event_end = start.checked_add(length).context("event index overflow")?;
-        ensure!(
-            event_end <= events.len()
-                && serde_json::from_slice::<Value>(&events[start..event_end])?.is_object(),
-            "invalid event record"
-        );
+        ensure!(event_end<=events.size(), "event beyond end");
+        let event=events.read_slice_1d::<u8,_>(start..event_end)?;
+        let bytes=event.as_slice().context("event layout")?;
+        ensure!(serde_json::from_slice::<Value>(bytes)?.is_object(),"invalid event record");
+        h.update(bytes);
     }
-    ensure!(event_end == events.len(), "uncommitted event tail");
-    for value in event_index {
-        h.update(value.to_le_bytes());
-    }
-    h.update(events);
+    ensure!(event_end == events.size(), "uncommitted event tail");
     h.update(&result);
     ensure!(
         f.dataset("integrity/seal")?.read_raw::<u8>()? == h.finalize().as_slice(),

@@ -49,13 +49,6 @@ export function receiveCounters(status){
  received:exact(status?.packets),duplicates:exact(r?.duplicates_or_late),late:exact(status?.late_packets),quarantined:exact(status?.quarantined_packets),preroll:exact(r?.discarded_predeclared_preroll_packets)};
 }
 
-export function dataUTC(sample0,c){
- const b=String(c.boards?.[0]?.board_id),m=c.sky_time?.boards?.[b];if(!m)return null;
- const raw=BigInt(sample0)+BigInt(c.raw_sample0_offsets?.[b]||'0');
- const ns=BigInt(m.anchor_utc_ns)+(raw-BigInt(m.anchor_raw_sample0))*1000000000n/320000000n;
- return new Date(Number(ns/1000000n)).toISOString();
-}
-
 export function formatCompact(value, digits = 3) {
  if (!finite(value)) return '—';
  if (value === 0) return '0';

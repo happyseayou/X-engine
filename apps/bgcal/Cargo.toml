@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 hex.workspace = true
+hdf5.workspace = true
 libc.workspace = true
 num-complex.workspace = true
 parking_lot.workspace = true

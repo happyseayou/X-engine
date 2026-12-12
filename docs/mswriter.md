@@ -23,6 +23,14 @@ target/debug/mswriter --data-bind 127.0.0.1:51000 --root /tmp/mswriter-example \
 
 The Python dependencies are used by `ms` and `both`. HDF5 uses the Rust archive library.
 
+### Updating a co-located Hub writer
+
+Check the executable in the Hub process type before publication. The Spark installation runs `/opt/mswriter/current/bin/mswriter` as a Processor Agent child. Updating `/opt/xengine/current` alone leaves that child on its previous binary. Build with `scripts/build_bgcal.sh` and retain the SHA256 of the resulting `build/current/release.json` from the build log.
+
+1. Seal any active recording, stop the observation through Hub and check that ownership, pending writes, publishers and the independent writer have drained.
+2. Publish X through the usual current-only procedure. Once Hub has started the X service in IDLE, run `bash scripts/install_current_writer.sh "$EXPECTED_RELEASE_SHA256"` on Spark. This updates the independent executable and visibility contract in place and keeps the existing Python environment.
+3. Start a new observation through Hub. Compare `sudo sha256sum /proc/$(pgrep -x mswriter)/exe /opt/xengine/current/bin/mswriter` on this single-writer host. Check a sealed HDF5 file for ordered `before_row` positions and verify offline replay before accepting the installation. Preserve older files as recorded. Do not synthesize missing positions from request times.
+
 A topology edge connects `spark-01.vis_out` to `writer-01.vis_in`. For a two-host example, allocate `192.0.2.10:51001` on the X data interface and `192.0.2.20:51000` on the writer interface. Use the installed data addresses at run time. The writer binds its destination before X begins publishing. With 1500-byte MTU, set `fragment_bytes` to 1200. The default of 8192 requires a path MTU of at least 8324 for these IPv4 datagrams.
 
 ## Control sequence
@@ -60,6 +68,10 @@ The Measurement Set groups input pairs by physical antenna, then by linear X/Y p
 
 UVW uses WGS84 and the frozen ENU antenna offsets, the row's ICRS phase center, and the computed time centroid. ERFA uses IAU 2006/2000A with `UT1−UTC=0` and zero polar motion. The file records these assumptions and the UTC source. The writer accepts the Hub's frozen, consistent system PPS mapping or a stated absolute model time anchor such as simulated UTC. It checks the contributing SPEC model tags when selecting FIELD. Relative-only time, a missing phase center, incompatible model identities and unsupported polarization labels require HDF5 or corrected observation metadata.
 
+Hardware SPEC counters use `time_kind=relative` even when UTC is available. For a `system_pps` observation X validates the frozen `science.sky_time` mapping and its per-board offsets before receiving. The signed common sample anchor is `anchor_raw_sample0 - raw_sample0_offsets[board_id] - local_anchor_sample0 + common_anchor_sample0`. The writer checks that all boards describe the same UTC timeline within 1 ms. A synchronized system clock labels the external PPS seconds. Independent GPS traceability remains unassessed.
+
+The node reports `sky_time_mapping_id` and the latest received `visibility_phase_center` to Hub. MS and dual-format recording require confirmed time and a phase center even with compensation off. The live monitor uses the observation's clock and array. It reports missing evidence and keeps offline examples separate. Changing the clock requires a new observation.
+
 [Machine contract](../config/contracts/visibility-v1.json) · [Measurement Set v2](https://casa.nrao.edu/Memos/229.html) · [ERFA celestial-to-terrestrial transform](https://github.com/liberfa/erfa/blob/master/src/c2t06a.c)
 
 ## Offline verification
@@ -71,3 +83,23 @@ cargo test --locked -p xengine-live -p xengine-output --no-default-features
 
 The tests exercise the real outlet and an independent local writer process.
 The short capacity case uses eight synthetic 16-input × 2048-channel windows and includes pacing and sealing. Run it with the same test interpreter and `cargo test --locked -p mswriter --test loopback fx_sized_loopback_capacity -- --ignored --nocapture`. The Measurement Set test opens the finished tables through casacore. Run the instrument and storage qualification separately on the intended hardware.
+
+## Raw recording and optional offline background subtraction
+
+The X writer subscribes directly to raw visibilities. The optional bgcal outlet handles training, an independent holdout and monitor preview. It receives no raw recording commands. Policy version 2 treats `retrain_after_seconds` as a reminder measured from the end of training. Zero disables reminders. Age alone never invalidates a template. A simulated RF position in a receipt records operator intent only.
+
+A node HDF5 contract contains `science.metadata.calibration` (`centerhub.calibration.v1`) and a bounded snapshot of loaded receiver models. Each subsequent confirmed `model_loaded` event includes a decimal `before_row` index. Each integration retains the phase center from the load evidence and the actual packet contexts in `valid_runs`. A sealed file uses the recording UUID in `contract.observation_id` and the parent observation in `science.receiver_observation_id`. The actual end comes from `observation/result`, including an early stop. Each reference captures the original template and validation hashes even when a later training run replaces the live selection.
+
+Run the following on the receiver. Supply the actual raw HDF5 path and bgcal root. These commands have no live control connection.
+
+```sh
+bgcal bundle --raw "$RAW" --root "$BGCAL_ROOT" --output ./night
+bgcal offline --raw "$RAW" --root ./night --output ./corrected.h5
+python3 scripts/review_background_recording.py "$RAW" ./corrected.h5
+```
+
+The bundle accepts repeated `--raw` for one receiver observation and node. It verifies raw seals and includes the corresponding template and holdout JSON files. An explicit `--template-id` adds another template such as a post-run reference. Raw files are hard-linked by default. Use `--copy-raw` across filesystems and keep the inputs immutable. `observation.json` is published last. `targets.jsonl` lists half-open intervals by recording, actual revisions per board, the loaded phase center and the comparison result. MATCHED only describes packet revision consistency. Missing bound templates are reported in `missing_templates` so the raw timeline can still be exported. Digest mismatches fail review. Physical pointing and scientific qualification remain unassessed.
+
+Offline replay defaults to the bound template. An explicit `--template-id` selects another compatible reference with a disjoint training and validation window. The template must match the receiver identity, node, clock, frequency and input axes, and actual packet epochs. A failed or inspection-only holdout requires `--accept-candidate`. Missing model coverage and unmeasured states remain excluded. Never overwrite raw input or reuse a partial output name. MS-only recordings lack the required HDF5 provenance.
+
+In `bgcal.offline.v1`, `metadata_json` holds the input seal, template and validation hashes, mode and quality table. `sample_bounds` contains half-open sample intervals. The other arrays use channel-major, upper-triangular baseline order including diagonal cells. `real` and `imag` store the complex mean with orientation Xi × conj(Xj). `count` and `raw_flags` mirror the raw support. `quality` indexes `quality_codes`. AUTO_POWER preserves raw power. APPLIED requires the independent check and validated cell support. CANDIDATE remains exploratory. Unsupported cells are NaN. The Python review uses h5py and NumPy and can also inspect historical paired archives.

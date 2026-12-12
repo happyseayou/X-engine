@@ -9,6 +9,9 @@ pub(super) async fn frame(s: &Shared, selection: &Selection) -> Result<Value> {
     let mut query=vec![("reference",selection.reference.to_string()),("targets",selection.targets.clone()),("bin",selection.bin.unwrap_or(3164).to_string()),("spectrum_target",target.to_string())];
     for (name,value) in [("from",selection.from),("to",selection.to)] {if let Some(value)=value {query.push((name,value.to_string()));}}
     let response=s.client.get("http://127.0.0.1:50083/api/bgcal/v1/display").query(&query).timeout(Duration::from_secs(2)).send().await?;
+    if response.status()==reqwest::StatusCode::CONFLICT {
+        anyhow::bail!("尚无可用背景数据，请在 Hub 检查背景流、模板和积分窗口");
+    }
     let product:Value=serde_json::from_slice(&bounded(response,2*1024*1024).await?)?;
     let catalog=read_catalog(s).await?;
     project(&product,catalog,selection,&s.status.read())
@@ -21,7 +24,7 @@ fn project(product:&Value,catalog:Value,selection:&Selection,current:&Value)->Re
     if preview {
         ensure!(matches!(product["state"].as_str(),Some("VALIDATING"|"VALIDATED"|"VALIDATION_FAILED"|"ACTIVE")),"候选参考尚未冻结（{}）",product["state"]);
     } else {
-        ensure!(product["state"]=="ACTIVE" && product["applied"]==true,"模板尚未应用（{}）",product["state"]);
+        ensure!(product["state"]=="ACTIVE" && product["applied"]==true,"请先在 Hub 启用已验证扣除预览（{}）",product["state"]);
     }
     let decimal=|v:&Value|v.as_str().context("missing decimal sample0")?.parse::<u64>().map_err(anyhow::Error::from);
     let start=decimal(&product["start_sample0"])?;let end=decimal(&product["end_sample0"])?;

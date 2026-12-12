@@ -1,8 +1,10 @@
 //! Owned, bounded post-correlation background Processor. Raw visibility is
 //! received directly from X; this process never controls X or the F hardware.
+mod bundle;
 mod engine;
 mod fit;
 mod model;
+mod offline;
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
@@ -31,6 +33,7 @@ use std::{
 use xengine_output::visibility::{self, digest, udp, uuid_bytes, Kind, Manifest, MAX_METADATA};
 
 #[derive(Clone, Parser)]
+#[command(after_help = "For sealed raw HDF5, see 'bgcal bundle --help' and 'bgcal offline --help'.")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:50083")]
     control_listen: SocketAddr,
@@ -370,7 +373,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 }
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
-        json!({"schema":"bgcal.capabilities.v1","managed_api":"/api/bgcal/v1","visibility_input":visibility::SCHEMA,"corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","max_reference_age_seconds":3600,"max_inspection_age_seconds":86400,"template_reuse_after_restart":false}),
+        json!({"schema":"bgcal.capabilities.v1","managed_api":"/api/bgcal/v1","visibility_input":visibility::SCHEMA,"corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","policy_version":2,"age_policy":"reminder_only","max_retrain_after_seconds":604800,"offline_product":"bgcal.offline.v1","template_reuse_after_restart":false}),
     )
 }
 async fn receipt(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
@@ -447,6 +450,12 @@ async fn snapshot(State(app): State<Arc<App>>, Query(q): Query<Preview>) -> Repl
 }
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("bundle")) {
+        return bundle::run();
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("offline")) {
+        return offline::run();
+    }
     let args = Args::parse();
     if let Some(cpu) = args.cpu {
         ensure!(cpu < libc::CPU_SETSIZE as usize, "invalid CPU");

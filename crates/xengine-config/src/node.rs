@@ -276,6 +276,7 @@ impl Contract {
     /// Live hardware must never turn a user supplied boolean into clock qualification.
     pub fn validate_live(&self) -> Result<()> {
         self.validate()?;
+        self.validate_sky_time()?;
         ensure!(
             !self.routes.is_empty(),
             "live receiver requires exact endpoint routes"

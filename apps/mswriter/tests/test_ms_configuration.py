@@ -63,6 +63,33 @@ class Configuration(unittest.TestCase):
                     self.assertEqual(field.getcell('CODE', index), 'fixed_azel')
                     self.assertTrue(np.isfinite(field.getcell('PHASE_DIR', index)).all())
 
+    def test_zero_compensation_rebased_utc_uses_both_board_anchors(self):
+        contract = fixture()
+        contract["time_kind"] = "relative"
+        contract["boards"].append(dict(contract["boards"][0], board_id=130))
+        science = contract["science"]
+        science["visibility_phase_center"]["compensation"] = "off"
+        science["environment"]["sky_time"] = {"source": "system_pps"}
+        science["raw_sample0_offsets"] = {"1": "1600000000", "130": "2000000000"}
+        sky = science["sky_time"] = {"source": "system_pps", "mapping_id": "1797101584233490577",
+            "boards": {key: {"anchor_utc_ns": "1700000000000000000",
+                             "anchor_raw_sample0": str(int(offset) - 320000000),
+                             "utc_label_source": "synchronized_system_clock"}
+                       for key, offset in science["raw_sample0_offsets"].items()}}
+        geom = ms.Geometry(contract)
+        self.assertEqual(geom.utc_origin, "system_pps")
+        self.assertEqual(geom.anchor_sample, -320000000)
+        self.assertAlmostEqual(geom.utc_day(0, 0), 40587 + 1700000001 / 86400, places=9)
+        sky["boards"]["130"]["anchor_utc_ns"] = "1700000001000000000"
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            ms.Geometry(contract)
+        del science["raw_sample0_offsets"]["130"]
+        with self.assertRaisesRegex(ValueError, "offset"):
+            ms.Geometry(contract)
+        del science["sky_time"]
+        with self.assertRaisesRegex(ValueError, "UTC"):
+            ms.Geometry(contract)
+
     def test_ms_rejects_missing_absolute_time_or_direction(self):
         contract = fixture();contract['time_kind'] = 'relative'
         with self.assertRaisesRegex(ValueError, 'UTC'):ms.Geometry(contract)

@@ -136,6 +136,8 @@ impl Outputs {
         );
         let hash = manifest.sha256()?;
         let (start, end) = manifest.window()?;
+        ensure!(manifest.contract.science["metadata"].get("background_archive").is_none(),
+            "live corrected archives retired; use offline subtraction");
         let result = json!({"state":"PREPARED","manifest":manifest,"manifest_sha256":hash});
         self.used.insert(stream.into());
         self.outlets.insert(

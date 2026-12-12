@@ -27,6 +27,12 @@ const assert = require('node:assert/strict');
     ...cat,
     sky_time: { ...cat.sky_time, source: 'system_pps' }
   };
+  const shifted = { ...ppsCatalog, boards: [
+    { board_id: 1, local_anchor_sample0: '640000000', common_anchor_sample0: '320000000' },
+    { board_id: 130 },
+  ] };
+  assert.equal(astro.sample0ToUtcMs(String(bigBase), shifted, null).utcMs, t0.utcMs);
+  assert.equal(astro.sample0ToUtcMs('0', { ...shifted, raw_sample0_offsets: {} }, null), null);
   const receiverGeometry = batch => ({ receiver: { time_anchor: {
     kind: 'relative', anchor_sample0: '0', batch_start_sample0: batch
   } } });
@@ -34,6 +40,10 @@ const assert = require('node:assert/strict');
   assert.equal(astro.snapshotAnchorUtcMs(ppsCatalog, receiverGeometry('6400000000')), ppsAnchor);
   assert.equal(astro.snapshotAnchorUtcMs(ppsCatalog, receiverGeometry('12800000000')), ppsAnchor);
   assert.equal(astro.snapshotAnchorUtcMs(null, receiverGeometry('6400000000')), null);
+
+  const sourceClock = { kind:'simulated', anchor_sample0:'0', anchor_tai_ns:'1796544037000000000' };
+  assert.equal(astro.sample0ToUtcMs('1', {time_kind:'relative'}, {source:{time_anchor:sourceClock}}), null);
+  assert.equal(astro.sample0ToUtcMs('1', {time_kind:'relative'}, {time:{kind:'simulated',utc:'2026-01-01T00:00:00Z'}}), null);
 
   // 2. Equatorial <-> Horizontal round-trip
   const lat = 40.0, lon = 116.0;

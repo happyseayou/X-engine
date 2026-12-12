@@ -164,6 +164,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "hdf5-metno",
  "hex",
  "libc",
  "num-complex",

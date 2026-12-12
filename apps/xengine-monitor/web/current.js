@@ -1,6 +1,6 @@
 import {
   finite, phase, oriented, quality, History, trend, relativeSeconds,
-  frequency, dataUTC, receiveCounters, formatCompact, findPeak, phaseStats, spectrumGroups, computeZoomRawRange
+  frequency, receiveCounters, formatCompact, findPeak, phaseStats, spectrumGroups, computeZoomRawRange
 } from './model.js';
 import { line, Heatmap, Waterfall, phasor, drawWaterfallOverlay, sparkline, colors } from './plots.js';
 import {
@@ -514,7 +514,7 @@ function updateSubscription(wait = false) {
 $('scienceSource').addEventListener('change', () => {
   clearData();
   fringeSamples = []; fringeKey = '';
-  put('scienceSourceStatus', $('scienceSource').value === 'bgcal_candidate' ? 'bgcal · 等待候选扣除（人工查看）' : $('scienceSource').value === 'bgcal' ? 'bgcal · 等待已应用模板' : 'X 原始输出');
+  put('scienceSourceStatus', $('scienceSource').value === 'bgcal_candidate' ? 'bgcal · 等待候选扣除（人工查看）' : $('scienceSource').value === 'bgcal' ? 'bgcal · 等待已验证扣除预览' : 'X 原始输出');
   updateSubscription(true);
 });
 
@@ -824,7 +824,7 @@ function configure(c) {
   updateMatrixLockVisuals();
   renderTargetChips();
   updateFrequency();
-  put('skyTime', c.sky_time?.mapping_id ? `系统时钟与 PPS · ${c.sky_time.mapping_id}` : 'UTC 映射尚未确认');
+  put('skyTime', c.sky_time?.mapping_id ? `UTC · 系统授时 + PPS · ${c.sky_time.mapping_id}` : c.time_kind === 'relative' ? '仅相对采样时间 · 无 UTC 映射' : '无实测 UTC 映射');
   updateSubscription(true);
 }
 
@@ -953,10 +953,9 @@ function accept(value) {
               } catch {}
             }
             const tInfo = midSample0 ? sample0ToUtcMs(midSample0, catalog, liveGeometry) : null;
-            const utcMs = tInfo?.utcMs ?? Date.now();
-            fringeSamples.push({
+            if (tInfo) fringeSamples.push({
               sequence: s.sequence,
-              utcMs,
+              utcMs: tInfo.utcMs,
               re,
               im,
               amp,
@@ -1008,7 +1007,7 @@ function accept(value) {
     notice(`${obsHz} Hz 状态与矩阵驱动 · 3D、UVW 与条纹预测对比实时计算`);
   } else {
     connection('实时显示');
-    notice(tab === 'fengine' && choices.fengine === 'autos' ? 'X 科学积分 · 输入自功率' : s?.calibration_preview ? '人工查看 · 候选模板未应用' : value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : s?.data_source === 'bgcal' ? 'bgcal 校正输出 · 同窗复均值' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
+    notice(tab === 'fengine' && choices.fengine === 'autos' ? 'X 科学积分 · 输入自功率' : s?.calibration_preview ? '人工查看 · 候选模板未应用' : value.limited ? '带宽受限 · 聚焦读数优先' : profile === 'low' ? '低带宽 · 图表抽样更新' : s?.data_source === 'bgcal' ? '已验证扣除预览 · 同窗复均值' : 'F 输出 SPEC · ' + (tab === 'fengine' ? '短窗抽样' : 'X 科学积分'));
   }
   dirty = true;
 }
@@ -1259,9 +1258,11 @@ function readout(science) {
   put('flags', science.data_source === 'bgcal' && !cell?.mean ? cell?.quality || '本基线未覆盖' : cell?.flags ?? '—');
   if (science.data_source === 'bgcal') {
     $('sourceField').title = science.template_id || '无模板';
-    put('scienceSourceStatus', `bgcal · ${science.calibration_preview ? `候选扣除 / 人工查看 · ${science.calibration_state} · ` : ''}${cell?.mean ? cell.quality === 'AUTO_POWER' ? '自功率（未扣除）' : science.calibration_preview ? '候选信号' : '已校正' : '本基线未覆盖'}`);
+    put('scienceSourceStatus', `bgcal · ${science.calibration_preview ? `候选扣除 / 人工查看 · ${science.calibration_state} · ` : ''}${cell?.mean ? cell.quality === 'AUTO_POWER' ? '自功率（未扣除）' : science.calibration_preview ? '候选信号' : '扣除预览' : '本基线未覆盖'}`);
   } else if (tab === 'science') put('scienceSourceStatus', 'X 原始输出');
-  put('window', `[${science.start_sample0}, ${science.end_sample0})${dataUTC(science.end_sample0, catalog) ? ' · UTC ' + dataUTC(science.end_sample0, catalog) : ''}`);
+  const endTime = sample0ToUtcMs(science.end_sample0, catalog, null);
+  const stamp = endTime?.source === 'sky_time' ? ' · UTC ' + new Date(endTime.utcMs).toISOString() : '';
+  put('window', `[${science.start_sample0}, ${science.end_sample0})${stamp}`);
   put('integration', `${science.duration_ms?.toFixed(6) ?? '—'} ms · ${science.integration_spectra ?? science.expected_spectra ?? '—'} 谱`);
   put('integrationTime', finite(science.duration_ms) ? ' · 积分 ' + Number(science.duration_ms.toFixed(6)) + ' ms' : '');
   put('legend', `目标 ${selected.spectrum_target} − 参考 ${selected.reference}`);
@@ -1805,8 +1806,7 @@ function fPlot(science, fast) {
 
 function resolveObservationContext() {
   const hasLiveArray = Boolean(liveGeometry?.array?.antennas?.length);
-  const usingPreview = obsPreviewMode || !hasLiveArray;
-  if (usingPreview) {
+  if (obsPreviewMode) {
     const presetKey = $('prevPreset')?.value || 'ring8';
     const preset = PREVIEW_PRESETS[presetKey] || PREVIEW_PRESETS.ring8;
     const array = structuredClone(preset.array);
@@ -1835,8 +1835,7 @@ function resolveObservationContext() {
     const inputs = array.antennas.map((a, id) => ({ id, board_id: id < 8 ? 1 : 2, board_input: id % 8, antenna: a.id, polarization: 'X' }));
     return {
       isLive: false,
-      fallbackPreview: !obsPreviewMode && !hasLiveArray,
-      sourceLabel: obsPreviewMode ? '本地演练预览 (非实时)' : '无实时几何 · 演练预览',
+      sourceLabel: '本地演练预览 (非实时)',
       array,
       inputs,
       site: array.origin,
@@ -1855,6 +1854,8 @@ function resolveObservationContext() {
     };
   }
 
+  if (!hasLiveArray || !catalog?.observation_id || catalog.observation_id !== status?.observation_id)
+    return { unavailable: '等待当前观测的阵列几何和接收状态' };
   const array = liveGeometry.array;
   const receiver = liveGeometry.receiver || {};
   const modelContext = sourceModelContext?.receiver_session_id === catalog?.receiver_session_id ? sourceModelContext : null;
@@ -1865,7 +1866,8 @@ function resolveObservationContext() {
   const mode = normalizeObservationMode(receiver);
   const sample0 = status?.latest_sample0 || frame?.science?.end_sample0 || null;
   const timeInfo = sample0ToUtcMs(sample0, catalog, liveGeometry);
-  const baseUtcMs = timeInfo?.utcMs ?? Date.now();
+  if (!timeInfo) return { unavailable: '缺少当前观测的 UTC 映射，暂停天空轨迹和条纹预测。原始可见度仍可在科学视图查看。' };
+  const baseUtcMs = timeInfo.utcMs;
   const anchorCatalog = catalog?.observation_id === status?.observation_id ? catalog : null;
   const anchorUtcMs = mode === 'snapshot' ? snapshotAnchorUtcMs(anchorCatalog, liveGeometry) : null;
   const sourceSpec = sourceUsable ? source.target || null : null;
@@ -1879,11 +1881,10 @@ function resolveObservationContext() {
   const manualChannels = receiver.qualification_step?.channels || null;
   const inputs = catalog?.inputs?.length ? catalog.inputs : (status?.inputs || []);
   const liveActive = status?.state === 'RECEIVING' || Boolean(status?.valid_data);
-  const clockLabel = !timeInfo ? '无 sky_time · 墙钟参考' : timeInfo.qualified ? '硬件已标定 UTC' : `${timeInfo.source} · 非独立TAI标定`;
+  const clockLabel = timeInfo.qualified ? '硬件已标定 UTC' : timeInfo.source === 'sky_time' ? 'UTC · 系统授时 + PPS，未独立标定 TAI' : timeInfo.source === 'tai_anchor' ? 'TAI 参考' : '仿真时间';
 
   return {
     isLive: liveActive,
-    fallbackPreview: false,
     sourceLabel: `${liveActive ? '实时遥测' : '合同几何'} · ${modelMessage}`,
     sourceTimeOffsetMs,
     sourceModel: modelContext,
@@ -1919,6 +1920,16 @@ function fmtDeg(v, digits = 2) {
 function observationPlot() {
   if (!$('obs3dCanvas') || !$('uvwCanvas')) return false;
   const ctxInfo = resolveObservationContext();
+  const grid = document.querySelector('.obs-grid');
+  if (grid) grid.style.display = ctxInfo.unavailable ? 'none' : '';
+  if (ctxInfo.unavailable) {
+    put('obsSourceBadge', '等待观测数据');
+    $('obsSourceBadge')?.classList.remove('live', 'preview');
+    put('obsModeBadge', '—');
+    put('obsNoticeBanner', ctxInfo.unavailable);
+    $('obsNoticeBanner').hidden = false;
+    return false;
+  }
   const spanHours = Number($('obsSpan')?.value || 6);
   const halfHours = spanHours / 2;
   const slider = $('obsTimeSlider');
@@ -1952,9 +1963,6 @@ function observationPlot() {
     if (obsPreviewMode) {
       banner.hidden = false;
       banner.textContent = '演练预览模式（非实时遥测）：当前展示本地设定的观测参数，点击「演练预览」按钮可切回真实节点几何。';
-    } else if (ctxInfo.fallbackPreview) {
-      banner.hidden = false;
-      banner.textContent = '当前后端未上报实时观测几何（可能未启动接收或尚在旧版 X-engine 上）；以下显示默认演练阵列（非实时遥测）。';
     } else if (snapshotPending) {
       banner.hidden = false;
       banner.textContent = '等待冻结模型锚点的 UTC 映射。';
@@ -2017,7 +2025,7 @@ function observationPlot() {
 
   // Map live coherence from science matrix onto antenna pairs if available
   const coherenceMap = new Map();
-  if (!obsPreviewMode && !ctxInfo.fallbackPreview && frame?.science?.matrix?.length && ctxInfo.inputs.length) {
+  if (!obsPreviewMode && frame?.science?.matrix?.length && ctxInfo.inputs.length) {
     for (const cell of frame.science.matrix) {
       const a = ctxInfo.inputs[cell.i]?.antenna, b = ctxInfo.inputs[cell.j]?.antenna;
       if (a && b && a !== b && finite(cell.coherence)) {
@@ -2082,7 +2090,7 @@ function observationPlot() {
     for (const id of ['obsBaselineEnu', 'obsBaselineLen', 'obsUvwVal', 'obsGeomDelay', 'obsDelayRate']) put(id, '—');
   }
 
-  if (!obsPreviewMode && !ctxInfo.fallbackPreview && frame?.science) {
+  if (!obsPreviewMode && frame?.science) {
     const cell = cellFor(targetInputIdx, refInputIdx);
     const ph = oriented(cell, refInputIdx, targetInputIdx);
     put('obsLivePhase', cell ? `${phaseText(ph)} · 相干 ${coherenceText(cell.coherence)}` : '更新基线中…');
@@ -3492,10 +3500,8 @@ for (const id of ['obsSpan', 'obsLayerWavefront', 'obsLayerBelow', 'obsLayerLabe
 for (const id of ['prevPreset', 'prevMode', 'prevSrcRa', 'prevSrcDec', 'prevDcRa', 'prevDcDec', 'prevAz', 'prevEl', 'prevSiteLon', 'prevSiteLat']) {
   const el = $(id);
   if (el) el.oninput = el.onchange = () => {
-    obsPreviewMode = true;
-    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
     if (id === 'prevMode' && el.value === 'snapshot') obsSnapshotAnchorMs = Date.now();
-    if (id === 'prevPreset') syncObsBaselineSelectors(null);
+    if (obsPreviewMode && id === 'prevPreset') syncObsBaselineSelectors(null);
     dirty = true;
   };
 }
@@ -3503,8 +3509,6 @@ if ($('prevDcSameBtn')) {
   $('prevDcSameBtn').onclick = () => {
     $('prevDcRa').value = $('prevSrcRa').value;
     $('prevDcDec').value = $('prevSrcDec').value;
-    obsPreviewMode = true;
-    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
     dirty = true;
   };
 }
@@ -3513,8 +3517,6 @@ if ($('prevDcOffsetBtn')) {
     $('prevMode').value = 'offset_tracking';
     $('prevAz').value = '15';
     $('prevEl').value = '10';
-    obsPreviewMode = true;
-    $('obsPreviewToggle')?.setAttribute('aria-pressed', 'true');
     dirty = true;
   };
 }

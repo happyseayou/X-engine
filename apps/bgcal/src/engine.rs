@@ -25,9 +25,52 @@ pub fn all_pairs(inputs: usize) -> Vec<[usize; 2]> {
     (0..inputs).flat_map(|i| (i + 1..inputs).map(move |j| [i, j])).collect()
 }
 
+/// Freeze the operator's policy with the template. Per-cell and diagnostic
+/// validation must use exactly the same thresholds.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ValidationPolicy {
+    pub min_rows: u64,
+    pub residual_max: f64,
+    pub raw_threshold: f64,
+    pub residual_ratio: f64,
+}
+
+impl Default for ValidationPolicy {
+    fn default() -> Self {
+        Self { min_rows: 8, residual_max: 0.01, raw_threshold: 0.02, residual_ratio: 0.2 }
+    }
+}
+
+impl ValidationPolicy {
+    fn validate(self) -> Result<()> {
+        ensure!((2..=1_000_000).contains(&self.min_rows)
+            && [self.residual_max, self.raw_threshold, self.residual_ratio]
+                .iter().all(|v| (0.0..=1.0).contains(v)), "invalid validation policy");
+        Ok(())
+    }
+
+    fn evaluate(self, ch: &Check) -> (Option<f64>, Option<f64>, bool) {
+        let power = ch.power / ch.raw.weight;
+        let coherent = |f: &Fit| {
+            let e = f.estimate(self.min_rows)?;
+            let value = (e.q.norm() + e.k.norm()) / power;
+            (power > 0. && value.is_finite()).then_some(value)
+        };
+        let raw = coherent(&ch.raw);
+        let residual = coherent(&ch.residual);
+        let ok = raw.zip(residual).is_some_and(|(r, c)| {
+            c <= self.residual_max && (r < self.raw_threshold || c <= r * self.residual_ratio)
+        });
+        (raw, residual, ok)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Reference {
     pub template_id: String,
+    #[serde(default)]
+    pub policy: ValidationPolicy,
     pub start_sample0: String,
     pub train_end_sample0: String,
     pub validation_end_sample0: String,
@@ -36,8 +79,9 @@ pub struct Reference {
     pub background_epoch: Value,
     #[serde(default)]
     pub inspection_only: bool,
-    #[serde(default = "expiry")]
-    pub max_age_seconds: u64,
+    /// Zero disables reminders. Legacy requests supply the old field name.
+    #[serde(default, alias = "max_age_seconds")]
+    pub retrain_after_seconds: u64,
 }
 
 #[cfg(test)]
@@ -50,6 +94,9 @@ pub(crate) mod tests {
     const CONSUMER: &str = "e5100000-0000-4000-8000-000000000002";
     const TEMPLATE: &str = "e5100000-0000-4000-8000-000000000003";
     static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub(crate) fn fixture_models() -> Value {
+        json!({"board_id":1,"session_id":"9","time_mapping_id":"8","configuration_crc32":7,"segments":[{"revision_id":"1","segment_id":"1","reference_sample0":"4096","valid_until_sample0":"1000000000000","channels":(0..8).map(|adc|json!({"adc":adc,"delay_q48":"0","delay_rate_q48":"0","phase_u64":"0","phase_rate_i64":"0"})).collect::<Vec<_>>()}]})
+    }
     pub(crate) fn setup() -> Engine {
         let c = Contract {
             contract_version: 4,
@@ -104,7 +151,7 @@ pub(crate) mod tests {
             fragment_bytes: 8192,
             contract: c,
         };
-        let models = json!({"board_id":1,"session_id":"9","time_mapping_id":"8","configuration_crc32":7,"segments":[{"revision_id":"1","segment_id":"1","reference_sample0":"4096","valid_until_sample0":"1000000000000","channels":(0..8).map(|adc|json!({"adc":adc,"delay_q48":"0","delay_rate_q48":"0","phase_u64":"0","phase_rate_i64":"0"})).collect::<Vec<_>>()}]});
+        let models = fixture_models();
         let root = std::env::temp_dir().join(format!(
             "bgcal-test-{}-{}-{}",
             std::process::id(),
@@ -168,9 +215,10 @@ pub(crate) mod tests {
             provenance: json!({"schema":"xengine.valid-runs.v1","spectrum_origin_sample0":"0","stride":4096,"expected_spectra":count,"valid_runs":[run]}),
         }
     }
-    fn arm(e: &mut Engine) {
+    pub(crate) fn arm(e: &mut Engine) {
         e.reference(Reference {
             template_id: TEMPLATE.into(),
+            policy: ValidationPolicy::default(),
             start_sample0: "0".into(),
             train_end_sample0: (8 * 4096u64 * 16000).to_string(),
             validation_end_sample0: (16 * 4096u64 * 16000).to_string(),
@@ -178,7 +226,7 @@ pub(crate) mod tests {
             source_evidence: json!({"test":"synthetic_visibility_only"}),
             background_epoch: json!({"init":"unit-test"}),
             inspection_only: false,
-            max_age_seconds: 300,
+            retrain_after_seconds: 300,
         })
         .unwrap();
     }
@@ -217,6 +265,27 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&e.root).unwrap();
     }
     #[test]
+    fn policy_is_saved_even_for_a_failed_holdout() {
+        let mut e = setup();
+        arm(&mut e);
+        let mut r = e.reference.clone().unwrap();
+        r.template_id="e5100000-0000-4000-8000-000000000005".into();
+        r.policy.residual_max=-0.1;
+        assert!(e.reference(r.clone()).is_err());
+        r.policy.residual_max=0.0001;
+        e.reference(r).unwrap();
+        for n in 0..16 {
+            e.row(row(n, if n < 8 { 100000 } else { 101000 }, 0)).unwrap();
+        }
+        finish_evidence(&mut e);
+        assert_eq!(e.state,"VALIDATION_FAILED");
+        assert_eq!(e.validation()["policy"]["residual_max"],0.0001);
+        assert!(e.status()["template_sha256"].is_string());
+        assert!(e.status()["validation_sha256"].is_string());
+        std::fs::remove_dir_all(&e.root).unwrap();
+    }
+
+    #[test]
     fn contaminated_holdout_fails_instead_of_rebasing() {
         let mut e = setup();
         arm(&mut e);
@@ -232,12 +301,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn eight_hours_never_expire_a_template_or_stop_correction() {
+        let mut e=setup();arm(&mut e);
+        for n in 0..16 {e.row(row(n,100000,0)).unwrap();}
+        finish_evidence(&mut e);
+        e.activate(TEMPLATE).unwrap();
+        let mut r=e.reference.clone().unwrap();
+        r.retrain_after_seconds=3600;
+        e.reference=Some(r);
+        let n=140640;
+        e.latest=Some(Arc::new(row(n-1,102000,0)));
+        let mut late=row(n,102000,0);
+        e.row(late.clone()).unwrap();
+        assert!(e.prediction.iter().all(Option::is_none));
+        let mut newer=fixture_models();
+        let seg=&mut newer["segments"][0];
+        seg["segment_id"]=json!("2");
+        seg["valid_until_sample0"]=json!("10000000000000");
+        e.bank.ingest(&newer).unwrap();
+        late=row(n+1,102000,0);
+        let ctx=&mut late.provenance["valid_runs"][0]["contexts"][0];
+        ctx["correction_id"]=json!(2);
+        ctx["model_valid_until_sample0"]=json!(10000000000000u64);
+        e.row(late).unwrap();
+        assert!(e.reminder_due());
+        assert_eq!(e.state,"ACTIVE");
+        assert!(e.prediction.iter().any(Option::is_some));
+        e.reference.as_mut().unwrap().retrain_after_seconds=0;
+        assert!(!e.reminder_due());
+        std::fs::remove_dir_all(&e.root).unwrap();
+    }
+
+    #[test]
     fn day_long_inspection_keeps_frozen_candidate_and_cannot_activate() {
         let mut e=setup();arm(&mut e);
         let mut r=e.reference.clone().unwrap();
         r.template_id="e5100000-0000-4000-8000-000000000005".into();
-        r.max_age_seconds=86400;
-        assert!(e.reference(r.clone()).is_err());
+        r.retrain_after_seconds=604801;assert!(e.reference(r.clone()).is_err());r.retrain_after_seconds=86400;
         r.inspection_only=true;e.reference(r).unwrap();
         for n in 0..17 {e.row(row(n,100000,0)).unwrap();}
         finish_evidence(&mut e);
@@ -246,13 +346,13 @@ pub(crate) mod tests {
         assert!(!e.active);
         assert_eq!(e.snapshot([0,1],3164,false).unwrap()["cells"][0]["quality"],"CANDIDATE");
         e.latest=Some(Arc::new(row(25000,100000,0)));
-        assert!(!e.expired());
+        assert!(!e.reminder_due());
         e.latest=Some(Arc::new(row(500000,100000,0)));
-        assert!(e.expired());
+        assert!(e.reminder_due());
         std::fs::remove_dir_all(&e.root).unwrap();
     }
 
-    fn finish_evidence(e: &mut Engine) {
+    pub(crate) fn finish_evidence(e: &mut Engine) {
         if let Some(worker) = e.template_writer.take() {
             e.template_written = Some(worker.join().unwrap());
         }
@@ -340,7 +440,7 @@ pub(crate) mod tests {
         e.template_written = None;
         e.template_writer = Some(std::thread::spawn(move || {
             wait.recv().unwrap();
-            Ok(())
+            Ok("test".into())
         }));
         assert!(e.activate(TEMPLATE).is_err());
         e.row(row(16, 100000, 0)).unwrap();
@@ -353,16 +453,13 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&e.root).unwrap();
     }
 }
-fn expiry() -> u64 {
-    300
-}
 #[derive(Clone, Default, Serialize)]
 struct Check {
     raw: Fit,
     residual: Fit,
     power: f64,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Cell {
     pair: [usize; 2],
     bin: u32,
@@ -395,8 +492,9 @@ pub struct Engine {
     active: bool,
     validated: BTreeSet<CellKey>,
     frozen_at: Option<Instant>,
-    template_writer: Option<std::thread::JoinHandle<std::result::Result<(), String>>>,
-    template_written: Option<std::result::Result<(), String>>,
+    template_writer: Option<std::thread::JoinHandle<std::result::Result<String, String>>>,
+    template_written: Option<std::result::Result<String, String>>,
+    validation_sha256: Option<String>,
     pub root: PathBuf,
     pub partial_reference_rows: u64,
     pub model_rejected_rows: u64,
@@ -459,6 +557,7 @@ impl Engine {
             frozen_at: None,
             template_writer: None,
             template_written: None,
+            validation_sha256: None,
             root,
             partial_reference_rows: 0,
             model_rejected_rows: 0,
@@ -470,6 +569,7 @@ impl Engine {
     pub fn reference(&mut self, r: Reference) -> Result<Value> {
         self.poll_template_writer()?;
         ensure!(self.template_writer.is_none(), "prior template evidence is still being persisted");
+        r.policy.validate()?;
         xengine_output::visibility::uuid_bytes(&r.template_id)?;
         ensure!(
             r.source_off
@@ -487,8 +587,8 @@ impl Engine {
         let d = decimal(&r.validation_end_sample0)?;
         ensure!(
             a >= start && a < b && b < d && d <= end
-                && (1..=if r.inspection_only {86400} else {3600}).contains(&r.max_age_seconds),
-            "invalid reference range/age"
+                && r.retrain_after_seconds <= 604800,
+            "invalid reference range or reminder interval"
         );
         ensure!(
             self.latest.as_ref().is_none_or(|row| a >= row.end),
@@ -519,6 +619,7 @@ impl Engine {
         self.active = false;
         self.frozen_at = None;
         self.template_written = None;
+        self.validation_sha256 = None;
         self.state = "REFERENCE_ARMED".into();
         self.error = None;
         Ok(self.status())
@@ -533,7 +634,7 @@ impl Engine {
     pub fn activate(&mut self, template: &str) -> Result<Value> {
         self.poll_template_writer()?;
         ensure!(!self.reference.as_ref().is_some_and(|r|r.inspection_only),"inspection-only reference cannot be activated");
-        ensure!(matches!(self.template_written, Some(Ok(()))), "frozen template evidence is not durable yet");
+        ensure!(matches!(self.template_written, Some(Ok(_))), "frozen template evidence is not durable yet");
         ensure!(
             self.reference
                 .as_ref()
@@ -541,27 +642,29 @@ impl Engine {
                 && self.state == "VALIDATED",
             "independent validation has not passed for this template"
         );
-        ensure!(!self.expired(), "reference expired");
+        let policy = self.reference.as_ref().unwrap().policy;
         self.validated = self
             .checks
             .iter()
-            .filter(|(_, ch)| Self::check_passes(ch))
+            .filter(|(_, ch)| policy.evaluate(ch).2)
             .map(|(key, _)| key.clone())
             .collect();
         self.active = true;
         self.state = "ACTIVE".into();
         Ok(self.status())
     }
-    fn expired(&self) -> bool {
+    fn reminder_due(&self) -> bool {
+        self.latest.as_ref().is_some_and(|row| self.reminder_due_at(row.end))
+    }
+    pub(crate) fn reminder_due_at(&self, sample: u64) -> bool {
         self.reference
             .as_ref()
-            .zip(self.latest.as_ref())
-            .is_some_and(|(r, row)| {
-                decimal(&r.train_end_sample0)
-                    .is_ok_and(|end| row.end.saturating_sub(end) > r.max_age_seconds * 320_000_000)
+            .is_some_and(|r| {
+                r.retrain_after_seconds > 0 && decimal(&r.train_end_sample0)
+                    .is_ok_and(|end| sample.saturating_sub(end) >= r.retrain_after_seconds * 320_000_000)
             })
     }
-    fn epoch(&self, runs: &[ValidRun]) -> Result<Value> {
+    pub(crate) fn epoch(&self, runs: &[ValidRun]) -> Result<Value> {
         let mut boards: BTreeMap<u16, Value> = BTreeMap::new();
         for run in runs {
             for (bi, b) in self.manifest.contract.boards.iter().enumerate() {
@@ -599,9 +702,30 @@ impl Engine {
             json!({"boards":boards,"receiver_session_id":self.manifest.receiver_session_id,"owner_generation":self.manifest.contract.owner_generation}),
         )
     }
+    /// Replay uses exactly the same hardware epoch and model support checks
+    /// as live preview. It never starts a trainer or writes a new reference.
+    pub(crate) fn restore_cells(&mut self, artifact: &Value, report: &Value, candidate: bool) -> Result<()> {
+        let epoch = &artifact["actual_epoch"];
+        ensure!(epoch.is_object(), "missing training epoch");
+        let list = artifact["cells"].as_array().context("template cells missing")?;
+        let mask = hex::decode(report["validated_bitmap_hex"].as_str().context("missing validation mask")?)?;
+        ensure!(!list.is_empty() && list.len() <= MAX_REFERENCE_CELLS && mask.len() == list.len().div_ceil(8), "invalid template dimensions");
+        for (i, row) in list.iter().enumerate() {
+            let cell: Cell = serde_json::from_value(row.clone())?;
+            let k = key(cell.pair, cell.bin, &cell.state);
+            ensure!(self.cells.insert(k,cell).is_none(), "duplicate cell");
+            if mask[i/8] & (1 << (i%8)) != 0 { self.validated.insert(k); }
+        }
+        self.frozen = true;
+        self.actual_epoch = Some(epoch.clone());
+        self.active = !candidate;
+        self.state = if candidate {"CANDIDATE"} else {"ACTIVE"}.into();
+        Ok(())
+    }
+
     fn freeze(&mut self) -> Result<()> {
         for (k, fit) in &self.fits {
-            if let Some(estimate) = fit.estimate(8) {
+            if let Some(estimate) = fit.estimate(self.reference.as_ref().unwrap().policy.min_rows) {
                 self.cells.insert(
                     *k,
                     Cell {
@@ -630,16 +754,18 @@ impl Engine {
         let r = self.reference.as_ref().unwrap().clone();
         let cells = self.cells.values().cloned().collect::<Vec<_>>();
         let manifest_sha256 = self.manifest.sha256()?;
+        let manifest = self.manifest.clone();
         let actual_epoch = self.actual_epoch.clone();
         let path = self.root.join("templates").join(format!("{}.json", r.template_id));
         self.template_writer = Some(std::thread::Builder::new().name("bgcal-evidence".into()).spawn(move || {
             // Linux nice is per thread; inherit the bgcal CPU affinity.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19); }
-            let persist = || -> Result<()> {
-                let artifact = json!({"schema":"bgcal.template.v1","reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,
+            let persist = || -> Result<String> {
+                let artifact = json!({"schema":"bgcal.template.v2","manifest":manifest,"reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,
                     "model_arithmetic":"RTL Q48/Q16 rounding; within-state linear phasor sum; fine quantization phase error <= 4.8e-5 rad per pair; finite CORDIC/IQ rounding qualified by holdout"});
                 let sha = digest(&artifact)?;
-                super::atomic_json(&path, &json!({"sha256":sha,"template":artifact}))
+                super::atomic_json(&path, &json!({"sha256":sha,"template":artifact}))?;
+                Ok(sha)
             };
             persist().map_err(|e| format!("{e:#}"))
         })?);
@@ -725,7 +851,6 @@ impl Engine {
         let mut coarse_states = vec![None; row.count.len()];
         let mut quality = vec!["NOT_SELECTED"; row.count.len()];
         let mut model_reject = false;
-        let expired = self.expired();
         for &pair in &self.selected {
             let [i, j] = pair;
             let p = pair_index(n, i, j);
@@ -804,13 +929,11 @@ impl Engine {
                 let predicted = if self.frozen { self.predict(pair, bin, &support, count) } else { None };
                 if let Some(bg) = predicted {
                     quality[ix] = "CANDIDATE";
-                    if self.state != "INVALIDATED" && !expired {
+                    if self.state != "INVALIDATED" {
                         predictions[ix] = Some(bg);
                     }
-                    if self.active && !expired {
+                    if self.active {
                         quality[ix] = "APPLIED";
-                    } else if expired {
-                        quality[ix] = "EXPIRED";
                     }
                     if validate && single_state.is_some() {
                         // Autos are usable for normalization only with the exact
@@ -867,18 +990,29 @@ impl Engine {
             let report = self.validation();
             let ok = report["passed"] == true;
             self.validation_result = Some(report.clone());
+            // Preserve the independent decision for every fitted state. Only
+            // diagnostic summaries are returned over the control plane.
+            let mut stored = report;
+            let mut bits = vec![0u8; self.cells.len().div_ceil(8)];
+            let policy = self.reference.as_ref().unwrap().policy;
+            for (i, key) in self.cells.keys().enumerate() {
+                if self.checks.get(key).is_some_and(|ch| policy.evaluate(ch).2) {
+                    bits[i / 8] |= 1 << (i % 8);
+                }
+            }
+            stored["validated_bitmap_hex"] = json!(hex::encode(bits));
+            stored["manifest_sha256"] = json!(self.manifest.sha256()?);
+            let hash = digest(&stored)?;
+            stored["validation_sha256"] = json!(hash);
             super::atomic_json(
                 &self.root.join("validation").join(format!(
                     "{}.json",
                     self.reference.as_ref().unwrap().template_id
                 )),
-                &report,
+                &stored,
             )?;
+            self.validation_sha256 = Some(hash);
             self.state = if ok { "VALIDATED" } else { "VALIDATION_FAILED" }.into();
-        }
-        if self.active && self.expired() {
-            self.active = false;
-            self.state = "EXPIRED".into();
         }
         if self.rows.is_multiple_of(32) {
             self.bank
@@ -890,6 +1024,7 @@ impl Engine {
     }
     pub fn validation(&self) -> Value {
         if let Some(report) = &self.validation_result { return report.clone(); }
+        let policy = self.reference.as_ref().map(|r| r.policy).unwrap_or_default();
         let diagnostics = [3073, 3134, 3163, 3164, 3165, 3182, 3328, 3800];
         let mut cells = Vec::new();
         let mut passed = true;
@@ -908,16 +1043,7 @@ impl Engine {
                     continue;
                 }
                 for (k, ch) in checks {
-                    let power = ch.power / ch.raw.weight;
-                    let coherent = |f: &Fit| {
-                        let e = f.estimate(8)?;
-                        Some((e.q.norm() + e.k.norm()) / power)
-                    };
-                    let raw = coherent(&ch.raw);
-                    let corrected = coherent(&ch.residual);
-                    let ok = raw
-                        .zip(corrected)
-                        .is_some_and(|(r, c)| c <= 0.01 && (r < 0.02 || c <= r * 0.2));
+                    let (raw, corrected, ok) = policy.evaluate(ch);
                     passed &= ok;
                     cells.push(json!({"key":key_text(k),"raw_coherent_bound":raw,"corrected_coherent_bound":corrected,"rows":ch.raw.rows.to_string(),"passed":ok}));
                 }
@@ -930,27 +1056,22 @@ impl Engine {
                 diagnostics.contains(&cell.bin) && !self.checks.contains_key(*key)
             })
             .count();
-        json!({"schema":"bgcal.validation.v1","template_id":self.reference.as_ref().map(|r|&r.template_id),"passed":passed && !cells.is_empty() && absent==0,"cells":cells,"unvalidated_diagnostic_states":absent,"validated_cells":self.checks.values().filter(|ch|Self::check_passes(ch)).count(),
+        json!({"schema":"bgcal.validation.v1","policy":policy,"template_id":self.reference.as_ref().map(|r|&r.template_id),"passed":passed && !cells.is_empty() && absent==0,"cells":cells,"unvalidated_diagnostic_states":absent,"validated_cells":self.checks.values().filter(|ch|policy.evaluate(ch).2).count(),
             "qualification":"independent complex-background engineering gate; delay-FFT and source-on gates are separate","template_frozen":self.frozen})
     }
-    fn check_passes(ch: &Check) -> bool {
-        let power = ch.power / ch.raw.weight;
-        let coherent = |f: &Fit| {
-            let e = f.estimate(8)?;
-            Some((e.q.norm() + e.k.norm()) / power)
-        };
-        coherent(&ch.raw)
-            .zip(coherent(&ch.residual))
-            .is_some_and(|(r, c)| c <= 0.01 && (r < 0.02 || c <= r * 0.2))
-    }
     pub fn status(&self) -> Value {
-        json!({"schema":"bgcal.status.v1","product_schema":SCHEMA,"state":self.state,"error":self.error,"receiving":!self.stop && self.rows>0,"rows_received":self.rows.to_string(),
+        json!({"schema":"bgcal.status.v1","policy_version":2,"age_policy":"reminder_only",
+            "retraining_suggested":self.reminder_due(),
+            "template_sha256":self.template_written.as_ref().and_then(|v|v.as_ref().ok()),
+            "validation_sha256":self.validation_sha256,"product_schema":SCHEMA,"state":self.state,
+            "error":self.error,"receiving":!self.stop && self.rows>0,"rows_received":self.rows.to_string(),
             "stream_id":self.manifest.stream_id,"observation_id":self.manifest.observation_id,"receiver_session_id":self.manifest.receiver_session_id,"owner_id":self.manifest.owner_id,"owner_generation":self.manifest.contract.owner_generation,
             "manifest_sha256":self.manifest.sha256().ok(),"template_id":self.reference.as_ref().map(|r|&r.template_id),"reference":self.reference,"inspection_only":self.reference.as_ref().is_some_and(|r|r.inspection_only),
-            "template_cells":self.cells.len(),"template_evidence":match &self.template_written {Some(Ok(()))=>"DURABLE",Some(Err(_))=>"FAILED",None if self.template_writer.is_some()=>"PENDING",None=>"NOT_FROZEN"},"selected_pairs":self.selected,"active":self.active,"frozen":self.frozen,"age_seconds":self.latest.as_ref().zip(self.reference.as_ref()).map(|(row,r)|row.end.saturating_sub(decimal(&r.train_end_sample0).unwrap()) as f64/320e6),
+            "template_cells":self.cells.len(),"template_evidence":match &self.template_written {Some(Ok(_))=>"DURABLE",Some(Err(_))=>"FAILED",None if self.template_writer.is_some()=>"PENDING",None=>"NOT_FROZEN"},"selected_pairs":self.selected,"active":self.active,"frozen":self.frozen,"age_seconds":self.latest.as_ref().zip(self.reference.as_ref()).map(|(row,r)|row.end.saturating_sub(decimal(&r.train_end_sample0).unwrap()) as f64/320e6),
             "latest_start_sample0":self.latest.as_ref().map(|r|r.start.to_string()),"latest_end_sample0":self.latest.as_ref().map(|r|r.end.to_string()),"last_row_ms":self.last_row_ms,"max_row_ms":self.max_row_ms,
             "model_rejected_rows":self.model_rejected_rows.to_string(),"partial_reference_rows":self.partial_reference_rows.to_string(),"validation":self.validation_result})
     }
+    #[cfg(test)]
     pub fn snapshot(&self, pair: [usize; 2], focus: u32, full: bool) -> Result<Value> {
         self.snapshot_bins(pair, focus, full, None)
     }

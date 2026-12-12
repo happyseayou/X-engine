@@ -52,19 +52,31 @@ def time_anchor(contract):
     model = science.get("model") or {}
     sky = science.get("sky_time") or model.get("sky_time") or {}
     anchors = []
-    if sky.get("source") == "system_pps":
-        require(sky.get("mapping_id"), "measured sky time lacks a mapping ID")
-        offsets = science.get("raw_sample0_offsets") or model.get("raw_sample0_offsets") or {}
+    requested = ((science.get("environment") or {}).get("sky_time") or {}).get("source")
+    if requested == "system_pps" or sky.get("source") == "system_pps":
+        require(sky.get("source") == "system_pps" and unsigned(sky.get("mapping_id")) > 0,
+                "measured sky UTC lacks a mapping ID")
+        if model.get("sky_time") is not None:
+            require(model["sky_time"] == sky, "receiver and writer UTC mappings disagree")
+        offsets = science.get("raw_sample0_offsets")
+        if offsets is None:
+            offsets = model.get("raw_sample0_offsets") or {}
+        if model.get("raw_sample0_offsets") is not None:
+            require(model["raw_sample0_offsets"] == offsets, "receiver and writer PPS offsets disagree")
         for board in contract["boards"]:
             name = str(board["board_id"])
             evidence = sky.get("boards", {}).get(name, {})
             require(evidence.get("utc_label_source") == "synchronized_system_clock",
                     f"board {name} lacks qualified PPS UTC labels")
+            require(len(contract["boards"]) == 1 or name in offsets,
+                    f"board {name} lacks a committed PPS epoch offset")
+            utc_ns = unsigned(evidence.get("anchor_utc_ns"))
+            require(utc_ns > 0 and utc_ns % SECOND_NS == 0, f"board {name} lacks an integer UTC second")
             common = (unsigned(evidence.get("anchor_raw_sample0"))
-                      - int(offsets.get(name, "0"))
+                      - unsigned(offsets.get(name, "0"))
                       - unsigned(board["local_anchor_sample0"])
                       + unsigned(board["common_anchor_sample0"]))
-            anchors.append((common, pps_utc_to_tai(unsigned(evidence.get("anchor_utc_ns")))))
+            anchors.append((common, pps_utc_to_tai(utc_ns)))
         origin = "system_pps"
     else:
         declared = {row["board_id"]: row["time"] for row in model.get("board_times", [])}

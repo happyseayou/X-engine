@@ -318,6 +318,13 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
                 assert_eq!(reviewed["rows"], 2);
                 assert_eq!(reviewed["complete"], true);
                 let file = hdf5::File::open(&path).unwrap();
+                let offsets=file.dataset("events/index").unwrap().read_raw::<u64>().unwrap();
+                let events=file.dataset("events/bytes").unwrap().read_raw::<u8>().unwrap();
+                let change=offsets.chunks_exact(2).map(|ix|{
+                    let at=ix[0] as usize;
+                    serde_json::from_slice::<Value>(&events[at..at+ix[1] as usize]).unwrap()
+                }).find(|event|event["type"]=="integration_scheduled").unwrap();
+                assert_eq!(change["before_row"],"1");
                 let expected = [
                     product(&manifest, 0, 4, 1, false),
                     product(&manifest, 4, 3, 2, true),
@@ -440,7 +447,7 @@ fn ms_prepare_requires_utc_and_phase_center() {
                 .contains(if bad == "time" {
                     "UTC mapping"
                 } else {
-                    "ICRS phase center"
+                    "ICRS or Az/El phase center"
                 }),
             "{result}"
         );

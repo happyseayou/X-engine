@@ -42,8 +42,12 @@ export function sample0ToUtcMs(sample0, catalog, geometry) {
     const anchorUtcNs = parseBigInt(m?.anchor_utc_ns);
     const anchorRaw = parseBigInt(m?.anchor_raw_sample0);
     if (anchorUtcNs !== null && anchorRaw !== null) {
-      const offset = parseBigInt(catalog.raw_sample0_offsets?.[key]) ?? 0n;
-      const raw = rawSample + offset;
+      const board = catalog.boards?.[0];
+      const local = parseBigInt(board?.local_anchor_sample0 ?? '0');
+      const common = parseBigInt(board?.common_anchor_sample0 ?? '0');
+      const offset = parseBigInt(catalog.raw_sample0_offsets?.[key] ?? (catalog.boards?.length > 1 ? null : '0'));
+      if (offset === null || local === null || common === null) return null;
+      const raw = rawSample - common + local + offset;
       const ns = anchorUtcNs + (raw - anchorRaw) * 1000000000n / BigInt(RAW_HZ);
       return {
         utcMs: Number(ns / 1000000n),
@@ -52,12 +56,14 @@ export function sample0ToUtcMs(sample0, catalog, geometry) {
       };
     }
   }
-  const anchor = geometry?.receiver?.time_anchor || geometry?.source?.time_anchor;
+  // A virtual source clock cannot date a hardware receiver's integrations.
+  if (catalog?.time_kind === 'relative' || catalog?.sky_time?.source === 'system_pps') return null;
+  const anchor = geometry?.receiver?.time_anchor;
   if (rawSample !== null && anchor && (anchor.kind === 'simulated' || anchor.kind === 'tai' || anchor.kind === 'utc')) {
     const taiNs = parseBigInt(anchor.anchor_tai_ns);
     const anchorS0 = parseBigInt(anchor.anchor_sample0);
     if (taiNs !== null && taiNs > 0n && anchorS0 !== null) {
-      const rate = BigInt(catalog?.sample_rate_hz ? RAW_HZ : RAW_HZ);
+      const rate = BigInt(RAW_HZ);
       const nsTai = taiNs + (rawSample - anchorS0) * 1000000000n / rate;
       const nsUtc = anchor.kind === 'utc' ? nsTai : nsTai - TAI_MINUS_UTC_NS;
       return {
@@ -67,11 +73,11 @@ export function sample0ToUtcMs(sample0, catalog, geometry) {
       };
     }
   }
-  if (geometry?.time?.utc) {
+  if (geometry?.time?.kind === 'simulated' && geometry.time.utc && rawSample !== null) {
     const ms = Date.parse(geometry.time.utc);
     if (Number.isFinite(ms)) {
-      const s0 = rawSample !== null ? Number(rawSample) / RAW_HZ * 1000 : 0;
-      return { utcMs: ms + (Number.isFinite(s0) && s0 < 86400e3 ? s0 : 0), source: 'contract_utc', qualified: false };
+      const elapsedMs = Number(rawSample * 1000n / BigInt(RAW_HZ));
+      return { utcMs: ms + elapsedMs, source: 'contract_utc', qualified: false };
     }
   }
   return null;
