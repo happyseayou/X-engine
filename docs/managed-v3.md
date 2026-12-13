@@ -162,9 +162,51 @@ scalar cells remain checked; no table lookup is repeated for each of 256 bins.
 CPU packet headers occupy their own contiguous array. The CUDA-visible ring
 contains only page-aligned IQ slots; publication and reuse still use the same
 SPSC Release/Acquire cursors, with reuse only after CUDA finishes. Managed startup
-prefaults writable header/IQ pages on the pinned compute thread, locks CPU header
-pages, and registers/pins IQ with CUDA before RX admission. Setup fails closed
-if those preparations fail. These allocations grant no execution approvals.
+prefaults and explicitly locks the writable CPU header and IQ pages with
+`mlock` on the compute thread. It registers IQ with CUDA, warms the device,
+then checks every address range against `/proc/self/smaps` before RX admission.
+The covering VMAs must have `lo` set and full `Rss` and `Locked` coverage.
+Startup fails if the lock budget, CUDA registration or readback fails.
+The service needs sufficient `LimitMEMLOCK` for IQ plus headers. Unmapping
+the rings releases the locks. Registration by itself is insufficient evidence
+on host-page-table GPUs. These allocations grant no execution approvals.
+
+The managed status field `compute.host_pages` reports registration,
+`iq_locked_bytes`, `iq_resident_bytes` and `header_locked_bytes` separately.
+The former constant `iq_pinned_by_cuda` is retired. No IQ or virtual addresses
+are included. Readback describes admission only.
+
+Both fixed-time and integer-spectrum paths populate cumulative
+`compute.pipeline.timing.gpu_ms` with wall time inside the synchronous CUDA
+accumulation call, including submission and stream synchronization.
+`integration_ms` covers host integration and metadata, including window readback
+and publication, excluding that accumulation call. Subtract two readings
+and divide by the difference in completed batches to estimate mean batch
+latency. This metric includes device waits and cannot isolate kernel time.
+
+`compute.diagnostics` updates about once per second on the managed node.
+`last_batch` includes preparation work, time waiting for a ready batch,
+the CUDA and host times, directly measured view-lock waits, inter-release
+time and maximum route depth just before release. Preparation can overlap
+device work, and waiting for a ready batch can include waiting for input.
+Lock waits overlap their enclosing host stage. The first inter-release
+interval is null. `latest_sample` reports route depths and deltas from
+process, cgroup v2 and shared UVM bottom-half counters. Missing counters or
+a change of UVM task produce null deltas. A UVM counter alone cannot identify
+a specific device access or establish causality.
+
+An independent worker receives bounded, nonblocking telemetry. During
+science reception a rising peak depth above one quarter of a route ring,
+or an increase in user ring drops, triggers an atomic snapshot under
+`<data_root>/diagnostics/ring/<observation digest>/`. Each incident includes
+up to 2048 prior batch entries and 32 system samples. Further triggers during
+the next 30 seconds share the same incident. The worker atomically replaces
+the initial snapshot with up to 4096 recent batches and 65 samples on
+completion or shutdown. At most 32 incidents are written per receiver.
+Check `latest_path`, `error`, and `telemetry_batches_missed` for evidence gaps.
+A saturated telemetry channel only sheds diagnostic data.
+
+
 100/200/500/1000 ms recordings merge exact sums/counts and valid-time provenance.
 Multiple recordings reuse the live receiver and GPU allocation. A future record
 start must be on the origin-relative base grid. No second continuous one-second

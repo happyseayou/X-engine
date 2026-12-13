@@ -1,6 +1,8 @@
 //! Bounded single-producer/single-consumer rings. Kernel transport remains
 //! TPACKET_V3; no XDP program or second receiver is installed.
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+mod residency;
+pub(crate) use residency::verify_host_pages;
 use std::{
     collections::BTreeMap,
     ptr::NonNull,
@@ -73,15 +75,16 @@ impl Ring {
         })
     }
     /// Managed startup only: fault writable pages before admitting packets.
-    /// CPU headers stay resident; the subsequent CUDA registration pins IQ.
+    /// On GPUs using host page tables, registration alone need not lock IQ.
     pub fn prepare_host_pages(&self) -> Result<()> {
-        for (p,bytes) in [(self.base.as_ptr().cast(),self.bytes),(self.headers.as_ptr().cast(),self.header_bytes)] {
+        for (name,p,bytes) in [("IQ",self.base.as_ptr().cast(),self.bytes),("headers",self.headers.as_ptr().cast(),self.header_bytes)] {
             if unsafe {libc::madvise(p,bytes,libc::MADV_POPULATE_WRITE)} != 0 {
-                return Err(std::io::Error::last_os_error().into());
+                return Err(std::io::Error::last_os_error()).with_context(||format!("prefault {name} ({bytes} bytes)"));
             }
-        }
-        if unsafe {libc::mlock(self.headers.as_ptr().cast(),self.header_bytes)} != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            // The lifetime of each lock is the lifetime of the mmap (munmap on drop).
+            if unsafe {libc::mlock(p,bytes)} != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(||format!("mlock {name} ({bytes} bytes), check LimitMEMLOCK"));
+            }
         }
         Ok(())
     }

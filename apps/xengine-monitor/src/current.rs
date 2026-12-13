@@ -62,6 +62,12 @@ pub async fn run(url: String, listen: String, boards: Option<PathBuf>) -> Result
                 )
             }),
         )
+        .route("/performance.js", get(|| async {
+            ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8"), (header::CACHE_CONTROL,"no-cache")], include_str!("../web/performance.js"))
+        }))
+        .route("/performance.css", get(|| async {
+            ([(header::CONTENT_TYPE,"text/css; charset=utf-8"), (header::CACHE_CONTROL,"no-cache")], include_str!("../web/performance.css"))
+        }))
         .route(
             "/model.js",
             get(|| async {

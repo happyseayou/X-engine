@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>X-engine · 实时信号监视</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/performance.css">
 </head>
 <body>
 <header class="console">
@@ -476,59 +477,125 @@
   </section>
 
   <section id="overview" class="workspace" hidden>
-    <div class="overview-metrics">
-      <div class="metric-card"><span>接收状态</span><b id="state">—</b></div>
-      <div class="metric-card"><span>mswriter 录制</span><b id="recording">—</b></div>
-      <div class="metric-card"><span>频率分片</span><b id="blocks">—</b></div>
-      <div class="metric-card"><span>输入</span><b id="inputCount">—</b></div>
+    <div id="nodePerformance">
+      <div class="perf-toolbar">
+        <h2>节点性能</h2>
+        <span id="perfTime" class="muted" role="status">等待采样</span>
+        <div class="perf-tools">
+          <div class="perf-ranges" role="group" aria-label="性能趋势时间范围">
+            <button data-duration="60" aria-pressed="true">1 分钟</button>
+            <button data-duration="300" aria-pressed="false">5 分钟</button>
+            <button data-duration="900" aria-pressed="false">15 分钟</button>
+          </div>
+          <button id="perfExport" disabled title="导出当前时间范围的采样数据">导出 CSV</button>
+        </div>
+      </div>
+      <div id="perfAlert" role="status" hidden></div>
+      <div class="perf-resources">
+        <article class="perf-resource cpu" data-resource="cpu">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9 9h6v6H9zM8 1v3m8-3v3M8 20v3m8-3v3M1 8h3m-3 8h3M20 8h3m-3 8h3"/></svg>CPU 利用率</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="CPU 利用率趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource gpu" data-resource="gpu">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h19v13H2zM6 18v3h10v-3M6 10v4m4-6v6m4-4v4m4-6v6"/></svg>GPU 利用率</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="GPU 利用率趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource memory" data-resource="memory">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v13H2zM5 9v5m4-5v5m4-5v5m4-5v5M6 18v3m4-3v3m4-3v3m4-3v3"/></svg>内存占用</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="内存占用趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource write" data-resource="write">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14l3 10v5H2v-5zM2 13h20M6 16h2m3 0h1"/></svg>磁盘写入</h3>
+          <div class="perf-reading"><b>—</b> <span>MiB/s</span></div>
+          <canvas role="img" aria-label="磁盘写入趋势"></canvas><p class="muted">—</p>
+        </article>
+      </div>
+      <div class="perf-panels">
+        <article class="perf-plot" data-plot="net">
+          <div class="perf-heading"><h3 title="数据网口的系统计数差分，包含未选频块。X 处理速率仅计实际消费的包。">数据口接收</h3><div class="perf-reading"><b>—</b> <span>Gbit/s</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="数据口接收趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="timing">
+          <div class="perf-heading"><h3 title="GPU 批均值由累计同步耗时增量除以新增批数。准备和积分是最新一批的采样，准备可与计算重叠。">批次处理耗时</h3><div class="perf-reading"><b>—</b> <span>ms</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="批次处理耗时趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="ring">
+          <div class="perf-heading"><h3 title="各路取最大值。峰值为诊断采样周期内的最高深度。占用按锁页 IQ 字节数、每包载荷和路由数换算。">用户态队列</h3><div class="perf-reading"><b>—</b> <span>%</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="用户态队列趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="cadence">
+          <div class="perf-heading"><h3 title="最新采样批次与前一批的归还间隔。等待含等待输入的时间。到达间隔按配置的满批谱数计算。">槽位归还间隔</h3><div class="perf-reading"><b>—</b> <span>ms</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="槽位归还间隔趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+      </div>
+      <div class="perf-panels">
+        <article class="perf-info">
+          <div class="perf-heading"><h3>CPU 核心负载</h3><span class="muted perf-extra">系统占用 · 标注 X 线程绑定</span></div>
+          <div id="perfCores">等待采样</div>
+        </article>
+        <article class="perf-info">
+          <div class="perf-heading"><h3>接收质量与诊断</h3><span class="perf-extra" id="perfCoverage">—</span></div>
+          <dl id="perfHealth"></dl>
+          <div id="perfIncident" hidden></div>
+        </article>
+      </div>
     </div>
-    <article class="writer" aria-label="mswriter 录制状态">
-      <div class="plot-title"><h2>独立录制器</h2><span class="muted">计数单位为积分窗口</span></div>
-      <div id="recordingDetails">正在读取独立 mswriter 状态</div>
-    </article>
-    <div class="view-grid">
+    <div class="perf-bottom">
+      <article class="writer" aria-label="mswriter 录制状态">
+        <div class="plot-title"><h2>mswriter 录制</h2><b id="recording">—</b><span class="muted">计数单位为积分窗口</span></div>
+        <div id="recordingDetails">正在读取独立 mswriter 状态</div>
+      </article>
       <article>
-        <div class="plot-title table-toolbar">
-          <h2>输入映射</h2>
-          <div class="controls">
+        <div class="plot-title"><h2>接收完整性 · 本次观测</h2><b id="state">—</b></div>
+        <div id="receiveLoss" class="counter-grid">—</div>
+        <div class="muted" id="integrity">—</div>
+      </article>
+    </div>
+    <div class="perf-bottom">
+      <details class="inspector-detail" id="inputDetails">
+        <summary><span>输入映射 · <span id="inputCount">—</span> · 频块 <span id="blocks">—</span></span></summary>
+        <div class="detail-body">
+          <div class="controls table-toolbar">
             <div id="boardFilterPills" class="board-pills"></div>
             <input id="inputFilter" type="search" placeholder="筛选天线 / 板卡 / ADC" aria-label="筛选输入映射">
           </div>
-        </div>
-        <div class="table-wrap mapping">
-          <table>
-            <thead>
-              <tr><th>输入</th><th>天线 / 极化</th><th>板卡</th><th>ADC</th></tr>
-            </thead>
+          <div class="table-wrap mapping"><table>
+            <thead><tr><th>输入</th><th>天线 / 极化</th><th>板卡</th><th>ADC</th></tr></thead>
             <tbody id="inputs"></tbody>
-          </table>
+          </table></div>
         </div>
-      </article>
-      <aside class="inspector">
-        <article>
-          <h2>接收完整性 · 本次观测</h2>
-          <div id="receiveLoss" class="counter-grid">—</div>
-          <div class="muted" id="integrity">—</div>
-        </article>
-        <article>
-          <h2>显示链路</h2>
+      </details>
+      <details class="inspector-detail">
+        <summary>浏览器显示链路</summary>
+        <div class="detail-body">
           <div id="displayLoss" class="counter-grid">—</div>
           <div class="muted" id="drops">—</div>
           <div class="fps-row">绘图 <span id="fps">0 / 30 Hz</span></div>
           <canvas id="linkSparkline" class="sparkline" aria-label="WebSocket 吞吐历史"></canvas>
-        </article>
-        <details class="inspector-detail" id="networkDetails">
-          <summary>OS 网口累计</summary>
-          <div class="detail-body diagnostics" id="networkSummary">—</div>
-        </details>
-        <details class="inspector-detail" id="nodeDetails">
-          <summary>节点与显示诊断</summary>
-          <div class="detail-body">
-            <div class="detail-actions"><button type="button" data-copy="details">复制原始数据</button></div>
-            <div class="diagnostics" id="details">—</div>
-          </div>
-        </details>
-      </aside>
+        </div>
+      </details>
+      <details class="inspector-detail" id="networkDetails">
+        <summary>OS 网口累计</summary>
+        <div class="detail-body diagnostics" id="networkSummary">—</div>
+      </details>
+      <details class="inspector-detail" id="nodeDetails">
+        <summary>节点与显示诊断</summary>
+        <div class="detail-body">
+          <div class="detail-actions"><button type="button" data-copy="details">复制原始数据</button></div>
+          <div class="diagnostics" id="details">—</div>
+        </div>
+      </details>
     </div>
   </section>
 

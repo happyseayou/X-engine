@@ -17,7 +17,15 @@ python3 - "$gpu" "$current" "$expected" <<'PY'
 import hashlib,json,pathlib,sys
 gate=json.loads(pathlib.Path(sys.argv[1]).read_text())
 assert gate['status']=='PASS'
-if gate['schema']=='xengine.window-order-gate.v1':
+if gate['schema']=='xengine.ring-residency-gate.v1':
+    assert gate['candidate_sha256']==sys.argv[3]
+    assert gate['baseline_sha256']==hashlib.sha256((pathlib.Path(sys.argv[2])/'bin/xengine').read_bytes()).hexdigest()
+    assert gate['integer_window_diagnostics']=='PASS' and gate['integer_oracle']=='PASS'
+    profiles=gate['pipeline_profiles']
+    assert {(x['inputs'],x['channels']) for x in profiles}=={(1,4096),(8,4096),(16,2048),(32,1024),(64,512),(128,256)}
+    assert len(profiles)==6
+    assert all(x['realtime_multiple']>=1.5 and x['relative_to_baseline']>=0.9 for x in profiles if x['inputs']<=64)
+elif gate['schema']=='xengine.window-order-gate.v1':
     assert gate['candidate_sha256']==sys.argv[3]
     assert gate['counter_regression']=='PASS' and gate['old_negative_control']=='EXPECTED_MISMATCH'
     assert gate['window_throughput']['realtime_multiple']>=1.2
@@ -61,7 +69,11 @@ p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
 assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
 path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
 gate=json.loads(pathlib.Path(sys.argv[3]).read_text())
-if gate['schema']=='xengine.window-order-gate.v1':
+if gate['schema']=='xengine.ring-residency-gate.v1':
+ m['ring_residency_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+  'sha256':sha,'scope':'explicit mlock, smaps admission and mapped batch diagnostics',
+  'science_qualification':'not_assessed','gate':gate}
+elif gate['schema']=='xengine.window-order-gate.v1':
  m['window_order_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
   'sha256':sha,'scope':'CUDA window metadata/carry ordering and first count mismatch diagnostics',
   'global_device_barrier_in_hot_path':False,'batch_and_integration_settings':'unchanged',

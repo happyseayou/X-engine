@@ -1,0 +1,91 @@
+/* Only the overview uses the dense, aligned performance grid. */
+#overview { --blue: #78b8ff; --lilac: #ba9dff; --gap: 10px; }
+#nodePerformance { min-width: 0; }
+.perf-toolbar, .perf-tools, .perf-heading, .perf-ranges, .perf-traces, .perf-resource h3 {
+  display: flex; align-items: center; gap: 10px;
+}
+.perf-toolbar { flex-wrap: wrap; margin: 0 0 10px; }
+.perf-toolbar h2 { font-size: 16px; }
+.perf-tools { margin-left: auto; }
+.perf-ranges { background: #090f18; border: 1px solid var(--line); padding: 2px; border-radius: 6px; gap: 2px; }
+.perf-ranges button { border: 1px solid transparent; color: var(--muted); background: transparent; padding: 3px 12px; }
+.perf-ranges button[aria-pressed=true] { color: var(--teal); background: var(--teal-soft); border-color: #276566; }
+.perf-ranges button:hover { color: var(--ink); }
+#perfTime { font-size: 12px; }
+#perfTime.live::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--teal); margin: 0 6px 2px 2px; }
+#perfAlert { color: var(--amber); background: var(--amber-soft); padding: 7px 12px; margin-bottom: 10px; border-radius: 5px; }
+.perf-resources, .perf-panels, .perf-bottom { display: grid; gap: var(--gap); margin-bottom: var(--gap); }
+.perf-resources { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.perf-panels, .perf-bottom { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.perf-bottom { align-items: start; }
+.perf-bottom .writer { margin: 0; }
+.perf-bottom .writer-header strong { overflow-wrap: anywhere; }
+.perf-bottom .writer .plot-title { justify-content: flex-start; gap: 10px; }
+.perf-bottom .writer .plot-title .muted { margin-left: auto; }
+.perf-bottom .plot-title { flex-wrap: wrap; }
+.perf-bottom .controls { flex-wrap: wrap; }
+#recordingDetails code { overflow-wrap: anywhere; white-space: normal; }
+#overview .healthy, #perfCoverage.good { color: var(--teal); }
+#overview .bad { color: var(--amber); }
+#nodePerformance h3 { margin: 0; font-size: 14px; font-weight: 600; }
+#nodePerformance article { padding: 12px 16px; }
+.perf-resource { position: relative; background: linear-gradient(110deg, var(--panel), #101c2c); }
+.perf-resource.cpu { --accent: var(--blue); }
+.perf-resource.gpu { --accent: var(--teal); }
+.perf-resource.memory { --accent: var(--lilac); }
+.perf-resource.write { --accent: var(--amber); }
+#nodePerformance .perf-resource h3 { font-size: 12.5px; gap: 7px; color: #bbcbdd; }
+.perf-resource .glyph { width: 16px; height: 16px; color: var(--accent); }
+.perf-resource canvas { position: absolute; width: 43%; height: 46px; top: 16px; right: 14px; }
+.perf-reading { font: 13px var(--mono); color: var(--muted); white-space: nowrap; }
+.perf-reading b { font: 600 23px/1.18 var(--mono); letter-spacing: -.055em; color: var(--ink); }
+.perf-resource .perf-reading { margin: 7px 0 5px; }
+.perf-resource .perf-reading b { font-size: 26px; }
+.perf-resource p { font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.perf-heading { flex-wrap: wrap; gap: 4px 14px; }
+.perf-extra { font-size: 12px; margin-left: auto; overflow-wrap: anywhere; }
+.perf-traces, .perf-caption { font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.perf-traces { margin: 7px 0 3px; min-height: 19px; gap: 4px 17px; }
+.perf-traces span { display: inline-flex; align-items: center; gap: 6px; }
+.perf-traces i { display:inline-block; width: 12px; border-top: 2px solid; }
+.perf-traces b, .perf-caption b { font: 12px var(--mono); color: var(--ink); }
+.perf-plot canvas { display: block; width: 100%; height: clamp(134px, 16vh, 215px); cursor: crosshair; touch-action: pan-y; }
+#nodePerformance canvas:focus-visible { outline: 1px solid var(--teal); }
+.perf-caption { display: flex; gap: 3px 18px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 4px; }
+.perf-caption span { overflow-wrap: anywhere; }
+#perfCores { margin-top: 12px; display: grid; grid-template-columns: repeat(10,minmax(0,1fr)); gap: 5px; }
+#perfCores div { background: #0b141f; padding: 5px 1px; text-align: center; border-radius: 4px; color: var(--muted); font: 11px/1.55 var(--mono); position: relative; overflow: hidden; }
+#perfCores div::before { content: ''; background: var(--color); opacity: .24; position: absolute; bottom: 0; left: 0; right: 0; height: var(--fill); border-top: 2px solid var(--color); }
+#perfCores span, #perfCores b { position: relative; display: block; }
+#perfCores b { color: var(--ink); font-size: 13px; }
+#perfCores .core-id { color: var(--color); }
+#perfHealth { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin: 10px 0 0; gap: 10px; }
+#perfHealth dt { color: var(--muted); font-size: 12px; }
+#perfHealth dd { color: var(--ink); font: 14px/1.5 var(--mono); margin: 2px 0 0; }
+#perfIncident { margin-top: 6px; color: var(--amber); font: 12px var(--mono); overflow-wrap: anywhere; }
+@media(max-width:1199px){
+  #nodePerformance article { padding: 10px 12px; }
+  .perf-resource canvas { width: 35%; }
+  .perf-resource .perf-reading b, .perf-reading b { font-size: 20px; }
+  .perf-heading { gap: 4px 9px; }
+  .perf-extra { font-size: 11px; }
+  #perfCores { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  #perfHealth { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media(max-width:950px){
+  .perf-resources { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .perf-panels, .perf-bottom { grid-template-columns: 1fr; }
+  #perfCores { grid-template-columns: repeat(10,minmax(0,1fr)); }
+  #perfHealth { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@media(max-width:610px){
+  #overview { --gap: 7px; }
+  .perf-tools { width: 100%; justify-content: space-between; }
+  .perf-ranges button { padding: 3px 7px; }
+  .perf-resource canvas { position: static; display: block; width: 100%; height: 30px; margin-bottom: 4px; }
+  .perf-resource .perf-reading b { font-size: 21px; }
+  #perfCores { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  #perfHealth { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .perf-traces, .perf-caption { gap: 3px 10px; }
+  .perf-heading .perf-extra { margin-left: 0; width:100%; }
+}

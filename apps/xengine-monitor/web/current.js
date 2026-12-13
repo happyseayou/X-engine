@@ -12,6 +12,7 @@ import {
 import { Observation3DScene, drawUvwPlane, drawWDelayProfile, drawFringeComparison, FRINGE_PHASE_LIMIT_DEG } from './obs3d.js';
 
 import { diagnostics, copyValue, writerStatus } from './diagnostics.js';
+import { nodePerformance } from './performance.js';
 
 const $ = id => document.getElementById(id);
 
@@ -1119,7 +1120,10 @@ function health(value) {
       else void readDetails();
     }
   }
-  if (tab === 'overview' && ($('nodeDetails').open || $('networkDetails').open)) void readDetails();
+  if (tab === 'overview') {
+    nodePerformance.observe(status?.observation_id);
+    if ($('nodeDetails').open || $('networkDetails').open || $('inputDetails').open) void readDetails();
+  }
   if (tab === 'observation') dirty = true;
 }
 
@@ -2568,6 +2572,7 @@ document.querySelectorAll('[data-preset]').forEach(btn => {
 function togglePause() {
   cancelBinRefine();
   paused = !paused;
+  nodePerformance.sync(tab === 'overview', paused);
   $('pause').textContent = paused ? '恢复视图' : '暂停视图';
   $('pause').setAttribute('aria-pressed', String(paused));
   for (const control of document.querySelectorAll('#selection input,#selection select,#selection button,[data-chart]')) {
@@ -2612,6 +2617,7 @@ function switchTab(nextTab) {
     other.classList.toggle('active', other.dataset.tab === tab);
     other.setAttribute('aria-pressed', String(other.dataset.tab === tab));
   }
+  nodePerformance.sync(tab === 'overview', paused);
   $('sourceField').hidden = tab !== 'science';
   if (tab === 'science' && choices.science === 'comparison') drawComparison();
   if (paused) connection('已冻结视图');
@@ -3464,7 +3470,7 @@ document.addEventListener('keydown', e => {
 
 for (const el of document.querySelectorAll('details')) {
   el.ontoggle = () => {
-    if (el.open && ['boardDetails', 'nodeDetails', 'networkDetails'].includes(el.id)) readDetails();
+    if (el.open && ['boardDetails', 'nodeDetails', 'networkDetails', 'inputDetails'].includes(el.id)) readDetails();
     if (el.id === 'models' && tab === 'fengine') { lastContextPaint = 0; updateSubscription(); }
     dirty = true;
   };
@@ -3914,5 +3920,6 @@ if ($('fringeCanvas')) {
   });
 }
 
+if (new URLSearchParams(location.search).get('view') === 'overview') switchTab('overview');
 connect();
 requestAnimationFrame(animate);

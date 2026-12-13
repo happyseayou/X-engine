@@ -432,6 +432,9 @@ pub(super) struct DataPlane {
     batch: usize,
     memory: xengine_gpu::RingMemory,
     timings_ns: [u64; 4],
+    pub(super) diagnostics: Option<diagnostics::Sink>,
+    released: Option<Instant>,
+    wait_since: Option<Instant>,
     accumulating: bool,
     raw_oracle_done: bool,
     last_batch: Instant,
@@ -492,6 +495,9 @@ impl DataPlane {
             batch,
             memory,
             timings_ns: [0; 4],
+            diagnostics: None,
+            released: None,
+            wait_since: None,
             accumulating: false,
             raw_oracle_done: false,
             last_batch: Instant::now(),
@@ -676,6 +682,7 @@ impl DataPlane {
         if !bound {
             return self.probe(c, approved, probe, view);
         }
+        let waiting=*self.wait_since.get_or_insert_with(Instant::now);
         if let Some(config)=self.streaming.clone() {
             if self.prepared.is_none() {
                 self.prepared=Some(prepared::Stage::start(c.clone(),self.rings.clone(),approved.clone(),config,view.clone())?);
@@ -689,7 +696,10 @@ impl DataPlane {
                 for (r,end) in self.rings.iter().zip(job.release_through) {r.ring.release_through(end)?;}
                 return Ok(true);
             }
-            return self.consume(c,job.batch,&job.starts,&job.release_through,live,view,job.group);
+            let timing=diagnostics::Batch{ready_wait:waiting.elapsed(),preparation:job.preparation,
+                prepared:stage.queued(),..Default::default()};
+            self.wait_since=None;
+            return self.consume(c,job.batch,&job.starts,&job.release_through,live,view,job.group,timing);
         }
         let origin = decimal(&c.start_sample0)?;
         let missing = view.lock().missing_boards.clone();
@@ -768,12 +778,16 @@ impl DataPlane {
         }
         let starts=self.rings.iter().map(|r|r.ring.consumer.load(Ordering::Acquire)).collect::<Vec<_>>();
         let release=self.rings.iter().zip(&batch.consumed).map(|(r,n)|r.ring.consumer.load(Ordering::Acquire)+*n as u64).collect::<Vec<_>>();
-        self.consume(c,batch,&starts,&release,live,view,None)
+        let timing=diagnostics::Batch{ready_wait:began.saturating_duration_since(waiting),preparation:began.elapsed(),..Default::default()};
+        self.wait_since=None;
+        self.consume(c,batch,&starts,&release,live,view,None,timing)
     }
     fn consume(&mut self,c:&Contract,batch:Batch,starts:&[u64],release:&[u64],
         live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,
-        group:Option<prepared::Group>) -> Result<bool> {
+        group:Option<prepared::Group>,mut timing:diagnostics::Batch) -> Result<bool> {
         let first=batch.first;
+        timing.first=first;
+        timing.spectra=batch.spectra;
         if live.is_none() {
             let mut lc=c.clone();if lc.integration_spectra.is_none() {lc.dump_ms=100;}*live=Some(Recorder::live(lc,self.batch)?);
         }
@@ -859,7 +873,7 @@ impl DataPlane {
             view.lock().compute["raw_iq_oracle"] = json!({"status":"PASS","frames":check,"channels_per_block":3,"scalar_comparisons":compared,"mismatches":0,"data_origin":c.data_origin,"scope":"received_SPEC_payload_integer_comparison"});
         }
         if c.integration_spectra.is_some() {
-            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,view);
+            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,view,timing);
         }
         // SPSC consumers advance only after CUDA has synchronously finished.
         let began = Instant::now();
@@ -880,7 +894,7 @@ impl DataPlane {
         self.batches+=1;
         self.spectra+=batch.spectra as u64;
         self.batch_sizes[match batch.spectra {0..=32=>0,33..=128=>1,129..=256=>2,_=>3}]+=1;
-        self.timings_ns[2] += began.elapsed().as_nanos() as u64;
+        timing.gpu=began.elapsed();
         let began = Instant::now();
         if let Some(g)=group {
             for part in g.parts {
@@ -891,10 +905,8 @@ impl DataPlane {
             let runs=self.runs(c,&batch);
             live.as_mut().unwrap().ingest_mapped_metadata(first,batch.spectra,runs)?;
         }
-        for (r, end) in self.rings.iter().zip(release) {
-            r.ring.release_through(*end)?;
-        }
-        view.lock().packets += batch.consumed.iter().sum::<usize>() as u64;
+        self.release(release,&mut timing)?;
+        timing.lock(view).packets += batch.consumed.iter().sum::<usize>() as u64;
         self.next = Some(
             first
                 .checked_add(batch.spectra as u64 * self.stride)
@@ -907,15 +919,17 @@ impl DataPlane {
             self.accumulating = false;
         }
         products(live, view)?;
-        self.timings_ns[3] += began.elapsed().as_nanos() as u64;
+        timing.integration=began.elapsed();
+        self.account(timing);
         Ok(true)
     }
-    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,view:&Arc<Mutex<View>>)->Result<bool> {
+    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,mut timing:diagnostics::Batch)->Result<bool> {
+        let begin=Instant::now();
         let l=live.as_ref().context("live window")?;
         let mut n=l.integration_spectra()?.context("integer-spectrum window")?;
         let finish=batch.first+batch.spectra as u64*self.stride;
         let (pending, cuts, mut revision) = {
-            let v = view.lock();
+            let v = timing.lock(view);
             (v.pending_integration.clone(), v.outputs.boundaries().chain(v.phases.boundaries()).collect::<Vec<_>>(), v.integration_revision)
         };
         let mut boundary=l.mapped_interval_end();let mut cursor=batch.first;
@@ -931,15 +945,17 @@ impl DataPlane {
             if closed {boundary=end.checked_add(n*self.stride).context("window overflow")?;}
             cursor=end;
         }
+        let gpu_start=Instant::now();
         unsafe {self.gpu.accumulate_windows(views,valid,c.boards.len(),&self.inputs,batch.spectra,self.memory,!self.accumulating,slots,&descriptors)?;}
+        timing.gpu=gpu_start.elapsed();
         let parts=group.map(|g|g.parts.as_slice()).unwrap_or(std::slice::from_ref(batch));
         let mut coverage_counts=vec![0u64;c.bins().len()/256*c.pairs().len()];
         for part in parts {for (bi,run) in self.runs(c,part).iter().enumerate(){for (pi,[a,b]) in c.pairs().into_iter().enumerate(){if run.valid_inputs[a as usize]!=0 && run.valid_inputs[b as usize]!=0{coverage_counts[bi*c.pairs().len()+pi]+=part.spectra as u64;}}}}
-        {let mut v=view.lock();if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
+        {let mut v=timing.lock(view);if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
         for (output,(cursor,end,n,revision,closed,reason)) in plan.into_iter().enumerate() {
-            if live.as_ref().unwrap().integration_spectra()?!=Some(n) || view.lock().integration_revision!=revision {
+            if live.as_ref().unwrap().integration_spectra()?!=Some(n) || timing.lock(view).integration_revision!=revision {
                 live.as_mut().unwrap().reconfigure(n,revision)?;
-                let mut v=view.lock();v.integration_spectra=n;v.integration_revision=revision;v.pending_integration=None;
+                let mut v=timing.lock(view);v.integration_spectra=n;v.integration_revision=revision;v.pending_integration=None;
             }
             if closed && end<live.as_ref().unwrap().mapped_interval_end(){live.as_mut().unwrap().cut_at(end,reason)?;}
             for p in parts {
@@ -956,11 +972,28 @@ impl DataPlane {
                 products(live,view)?;
             }
         }
-        for (r,end) in self.rings.iter().zip(release) {r.ring.release_through(*end)?;}
+        self.release(release,&mut timing)?;
         self.next=Some(finish);self.last_batch=Instant::now();self.batches+=1;self.spectra+=batch.spectra as u64;
         self.batch_sizes[match batch.spectra {0..=32=>0,33..=128=>1,129..=256=>2,_=>3}]+=1;
-        let mut v=view.lock();v.packets+=batch.consumed.iter().sum::<usize>() as u64;v.last=Instant::now();v.processed=finish;v.window_start=live.as_ref().unwrap().interval_start();v.window_end=live.as_ref().unwrap().mapped_interval_end();
+        let mut v=timing.lock(view);v.packets+=batch.consumed.iter().sum::<usize>() as u64;v.last=Instant::now();v.processed=finish;v.window_start=live.as_ref().unwrap().interval_start();v.window_end=live.as_ref().unwrap().mapped_interval_end();
+        drop(v);
+        timing.integration=begin.elapsed().saturating_sub(timing.gpu);
+        self.account(timing);
         Ok(true)
+    }
+    fn release(&mut self, release:&[u64], timing:&mut diagnostics::Batch) -> Result<()> {
+        for (r,end) in self.rings.iter().zip(release) {
+            timing.before_release=timing.before_release.max(r.ring.len());
+            r.ring.release_through(*end)?;
+        }
+        let now=Instant::now();
+        timing.release_interval=self.released.replace(now).map(|t|now.duration_since(t));
+        Ok(())
+    }
+    fn account(&mut self, timing:diagnostics::Batch) {
+        self.timings_ns[2]+=timing.gpu.as_nanos() as u64;
+        self.timings_ns[3]+=timing.integration.as_nanos() as u64;
+        if let Some(sink)=&self.diagnostics {sink.offer(timing);}
     }
     pub fn seal_partial(&mut self,live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,reason:&str)->Result<()> {
         let end=self.next.unwrap_or(0);

@@ -5,6 +5,40 @@ neither controls observations nor forwards science arrays through Center-HUB.
 The display leaves the managed v3 control API, integration settings and
 recording pipeline unchanged.
 
+## Node overview
+
+Open `/?view=overview` or press **3**. The monitor keeps up to 15 minutes of
+one-second samples in memory. Select 1, 5 or 15 minutes, hover a chart to read
+all four charts at the same time, or focus it and use the arrow keys. Pause
+freezes the charts locally. CSV exports the selected samples. The live status
+bar and writer state continue to update. A monitor restart or a change of node,
+observation, owner generation or integration revision starts a new history.
+Missing measurements appear as gaps or dashes.
+
+`GET /api/monitor/v1/performance?seconds=60&after=0` returns the current
+resource detail and samples strictly newer than the supplied Unix milliseconds.
+Each browser requests only new samples while this tab is visible. History
+uses the existing status and network cache and never polls the correlator
+on behalf of an individual browser.
+
+- CPU utilization uses per-core Linux tick differences excluding idle and
+  I/O wait. Labels show confirmed X thread affinity, not thread utilization.
+  Memory uses MemAvailable and MemTotal. The GPU query uses a shared
+  nvidia-smi sample about every three seconds. Unsupported readings stay empty.
+- Write rate is based on sectors written to the block device containing
+  `/var/lib/mswriter`. Free space is filesystem space available to the service.
+  Other writers on that device contribute to the rate.
+- OS interface rates include unselected blocks. X packet rate uses the
+  consumed packet counter. Counter resets and long sampling gaps suppress rates.
+- GPU batch mean uses the difference of cumulative synchronous GPU time
+  divided by the difference of batch counts. Preparation, integration and
+  release intervals sample the latest batch. They can overlap. The reference
+  line is the full batch arrival time for the configured spectrum rate.
+  Queue percentages use equal mapped IQ rings, inferred from verified locked
+  bytes, route count and protocol payload length. Peak occupancy is the
+  diagnostic interval peak. The high-water counter spans the observation.
+  Full incident evidence stays on the node.
+
 ## Using the monitor
 
 - The status bar distinguishes data age, browser redraws, and received product

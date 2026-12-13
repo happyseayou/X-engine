@@ -101,6 +101,73 @@ fn streaming_empty_window_keeps_zero_joint_count_and_missing_flags() {
     }
 }
 
+#[test]
+#[ignore = "native CUDA mapped integer windows with explicit mlock; synthetic input, no NIC"]
+fn integer_window_batch_diagnostics() {
+    let cpu = std::env::var("XENGINE_GPU_CHECK_CPU").unwrap().parse().unwrap();
+    let prepare = std::env::var("XENGINE_PREPARE_CPU").unwrap().parse().unwrap();
+    affinity::pin_current(cpu).unwrap();
+    let device = std::env::var("XENGINE_GPU_CHECK_DEVICE").unwrap().parse().unwrap();
+    xengine_gpu::memory_info(device).unwrap();
+    let (mut c, a) = super::tests::fixture(2, 1, 0, false);
+    c.contract_version = 4;
+    c.integration_spectra = Some("160000".into());
+    c.selected_blocks = (8..16).collect();
+    c.assignments[0].blocks = c.selected_blocks.clone();
+    c.science["gpu_device"] = json!(device);
+    let rings = mapped::allocate(&c, 8192).unwrap();
+    for r in rings.iter() { r.ring.prepare_host_pages().unwrap(); }
+    let mut data = mapped::DataPlane::new(&c, rings.clone(), 4096, RingMemory::Mapped).unwrap();
+    let pages = crate::net::verify_host_pages(rings.iter().map(|r|r.ring.as_ref())).unwrap();
+    assert_eq!(pages["iq_locked_bytes"], "1073741824");
+    data.configure_streaming(&Config{prepare_cpu:Some(prepare),gpu_cpu:cpu,gpu_batch:4096,..Default::default()});
+    let view = Arc::new(Mutex::new(View::default()));
+    {
+        let mut v = view.lock();
+        v.state = "RECEIVING".into();
+        v.integration_spectra = 160000;
+        v.compute = c.science["compute"].clone();
+    }
+    let dir = super::tests::root("integer-timing");
+    let (sink, observer) = diagnostics::start(&dir,&c.observation_id,rings.clone(),view.clone()).unwrap();
+    data.diagnostics = Some(sink);
+    let mut live = None;
+    let mut probe = Probe::new(&c);
+    let approved = approvals::PacketApprovals::new(&c,&a).unwrap();
+    for batch in 0..40 {
+        for r in rings.iter() {
+            let p = super::tests::packet(&c,&a[r.route.board_id as usize],r.route.block_index,3416);
+            let (mut h,payload) = Header::decode_datagram(&p.bytes).unwrap();
+            for t in 0..4096 {
+                h.sample0 += if t==0 {batch*4096*4096} else {4096};
+                r.ring.push(h,payload).unwrap();
+            }
+        }
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !data.poll(&c,&approved,&mut probe,true,&mut live,&view,false).unwrap() {
+            assert!(Instant::now()<deadline);
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
+    let timing = data.timing();
+    assert!(timing["gpu_ms"].as_f64().unwrap()>0.);
+    assert!(timing["integration_ms"].as_f64().unwrap()>0.);
+    assert_eq!(data.batches,40);
+    drop(data);
+    observer.join().unwrap();
+    let v = view.lock();
+    assert_eq!(v.rows,1);
+    assert!(v.product.as_ref().unwrap().count.iter().all(|n|*n==160000));
+    let trace=&v.compute["diagnostics"];
+    assert_eq!(trace["telemetry_batches_missed"],"0");
+    assert!(trace["last_batch"]["gpu_ms"].as_f64().unwrap()>0.);
+    assert!(trace["last_batch"]["release_interval_ms"].as_f64().unwrap()>0.);
+    assert!(trace["error"].is_null());
+    assert!(Path::new(trace["latest_path"].as_str().unwrap()).is_file());
+    eprintln!("{}",json!({"timing":timing,"diagnostics":trace,"pages":pages}));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn value(t: usize, block: usize, board: usize, lane: usize, ch: usize, part: usize) -> i16 {
     match (t + block + board + lane + ch + part) % 11 {
         0 => i16::MIN,
@@ -374,7 +441,9 @@ pub(super) fn full_pipeline_profiles() {
         c.validate().unwrap();
         let approved = approvals::PacketApprovals::new(&c, &a).unwrap();
         let rings = mapped::allocate(&c, 8192).unwrap();
+        for r in rings.iter() { r.ring.prepare_host_pages().unwrap(); }
         let mut data = mapped::DataPlane::new(&c, rings.clone(), gpu_batch, memory).unwrap();
+        crate::net::verify_host_pages(rings.iter().map(|r|r.ring.as_ref())).unwrap();
         let stream_config=Config {prepare_cpu,gpu_batch,rx_cpus:rx_cpus.clone(),writer_cpu,gpu_cpu:cpu,..Config::default()};
         data.configure_streaming(&stream_config);
         let view = Arc::new(Mutex::new(View::default()));
@@ -393,6 +462,9 @@ pub(super) fn full_pipeline_profiles() {
             std::process::id(),
             memory.name()
         ));
+        let trace_dir = super::tests::root("packet-profile");
+        let (sink, observer)=diagnostics::start(&trace_dir,&c.observation_id,rings.clone(),view.clone()).unwrap();
+        data.diagnostics=Some(sink);
         let mut rc = c.clone();
         rc.end_sample0 = (3416 + 50 * BASE).to_string();
         rc.dump_ms = 100;
@@ -495,6 +567,9 @@ pub(super) fn full_pipeline_profiles() {
         eprintln!("{report}");
         reports.push(report);
         drop(v);
+        drop(data);
+        observer.join().unwrap();
+        fs::remove_dir_all(trace_dir).unwrap();
         // These are synthetic benchmark files, not user observation data.
         fs::remove_dir_all(root).unwrap();
     }

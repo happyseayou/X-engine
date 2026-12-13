@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
+xengine-protocol = { path = "../../crates/xengine-protocol" }
 axum.workspace = true
 clap.workspace = true
 futures-util = "0.3"

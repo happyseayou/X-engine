@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 
 pub(super) struct Prepared {
     pub batch: Batch,
+    pub preparation: Duration,
     pub starts: Vec<u64>,
     pub release_through: Vec<u64>,
     pub preroll_discarded: u64,
@@ -141,7 +142,7 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
         // release message remains FIFO-ordered with every outstanding GPU lease.
         if discarded>0 {
             let batch=Batch {first,spectra:0,headers:vec![None;rings.len()],consumed:vec![0;rings.len()]};
-            let job=Prepared {batch,starts:positions.clone(),release_through:positions.clone(),
+            let job=Prepared {batch,preparation:Duration::ZERO,starts:positions.clone(),release_through:positions.clone(),
                 preroll_discarded:if first==origin {discarded} else {0},
                 late_discarded:if first==origin {0} else {discarded},group:None};
             if !deliver(job,tx,stop)? {return Ok(());}
@@ -208,7 +209,7 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
         }
         let batch=Batch {first:group_first,spectra:total,headers:parts[0].headers.clone(),
             consumed:positions.iter().zip(&starts).map(|(a,b)|(a-b) as usize).collect()};
-        let job=Prepared {batch,starts,release_through:positions.clone(),preroll_discarded:0,late_discarded:0,
+        let job=Prepared {batch,preparation:began.elapsed(),starts,release_through:positions.clone(),preroll_discarded:0,late_discarded:0,
             group:Some(Group {parts,slots})};
         if !deliver(job,tx,stop)? {return Ok(());}
     }

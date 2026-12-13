@@ -1,6 +1,7 @@
 //! Independent bounded display transport. Upstream GETs are allowlisted here;
 //! browser selections never become managed actions or Board hardware reads.
 mod projection;
+mod performance;
 mod calibrated;
 
 use axum::{
@@ -150,6 +151,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         network: RwLock::new(json!({})),
         frames: std::array::from_fn(|_| RwLock::new(None)),
     });
+    let (samples, history) = performance::start();
     let state = shared.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -187,6 +189,10 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
                     }
                 }
                 fields.insert("scope".into(),json!("OS interface lifetime; includes unselected traffic"));network.insert(name.into(),Value::Object(fields));
+            }
+            // A slow system read must never hold up the shared display cache.
+            if let Ok(slot) = samples.try_reserve() {
+                slot.send(performance::Snapshot::new(&value, &network));
             }
             *state.network.write()=Value::Object(network);
             *state.status.write() = value;
@@ -252,6 +258,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         });
     }
     Ok(Router::new()
+        .route("/api/monitor/v1/performance", get(move |query| performance::read(history, query)))
         .route("/api/monitor/v1/status", get(status))
         .route("/api/monitor/v1/catalog", get(catalog))
         .route("/api/monitor/v1/source-model", get(source_model))

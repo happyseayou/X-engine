@@ -88,6 +88,7 @@ use xengine_xdp::{
 };
 mod affinity;
 mod capacity;
+mod diagnostics;
 mod mapped;
 mod quality;
 mod monitor;
@@ -394,7 +395,9 @@ struct Pipeline {
     rx_stop: Arc<AtomicBool>,
     view: Arc<Mutex<View>>,
     commands: Sender<Command>,
+    // Compute is first, followed only by receive workers.
     threads: Vec<thread::JoinHandle<()>>,
+    observer: Option<thread::JoinHandle<()>>,
 }
 // Until startup commits, every exit path stops and joins every spawned worker.
 // Dropping a JoinHandle would leave an unowned receiver behind after prepare fails.
@@ -668,6 +671,9 @@ impl Pipeline {
         for h in self.threads.drain(..) {
             h.join().map_err(|_| anyhow!("compute worker panicked"))?;
         }
+        if let Some(h)=self.observer.take() {
+            h.join().map_err(|_| anyhow!("diagnostic worker panicked"))?;
+        }
         result
     }
     fn command(&self, op: &str, body: Value) -> Result<Value> {
@@ -801,6 +807,8 @@ impl Pipeline {
             8192
         };
         let board_count=c.boards.len();
+        let (metrics,observer)=diagnostics::start(&cfg.data_root,&c.observation_id,compute_rings.clone(),v.clone())?;
+        threads.handles.push(observer);
         threads.handles.push(thread::Builder::new().name("x-compute".into()).spawn(move || {
             let result = (|| -> Result<()> {
                 let evidence = affinity::pin_current(cfg.gpu_cpu)?;
@@ -813,8 +821,11 @@ impl Pipeline {
                 c.science["compute"] = json!({"backend":"cuda_integer","memory_mode":memory.name(),"memory_capability_flags":capabilities,"device_index":cfg.gpu_device,"device_name":device.name,"device_uuid":device.uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"pci_bus_id":device.pci_bus_id,"evidence":"cuda_runtime_readback","science_qualification":"not_assessed","packet_loss_policy":cfg.packet_loss_policy,"prepare_cpu":cfg.prepare_cpu,"prepared_batches":cfg.prepared_batches,"gpu_batch":cfg.gpu_batch,"lateness_allowance_ms":cfg.pipeline_lag_ms});
                 let mut data=mapped::DataPlane::new(&c,compute_rings,cfg.gpu_batch,memory)?;
                 data.configure_streaming(&cfg);
+                data.diagnostics=Some(metrics);
                 c.science["compute"]["startup_warmup"] = json!({"data_origin":"synthetic","valid_inputs":0,"before_rx_admission":true,"science_credited":false});
-                c.science["compute"]["host_pages"] = json!({"writable_prefault_before_admission":true,"headers_locked":true,"iq_pinned_by_cuda":true,"header_layout":"separate_contiguous_cpu_array"});
+                let mut host_pages=crate::net::verify_host_pages(data.rings.iter().map(|r|r.ring.as_ref()))?;
+                host_pages["cuda_registered"]=json!(true);
+                c.science["compute"]["host_pages"]=host_pages;
                 v.lock().compute = c.science["compute"].clone();
                 ready_tx.send(Ok(())).ok();
                 worker(cfg, c, a, v.clone(), s.clone(), WorkerChannels { packets: rx, commands, rx_stop: receiver_stop.clone(), mapped:Some(data) },
@@ -995,12 +1006,17 @@ impl Pipeline {
             "worker failed during receiver startup"
         );
         admission.store(true,Ordering::Release);
+        // The observer exits when compute drops its sender. Joining either
+        // alongside RX workers would block the compute stop command.
+        let mut workers=threads.finish();
+        let observer=Some(workers.remove(0));
         Ok(Self {
             stop,
             rx_stop,
             view,
             commands: cmd,
-            threads: threads.finish(),
+            threads: workers,
+            observer,
         })
     }
 }
@@ -2060,7 +2076,7 @@ mod tests {
         config.rx_workers_per_cpu=0;assert!(receive_workers(&config,32).is_err());
         config.rx_workers_per_cpu=5;assert!(receive_workers(&config,32).is_err());
     }
-    fn root(label: &str) -> PathBuf {
+    pub(super) fn root(label: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "x-v3-{label}-{}-{}",
             std::process::id(),
