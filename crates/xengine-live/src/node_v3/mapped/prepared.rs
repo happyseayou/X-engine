@@ -119,6 +119,8 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
     let end=decimal(&c.end_sample0)?;
     let stride=if c.sample_rate_hz==320_000_000 {4096} else {8192};
     let lag=config.pipeline_lag_ms*320_000;
+    let cells = c.bins().len() * c.pairs().len();
+    let window_budget = (256 * 1024 * 1024 / (cells * 24).max(1)).max(1) as u64;
     let mut first=origin;
     let mut positions=rings.iter().map(|r|r.ring.consumer.load(Ordering::Acquire)).collect::<Vec<_>>();
     let mut tails=vec![None;rings.len()];
@@ -171,7 +173,7 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
             thread::sleep(Duration::from_micros(500));continue;
         }
         let interval_end=if c.integration_spectra.is_some() {end} else {origin+((first-origin)/BASE+1)*BASE};
-        let output_budget=if c.integration_spectra.is_some(){let n={let v=view.lock();v.pending_integration.as_ref().map(|p|p.spectra).unwrap_or(v.integration_spectra).max(1)};let cells=c.bins().len()*c.pairs().len();((256*1024*1024/(cells*24).max(1)).max(1) as u64*n).min(config.gpu_batch as u64) as usize}else{config.gpu_batch};
+        let output_budget=if c.integration_spectra.is_some(){let n={let v=view.lock();v.pending_integration.as_ref().map(|p|p.spectra).unwrap_or(v.integration_spectra).max(1)};window_budget.saturating_mul(n).min(config.gpu_batch as u64) as usize}else{config.gpu_batch};
         let maximum=output_budget.min(spectra_between(origin,first,interval_end,stride) as usize);
         let available=((until-first+stride-1)/stride) as usize;
         if !drain && available<maximum {
@@ -193,7 +195,10 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
         headers_ns.fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
         if total==0 {thread::yield_now();continue;}
         let mut slots=None;
-        if parts.len()>1 {
+        // A context boundary with all routes valid still has contiguous IQ.
+        // Retain every provenance fragment but avoid a per-frame scatter map.
+        if parts.len() > 1 && parts.iter().any(|p| p.headers.iter()
+            .any(|h| !h.as_ref().is_some_and(|h| h.correction_valid()))) {
             let mut map=vec![u32::MAX;total*rings.len()];
             let mut at=0;let mut cursor=starts.clone();
             for part in &parts {

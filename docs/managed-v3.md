@@ -104,6 +104,15 @@ CPUs 18 and 19 remain available to the OS. Check the node overview for measured
 thread masks, including idle processors. A fixed mask alone provides no evidence
 of active background correction or recording.
 
+For the two-board half-band contract, both ports still receive all 16 SPEC
+flows. The packet filters admit blocks 8–15 on each port. The 16 IQ rings
+lock 16 GiB in total. Each packet socket uses 512 KiB TPACKET_V3 blocks in
+a 512 MiB ring. Check IRQ affinity with `scripts/spark_spec_queues.py`.
+With both boards stopped and X idle, `--apply-half-band DIR` restores the
+small-core queue assignment and saves before/after evidence. The separate
+[full-band layout](spark-full-band-20261214.md) documents the six-worker
+profile, queue assignments, measured throughput and CPU headroom limits.
+
 The SPARK preset runs CPU preparation and GPU consumption as separate workers,
 linked by a bounded descriptor queue. CPU preparation reserves absolute ring
 slots; only completed GPU consumption releases IQ for reuse. Batches contain up

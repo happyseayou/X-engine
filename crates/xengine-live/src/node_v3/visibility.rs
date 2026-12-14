@@ -344,7 +344,7 @@ mod tests {
     #[test]
     #[ignore = "release loopback throughput test, requires a full-sized UDP receive buffer"]
     fn full_band_1000_spectra_loopback() {
-        let gbps = full_band_loopback::<1000>();
+        let gbps = full_band_loopback::<1000, 8>();
         assert!(gbps > 2.0, "did not exceed the old software rate cap");
     }
 
@@ -353,12 +353,20 @@ mod tests {
     fn full_band_5000_spectra_two_outlets() {
         // Both publishers share the integration cadence. Each consumer verifies
         // every row independently, including the final sample and row count.
-        let a = std::thread::spawn(full_band_loopback::<5000>);
-        let b = full_band_loopback::<5000>();
+        let a = std::thread::spawn(full_band_loopback::<5000, 8>);
+        let b = full_band_loopback::<5000, 8>();
         assert!(a.join().unwrap() > 0.90 && b > 0.90);
     }
 
-    fn full_band_loopback<const SPECTRA: u64>() -> f64 {
+    #[test]
+    #[ignore = "Spark release loopback with two full 4096-channel outputs"]
+    fn dual_4096_channels_5000_spectra() {
+        let a = std::thread::spawn(full_band_loopback::<5000, 16>);
+        let b = full_band_loopback::<5000, 16>();
+        assert!(a.join().unwrap() > 1.80 && b > 1.80);
+    }
+
+    fn full_band_loopback<const SPECTRA: u64, const BLOCKS: u16>() -> f64 {
         const WINDOWS: u64 = 64;
         let ticks = SPECTRA * 4096;
         let (mut c, _) = super::super::tests::fixture(2, 1, 0, false);
@@ -367,7 +375,7 @@ mod tests {
         c.contract_version = 4;
         c.integration_spectra = Some(SPECTRA.to_string());
         c.end_sample0 = end.to_string();
-        c.selected_blocks = (8..16).collect();
+        c.selected_blocks = (16 - BLOCKS..16).collect();
         c.assignments[0].blocks = c.selected_blocks.clone();
         c.science["receiver_observation_id"] = json!(c.observation_id);
         let owner = c.observation_id.clone();
@@ -389,7 +397,7 @@ mod tests {
         let mut rx = udp::Receiver::new(sink, &m).unwrap();
         outputs.start(&body, 0).unwrap();
         let cells = m.cells();
-        assert_eq!(cells, 136 * 2048);
+        assert_eq!(cells, 136 * 256 * usize::from(BLOCKS));
         let reader = std::thread::spawn(move || {
             let timeout = Duration::from_secs(3);
             let mut count = 0;
@@ -420,7 +428,7 @@ mod tests {
         let begin = Instant::now();
         for i in 0..WINDOWS {
             let first = start + i * ticks;
-            let runs = (8..16).map(|block| json!({
+            let runs = (16 - BLOCKS..16).map(|block| json!({
                 "block":block,"first_sample0":first.to_string(),"spectra":SPECTRA,
                 "valid_inputs":vec![1;16],"flags":vec![0;16],
                 "contexts":[{"correction_id":1,"model_tag":1},{"correction_id":1,"model_tag":1}]

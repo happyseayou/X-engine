@@ -273,6 +273,7 @@ impl T510SpecHeader {
         })
     }
 
+    #[inline]
     pub fn correction_identity(&self) -> CorrectionIdentity {
         CorrectionIdentity {
             correction_id: self.correction_id,
@@ -308,6 +309,7 @@ impl T510SpecHeader {
         BASE_PORT.saturating_add(self.block_index)
     }
 
+    #[inline]
     pub fn contract(&self) -> StreamContract {
         StreamContract {
             version: self.version,

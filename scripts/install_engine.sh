@@ -69,7 +69,11 @@ p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
 assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
 path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
 gate=json.loads(pathlib.Path(sys.argv[3]).read_text())
-if gate['schema']=='xengine.ring-residency-gate.v1' and gate.get('visibility_outlets')=='unpaced':
+if gate['schema']=='xengine.ring-residency-gate.v1' and gate.get('full_band_windows')=='PASS':
+ m['full_band_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+  'sha256':sha,'scope':'route-major header checks, 512 KiB packet blocks, IQ hugepage hint, mapped coverage and IQ release after GPU sync',
+  'science_qualification':'not_assessed','gate':gate}
+elif gate['schema']=='xengine.ring-residency-gate.v1' and gate.get('visibility_outlets')=='unpaced':
  m['visibility_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
   'sha256':sha,'scope':'unpaced visibility UDP, bounded per-outlet queue',
   'science_qualification':'not_assessed','gate':gate}

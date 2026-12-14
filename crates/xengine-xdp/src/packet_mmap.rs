@@ -367,13 +367,26 @@ impl PacketMmapRx {
         })
     }
 
+    /// One socket per worker is common on a full-band receiver. Avoid two
+    /// short-lived vectors on every block retirement in this case.
+    pub fn wait_readable(&self, timeout_ms: i32) -> Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0,
+        };
+        Self::wait_fds(std::slice::from_mut(&mut fd), timeout_ms)
+    }
+
     /// Wait once for any ingress after the caller has drained every ready ring.
     /// Never let an empty interface block service of a different ready interface.
     pub fn wait_readable_any(sockets: &[&Self], timeout_ms: i32) -> Result<bool> {
-        if sockets.is_empty() || timeout_ms < 0 { bail!("invalid receive wait"); }
         let mut fds: Vec<_> = sockets.iter().map(|s| libc::pollfd {
             fd:s.fd.as_raw_fd(), events:libc::POLLIN, revents:0,
         }).collect();
+        Self::wait_fds(&mut fds, timeout_ms)
+    }
+
+    fn wait_fds(fds: &mut [libc::pollfd], timeout_ms: i32) -> Result<bool> {
+        if fds.is_empty() || timeout_ms < 0 { bail!("invalid receive wait"); }
         let rc=unsafe {libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,timeout_ms)};
         if rc<0 {
             let error=std::io::Error::last_os_error();
@@ -1077,14 +1090,17 @@ mod dormant_socket_tests {
         let sender=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port=sink.local_addr().unwrap().port();
         let mut rx=PacketMmapRx::open_selected_gated("lo",PacketMmapOptions {
-            ring_bytes:4*1024*1024,block_bytes:1024*1024,frame_bytes:16384,batch_size:64,poll_timeout_ms:1,
+            ring_bytes:4*1024*1024,block_bytes:512*1024,frame_bytes:16384,batch_size:64,poll_timeout_ms:1,
         },&[port],&[15],(std::process::id()%60000+1000) as u16,1).unwrap();
         for _ in 0..100 {sender.send_to(&[42u8;512],sink.local_addr().unwrap()).unwrap();}
         thread::sleep(Duration::from_millis(30));
         assert_eq!(rx.drain_available(|_|panic!("received before admission")).unwrap(),0);
         let stats=rx.statistics().unwrap();assert_eq!((stats.packets,stats.drops,stats.freeze_queue),(0,0,0));
+        assert!(rx.wait_readable(-1).is_err());
+        assert!(!rx.wait_readable(0).unwrap());
         rx.enable_selected(&[port]).unwrap();
-        sender.send_to(&[43u8;512],sink.local_addr().unwrap()).unwrap();
+        sender.send_to(&[43u8;8192],sink.local_addr().unwrap()).unwrap();
+        assert!(rx.wait_readable(1000).unwrap());
         let deadline=Instant::now()+Duration::from_secs(1);let mut received=0;
         while received==0 && Instant::now()<deadline {rx.receive_batch(|_|{received+=1;Ok(())}).unwrap();}
         assert!(received>0,"no packets after consumer activation");

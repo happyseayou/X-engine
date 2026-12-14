@@ -104,6 +104,16 @@ fn streaming_empty_window_keeps_zero_joint_count_and_missing_flags() {
 #[test]
 #[ignore = "native CUDA mapped integer windows with explicit mlock; synthetic input, no NIC"]
 fn integer_window_batch_diagnostics() {
+    check_window_batches(8, 160000);
+}
+
+#[test]
+#[ignore = "Spark mapped 4096-channel windows, synthetic SPEC, no NIC"]
+fn full_band_integer_windows() {
+    check_window_batches(16, 5000);
+}
+
+fn check_window_batches(blocks: u16, integration: u64) {
     let cpu = std::env::var("XENGINE_GPU_CHECK_CPU").unwrap().parse().unwrap();
     let prepare = std::env::var("XENGINE_PREPARE_CPU").unwrap().parse().unwrap();
     affinity::pin_current(cpu).unwrap();
@@ -111,21 +121,21 @@ fn integer_window_batch_diagnostics() {
     xengine_gpu::memory_info(device).unwrap();
     let (mut c, a) = super::tests::fixture(2, 1, 0, false);
     c.contract_version = 4;
-    c.integration_spectra = Some("160000".into());
-    c.selected_blocks = (8..16).collect();
+    c.integration_spectra = Some(integration.to_string());
+    c.selected_blocks = (16 - blocks..16).collect();
     c.assignments[0].blocks = c.selected_blocks.clone();
     c.science["gpu_device"] = json!(device);
     let rings = mapped::allocate(&c, 8192).unwrap();
     for r in rings.iter() { r.ring.prepare_host_pages().unwrap(); }
     let mut data = mapped::DataPlane::new(&c, rings.clone(), 4096, RingMemory::Mapped).unwrap();
     let pages = crate::net::verify_host_pages(rings.iter().map(|r|r.ring.as_ref())).unwrap();
-    assert_eq!(pages["iq_locked_bytes"], "1073741824");
+    assert_eq!(pages["iq_locked_bytes"], (u64::from(blocks) * 2 * 8192 * 8192).to_string());
     data.configure_streaming(&Config{prepare_cpu:Some(prepare),gpu_cpu:cpu,gpu_batch:4096,..Default::default()});
     let view = Arc::new(Mutex::new(View::default()));
     {
         let mut v = view.lock();
         v.state = "RECEIVING".into();
-        v.integration_spectra = 160000;
+        v.integration_spectra = integration;
         v.compute = c.science["compute"].clone();
     }
     let dir = super::tests::root("integer-timing");
@@ -156,8 +166,11 @@ fn integer_window_batch_diagnostics() {
     drop(data);
     observer.join().unwrap();
     let v = view.lock();
-    assert_eq!(v.rows,1);
-    assert!(v.product.as_ref().unwrap().count.iter().all(|n|*n==160000));
+    assert_eq!(v.rows, 40 * 4096 / integration);
+    let product = v.product.as_ref().unwrap();
+    assert_eq!(product.count.len(), usize::from(blocks) * 256 * 136);
+    assert!(product.count.iter().all(|n| *n == integration));
+    assert!(product.flags.iter().all(|f| *f == 0));
     let trace=&v.compute["diagnostics"];
     assert_eq!(trace["telemetry_batches_missed"],"0");
     assert!(trace["last_batch"]["gpu_ms"].as_f64().unwrap()>0.);

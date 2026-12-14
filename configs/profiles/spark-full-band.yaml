@@ -1,0 +1,31 @@
+# Hub is the only F-engine owner. Do not run beside the standalone receiver.
+control_mode: managed
+data_origin: hardware
+interface: enp1s0f0np0
+board_agent_url: http://192.168.100.117:8010
+board_id: 1
+listen: 127.0.0.1:50053
+grpc: 127.0.0.1:50051
+telemetry: 127.0.0.1:50052
+metrics: 127.0.0.1:9100
+data_root: /var/lib/xengine
+ring_slots: 131072
+kernel_ring_mb_per_worker: 512
+gpu_batch: 4096
+# Spark CPU placement. Independent bgcal and mswriter use CPU 17 and 9 via Hub.
+# Inspect the independent NIC steering table with scripts/spark_spec_queues.py.
+service_cpus: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]
+rx_cpus: [5, 15, 7, 18, 6, 19]
+rx_workers_per_cpu: 1
+gpu_cpu: 16
+gpu_device: 0
+gpu_memory_mode: auto
+writer_cpu: 9
+
+# CPU preparation overlaps GPU work; packet loss remains explicit in counts/flags.
+prepare_cpu: 8
+prepared_batches: 8
+pipeline_lag_ms: 1000
+packet_loss_policy: bounded_missing
+
+additional_interfaces: [enP2p1s0f1np1]

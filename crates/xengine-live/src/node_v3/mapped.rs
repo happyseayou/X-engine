@@ -18,6 +18,52 @@ mod tests {
     use super::super::tests::{fixture, packet};
     use super::*;
     #[test]
+    fn fragmented_coverage_counts_joint_validity_in_input_order() {
+        let pairs = [[1,1], [1,0], [1,1], [0,0], [0,1], [1,1]];
+        let mut valid = Header::new_with_sample_rate(0, 0, 0, 320_000_000).unwrap();
+        valid.version = 4;
+        valid.correction_flags = 1;
+        let mut invalid = valid;
+        invalid.correction_flags = 0;
+        let mut counts = vec![0; 12];
+        for (spectra, headers) in [
+            (3, vec![Some(valid), Some(valid), None, Some(valid)]),
+            (5, vec![Some(valid), None, Some(valid), Some(valid)]),
+            (7, vec![None, None, Some(invalid), Some(valid)]),
+        ] {
+            let part = Batch {first: 0, spectra, headers, consumed: vec![0; 4]};
+            part.add_coverage(2, &pairs, &mut counts);
+        }
+        assert_eq!(counts, [3,3,3,8,3,3,15,5,15,5,5,15]);
+    }
+    #[test]
+    fn contiguous_scan_handles_wrap_and_preserves_validation_boundaries() {
+        let (c,a) = fixture(2,1,0,false);
+        let rings = allocate(&c,8192).unwrap();
+        let approved = approvals::PacketApprovals::new(&c,&a).unwrap();
+        for r in rings.iter() {
+            // Empty ring with cursors close to its physical end.
+            r.ring.consumer.store(8184, Ordering::Relaxed);
+            r.ring.producer.store(8184, Ordering::Relaxed);
+            for t in 0..12 {
+                let p = packet(&c,&a[r.route.board_id as usize],r.route.block_index,3416+t*4096);
+                let (mut h,payload) = Header::decode_datagram(&p.bytes).unwrap();
+                if t == 11 { h.correction_id = 999; }
+                r.ring.push(h,payload).unwrap();
+                if t < 6 { r.ring.advance(1); }
+            }
+        }
+        let first = 3416 + 6*4096;
+        let none = BTreeSet::new();
+        let b = select_batch(&rings,4096,&c,&approved,first,5,first+5*4096,&none).unwrap();
+        assert_eq!(b.spectra,5);
+        assert_eq!(b.consumed,vec![5;rings.len()]);
+        assert!(continuous_tail(&rings,&vec![8190;rings.len()],&b.headers,4096,5));
+        assert!(!continuous_tail(&rings,&vec![8190;rings.len()],&b.headers,4096,6));
+        assert_eq!(select_batch(&rings,4096,&c,&approved,first,5,first+3*4096,&none).unwrap().spectra,3);
+        assert!(select_batch(&rings,4096,&c,&approved,first,6,first+6*4096,&none).is_err());
+    }
+    #[test]
     fn bulk_preroll_retains_the_exact_predeclared_grid_and_raw_header() {
         let (c,a)=fixture(2,1,0,false);let rings=allocate(&c,8192).unwrap();
         let start=3416+7*4096;
@@ -295,9 +341,47 @@ fn same_context(a: Option<Header>, b: Option<Header>) -> bool {
         _ => false,
     }
 }
+#[inline]
 fn packet_context(h:&Header)->(xengine_protocol::CorrectionIdentity,xengine_protocol::StreamContract,u32) {
     (h.correction_identity(),h.contract(),h.correction_flags)
 }
+#[inline]
+fn within_execution_bounds(h: &Header) -> bool {
+    h.sample0 >= h.model_reference_sample0
+    && h.sample0 < h.model_valid_until_sample0
+    && (!h.correction_valid() || h.sample0 >= h.effective_sample0)
+    && (h.source_epoch == 0
+        || (h.sample0 >= h.independent.source_reference_sample0
+            && h.sample0 < h.independent.source_valid_until_sample0))
+}
+
+// The first spectrum has already been checked against the approval history
+// and across blocks. Most batches are complete and unchanged. Walk each
+// route sequentially, so header cache lines are read once instead of
+// interleaving 32 independent streams. On any exception leave the batch
+// untouched for the regular time-ordered boundary and gap checks.
+fn continuous_tail(
+    rings: &[RouteRing], starts: &[u64], first_headers: &[Option<Header>],
+    stride: u64, count: usize,
+) -> bool {
+    rings.iter().enumerate().all(|(i, r)| {
+        let Some(first) = first_headers[i].as_ref() else { return false };
+        let Some(end) = starts[i].checked_add(count as u64) else { return false };
+        if r.ring.producer.load(Ordering::Acquire) < end { return false; }
+        let expected = packet_context(first);
+        let mut sample = first.sample0;
+        for index in starts[i]+1..end {
+            let Some(next) = sample.checked_add(stride) else { return false };
+            sample = next;
+            let Some(h) = r.ring.header_at(index) else { return false };
+            if h.sample0 != sample || packet_context(&h) != expected || !within_execution_bounds(&h) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 fn select_batch(
     rings: &[RouteRing],
     stride: u64,
@@ -360,12 +444,7 @@ fn select_batch_from(
                         // immutable approved bounds. Check changing data time
                         // without re-hashing both model histories per packet.
                         ensure!(
-                            h.sample0 >= h.model_reference_sample0
-                                && h.sample0 < h.model_valid_until_sample0
-                                && (!h.correction_valid() || h.sample0 >= h.effective_sample0)
-                                && (h.source_epoch == 0
-                                    || (h.sample0 >= h.independent.source_reference_sample0
-                                        && h.sample0 < h.independent.source_valid_until_sample0)),
+                            within_execution_bounds(&h),
                             "packet leaves its approved execution bounds"
                         );
                     }
@@ -397,6 +476,17 @@ fn select_batch_from(
         }
         if t == 0 {
             result.headers.clone_from(&current);
+            // A route's normalization delta is constant. The first common
+            // timestamp plus an exact raw stride proves every common time.
+            if maximum > 1
+                && ((maximum - 1) as u64).checked_mul(stride)
+                    .and_then(|offset| first.checked_add(offset)).is_some_and(|last| last < until)
+                && continuous_tail(rings, starts, &result.headers, stride, maximum)
+            {
+                result.spectra = maximum;
+                result.consumed.fill(maximum);
+                return Ok(result);
+            }
             for (context,h) in first_context.iter_mut().zip(&current) {
                 *context=h.as_ref().map(packet_context);
             }
@@ -418,6 +508,30 @@ struct Batch {
     headers: Vec<Option<Header>>,
     consumed: Vec<usize>,
 }
+impl Batch {
+    // Counts follow the actual board associated with each input, including
+    // arbitrary input permutations. Never infer joint validity from marginal totals.
+    fn add_coverage(&self, boards: usize, pair_boards: &[[usize; 2]], counts: &mut [u64]) {
+        debug_assert_eq!(counts.len() * boards, self.headers.len() * pair_boards.len());
+        for (headers, block) in self.headers.chunks_exact(boards)
+            .zip(counts.chunks_exact_mut(pair_boards.len()))
+        {
+            let valid = |i: usize| headers[i].as_ref().is_some_and(|h| h.correction_valid());
+            if (0..boards).all(valid) {
+                for count in block {
+                    *count += self.spectra as u64;
+                }
+            } else {
+                for (&[left, right], count) in pair_boards.iter().zip(block) {
+                    if valid(left) && valid(right) {
+                        *count += self.spectra as u64;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct DataPlane {
     // Destruction order: GPU completes all calls, mappings unregister, then
     // the final ring Arcs can free their mmap allocations.
@@ -425,6 +539,8 @@ pub(super) struct DataPlane {
     mapped: Vec<MappedHostRegion>,
     pub rings: Rings,
     inputs: Vec<RingInput>,
+    pair_boards: Vec<[usize; 2]>,
+    route_valid: Vec<u8>,
     seen_producer: Vec<u64>,
     next: Option<u64>,
     high: u64,
@@ -482,6 +598,10 @@ impl DataPlane {
         Ok(Self {
             gpu,
             mapped,
+            pair_boards: c.pairs().into_iter()
+                .map(|pair| pair.map(|i| inputs[i as usize].board as usize))
+                .collect(),
+            route_valid: vec![0; rings.len()],
             seen_producer: vec![0; rings.len()],
             rings,
             inputs,
@@ -615,6 +735,9 @@ impl DataPlane {
         Ok(accepted + rejected > 0)
     }
     fn runs(&self, c: &Contract, batch: &Batch) -> Vec<ValidRun> {
+        self.runs_for_range(c, batch, batch.first, batch.spectra)
+    }
+    fn runs_for_range(&self, c: &Contract, batch: &Batch, first: u64, spectra: usize) -> Vec<ValidRun> {
         batch
             .headers
             .chunks(c.boards.len())
@@ -639,8 +762,8 @@ impl DataPlane {
                     })
                     .collect();
                 ValidRun {
-                    first_sample0: batch.first.to_string(),
-                    spectra: batch.spectra as u64,
+                    first_sample0: first.to_string(),
+                    spectra: spectra as u64,
                     block: self.rings[block * c.boards.len()].route.block_index,
                     valid_inputs,
                     flags,
@@ -804,15 +927,15 @@ impl DataPlane {
                 v
             })
             .collect::<Vec<_>>();
-        let mut valid = batch
-            .headers
-            .iter()
-            .map(|h| u8::from(h.is_some_and(|h| h.correction_valid())))
-            .collect::<Vec<_>>();
         let frame_slots=group.as_ref().and_then(|g|g.slots.as_deref());
-        if let Some(g)=&group {for part in &g.parts {
-            for (dst,h) in valid.iter_mut().zip(&part.headers) {*dst|=u8::from(h.is_some_and(|h|h.correction_valid()));}
-        }}
+        self.route_valid.fill(0);
+        let parts = group.as_ref().map(|g| g.parts.as_slice()).unwrap_or(std::slice::from_ref(&batch));
+        for part in parts {
+            for (dst, h) in self.route_valid.iter_mut().zip(&part.headers) {
+                *dst |= u8::from(h.as_ref().is_some_and(|h| h.correction_valid()));
+            }
+        }
+        let valid = self.route_valid.as_slice();
         if !self.raw_oracle_done
             && !self.accumulating
             && batch.spectra >= 2
@@ -823,7 +946,7 @@ impl DataPlane {
             let actual = unsafe {
                 self.gpu.correlate_node_rings(
                     &views,
-                    &valid,
+                    valid,
                     c.boards.len(),
                     &self.inputs,
                     check,
@@ -873,14 +996,14 @@ impl DataPlane {
             view.lock().compute["raw_iq_oracle"] = json!({"status":"PASS","frames":check,"channels_per_block":3,"scalar_comparisons":compared,"mismatches":0,"data_origin":c.data_origin,"scope":"received_SPEC_payload_integer_comparison"});
         }
         if c.integration_spectra.is_some() {
-            return self.consume_windows(c,&batch,group.as_ref(),&views,&valid,frame_slots,release,live,view,timing);
+            return self.consume_windows(c,&batch,group.as_ref(),&views,frame_slots,release,live,view,timing);
         }
         // SPSC consumers advance only after CUDA has synchronously finished.
         let began = Instant::now();
         unsafe {
             self.gpu.accumulate_node_slots(
                 &views,
-                &valid,
+                valid,
                 c.boards.len(),
                 &self.inputs,
                 batch.spectra,
@@ -923,7 +1046,7 @@ impl DataPlane {
         self.account(timing);
         Ok(true)
     }
-    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],valid:&[u8],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,mut timing:diagnostics::Batch)->Result<bool> {
+    fn consume_windows(&mut self,c:&Contract,batch:&Batch,group:Option<&prepared::Group>,views:&[xengine_gpu::SpecRingView],slots:Option<&[u32]>,release:&[u64],live:&mut Option<Recorder>,view:&Arc<Mutex<View>>,mut timing:diagnostics::Batch)->Result<bool> {
         let begin=Instant::now();
         let l=live.as_ref().context("live window")?;
         let mut n=l.integration_spectra()?.context("integer-spectrum window")?;
@@ -946,11 +1069,16 @@ impl DataPlane {
             cursor=end;
         }
         let gpu_start=Instant::now();
-        unsafe {self.gpu.accumulate_windows(views,valid,c.boards.len(),&self.inputs,batch.spectra,self.memory,!self.accumulating,slots,&descriptors)?;}
+        unsafe {self.gpu.accumulate_windows(views,&self.route_valid,c.boards.len(),&self.inputs,batch.spectra,self.memory,!self.accumulating,slots,&descriptors)?;}
         timing.gpu=gpu_start.elapsed();
         let parts=group.map(|g|g.parts.as_slice()).unwrap_or(std::slice::from_ref(batch));
-        let mut coverage_counts=vec![0u64;c.bins().len()/256*c.pairs().len()];
-        for part in parts {for (bi,run) in self.runs(c,part).iter().enumerate(){for (pi,[a,b]) in c.pairs().into_iter().enumerate(){if run.valid_inputs[a as usize]!=0 && run.valid_inputs[b as usize]!=0{coverage_counts[bi*c.pairs().len()+pi]+=part.spectra as u64;}}}}
+        // correlate_node_impl has synchronized the CUDA stream. All remaining
+        // work uses owned headers and device products, never the RX payload.
+        self.release(release, &mut timing)?;
+        let mut coverage_counts = vec![0; self.rings.len() / c.boards.len() * self.pair_boards.len()];
+        for part in parts {
+            part.add_coverage(c.boards.len(), &self.pair_boards, &mut coverage_counts);
+        }
         {let mut v=timing.lock(view);if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
         for (output,(cursor,end,n,revision,closed,reason)) in plan.into_iter().enumerate() {
             if live.as_ref().unwrap().integration_spectra()?!=Some(n) || timing.lock(view).integration_revision!=revision {
@@ -960,8 +1088,11 @@ impl DataPlane {
             if closed && end<live.as_ref().unwrap().mapped_interval_end(){live.as_mut().unwrap().cut_at(end,reason)?;}
             for p in parts {
                 let a=cursor.max(p.first);let b=end.min(p.first+p.spectra as u64*self.stride);
-                if a<b {let mut part=p.clone();part.first=a;part.spectra=((b-a)/self.stride) as usize;
-                    let runs=self.runs(c,&part);live.as_mut().unwrap().ingest_mapped_metadata(a,part.spectra,runs)?;}
+                if a < b {
+                    let spectra = ((b - a) / self.stride) as usize;
+                    let runs = self.runs_for_range(c, p, a, spectra);
+                    live.as_mut().unwrap().ingest_mapped_metadata(a, spectra, runs)?;
+                }
             }
             self.accumulating=true;
             if closed {
@@ -972,7 +1103,6 @@ impl DataPlane {
                 products(live,view)?;
             }
         }
-        self.release(release,&mut timing)?;
         self.next=Some(finish);self.last_batch=Instant::now();self.batches+=1;self.spectra+=batch.spectra as u64;
         self.batch_sizes[match batch.spectra {0..=32=>0,33..=128=>1,129..=256=>2,_=>3}]+=1;
         let mut v=timing.lock(view);v.packets+=batch.consumed.iter().sum::<usize>() as u64;v.last=Instant::now();v.processed=finish;v.window_start=live.as_ref().unwrap().interval_start();v.window_end=live.as_ref().unwrap().mapped_interval_end();

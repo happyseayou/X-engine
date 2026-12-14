@@ -77,6 +77,11 @@ impl Ring {
     /// Managed startup only: fault writable pages before admitting packets.
     /// On GPUs using host page tables, registration alone need not lock IQ.
     pub fn prepare_host_pages(&self) -> Result<()> {
+        // A hint only. Keep the same mandatory prefault, mlock and smaps
+        // verification when huge pages are unavailable.
+        if self.bytes >= 2 * 1024 * 1024 {
+            unsafe { libc::madvise(self.base.as_ptr().cast(), self.bytes, libc::MADV_HUGEPAGE); }
+        }
         for (name,p,bytes) in [("IQ",self.base.as_ptr().cast(),self.bytes),("headers",self.headers.as_ptr().cast(),self.header_bytes)] {
             if unsafe {libc::madvise(p,bytes,libc::MADV_POPULATE_WRITE)} != 0 {
                 return Err(std::io::Error::last_os_error()).with_context(||format!("prefault {name} ({bytes} bytes)"));
@@ -143,6 +148,7 @@ impl Ring {
     }
     /// Absolute positions allow CPU preparation to run ahead while the GPU
     /// still owns earlier payloads. Reading never releases or reuses a slot.
+    #[inline]
     pub fn header_at(&self, index:u64) -> Option<Header> {
         if index<self.consumer.load(Ordering::Acquire)
             || self.producer.load(Ordering::Acquire)<=index {

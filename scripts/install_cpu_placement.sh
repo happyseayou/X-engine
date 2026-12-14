@@ -6,6 +6,7 @@ profile=$(realpath "${1:?managed YAML required}")
 dropin=$(realpath "${2:?Agent CPUAffinity drop-in required}")
 expected=${3:?expected pre-change managed YAML sha256 required}
 evidence=${4:?evidence directory required}
+requested_batch=${5:-}
 current=/opt/xengine/current
 config=/etc/xengine/current-managed.yaml
 target=/etc/systemd/system/processor-agent.service.d/placement.conf
@@ -22,15 +23,19 @@ cmp "$config" "$current/configs/current-managed.yaml"
 cp "$config" "$evidence/previous.yaml"
 if test -f "$target"; then cp "$target" "$evidence/previous.conf"; fi
 "$current/bin/xengine" --current-config "$profile" --validate-config > "$evidence/placement.json"
-python3 - "$config" "$profile" "$dropin" "$evidence/placement.json" <<'PY'
+python3 - "$config" "$profile" "$dropin" "$evidence/placement.json" "$requested_batch" <<'PY'
 import sys,json,yaml,pathlib,hashlib
-old,new,dropin,report=[pathlib.Path(x) for x in sys.argv[1:]]
+old,new,dropin,report=[pathlib.Path(x) for x in sys.argv[1:5]]
 before,after=[yaml.safe_load(x.read_text()) for x in (old,new)]
 a=json.loads(report.read_text())['requested_affinity']
 assert a['service_cpus']==after['service_cpus']
 for k in ('service_cpus','writer_cpu','rx_workers_per_cpu','rx_cpus','gpu_cpu','prepare_cpu'):
     if k=='rx_workers_per_cpu': assert before.get(k,1)==after.get(k,1)
     before.pop(k,None); after.pop(k,None)
+if sys.argv[5]:
+    requested=int(sys.argv[5])
+    assert 0 < requested <= 4096 and requested==after['gpu_batch']==json.loads(report.read_text())['gpu_batch']
+    before.pop('gpu_batch');after.pop('gpu_batch')
 assert before==after,'unrelated settings differ'
 conf=dropin.read_text().splitlines()
 assert 'CPUAffinity='+' '.join(map(str,a['service_cpus'])) in conf

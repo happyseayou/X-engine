@@ -96,7 +96,10 @@ mod visibility;
 #[cfg(all(test, feature = "cuda"))]
 mod mapped_tests;
 const BASE: u64 = 32_000_000;
-// A TPACKET_V3 block is delivered as a whole (about 123 SPEC datagrams),
+// Retire about 62 SPEC datagrams together, keeping the producer and reader
+// working sets small enough to share cache. Ring byte budgets are unchanged.
+const RX_BLOCK_BYTES: usize = 512 * 1024;
+// A TPACKET_V3 block is delivered as a whole,
 // independently per RX worker, and its retirement timeout is 25 ms. Keep a
 // bounded 52.4288 ms at 320 MS/s (104.8576 ms at 160 MS/s) before declaring loss.
 const REORDER: u64 = 4096;
@@ -748,7 +751,7 @@ impl Pipeline {
                     interface,
                     PacketMmapOptions {
                         ring_bytes: config.kernel_ring_mb_per_worker * 1024 * 1024,
-                        block_bytes: 1024 * 1024,
+                        block_bytes: RX_BLOCK_BYTES,
                         frame_bytes: 16384,
                         batch_size: 64,
                         // Block retirement is independent of the 1 ms poll of
@@ -783,7 +786,7 @@ impl Pipeline {
                 }
                 let stats = socket.statistics()?;
                 startup.push(json!({"worker":worker,"interface":interface,
-                    "discarded_before_probe":discarded,"kernel_drops_before_probe":stats.drops,
+                    "kernel_block_bytes":RX_BLOCK_BYTES,"discarded_before_probe":discarded,"kernel_drops_before_probe":stats.drops,
                     "kernel_freezes_before_probe":stats.freeze_queue,
                     "admission_withheld_until_all_consumers_ready":true,
                     "startup_traffic_science_qualified":false}));
@@ -968,8 +971,12 @@ impl Pipeline {
                             }
                             if read_statistics { last_statistics = Instant::now(); }
                             if received==0 {
-                                let ready=sockets.iter().map(|(_,_,s)|s).collect::<Vec<_>>();
-                                PacketMmapRx::wait_readable_any(&ready,1)?;
+                                if let [(_, _, socket)] = sockets.as_slice() {
+                                    socket.wait_readable(1)?;
+                                } else {
+                                    let ready=sockets.iter().map(|(_,_,s)|s).collect::<Vec<_>>();
+                                    PacketMmapRx::wait_readable_any(&ready,1)?;
+                                }
                             }
                             for (&i, q) in &mut reorder {
                                 let before=q.overflow_drops;
@@ -2309,7 +2316,7 @@ mod tests {
         c.selected_blocks = (0..16).collect();
         c.assignments[0].blocks = c.selected_blocks.clone();
         let origin = decimal(&c.start_sample0).unwrap();
-        // 1 MiB TPACKET block: ~123 SPEC6 packets. Deliver 124 from each
+        // Stress two 512 KiB TPACKET blocks. Deliver 124 packets from each
         // frequency worker before scheduling the next worker, as receive_batch
         // does. The previous 64-spectrum window prematurely closed valid data.
         let batch = 124;

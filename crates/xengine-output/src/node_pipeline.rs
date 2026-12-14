@@ -66,6 +66,7 @@ pub struct Recorder {
     last: Option<u64>,
     closed: bool,
     mapped_pending: bool,
+    mapped_flags: Vec<u32>,
 }
 impl Recorder {
     pub fn new(root: &Path, contract: Contract, batch_capacity: usize) -> Result<Self> {
@@ -101,6 +102,7 @@ impl Recorder {
             8192
         };
         Ok(Self {
+            mapped_flags: vec![0; bins.len() / 256 * contract.inputs.len()],
             contract,
             writer,
             emitted: Vec::new(),
@@ -193,20 +195,11 @@ impl Recorder {
                     && run.output_scales.len() == self.contract.boards.len(),
                 "mapped provenance shape"
             );
-            if run.flags.iter().any(|f| *f != 0) {
-                let flags = self
-                    .pairs
-                    .iter()
-                    .map(|&[a, b]| run.flags[a as usize] | run.flags[b as usize])
-                    .collect::<Vec<_>>();
-                for row in self.row.flags
-                    [bi * 256 * self.pairs.len()..(bi + 1) * 256 * self.pairs.len()]
-                    .chunks_exact_mut(self.pairs.len())
-                {
-                    for (dst, src) in row.iter_mut().zip(&flags) {
-                        *dst |= *src;
-                    }
-                }
+            // Reduce input flags across all fragments first. Expanding every
+            // sparse loss to 256 channels here makes the cost scale with gaps.
+            let start = bi * run.flags.len();
+            for (dst, flag) in self.mapped_flags[start..].iter_mut().zip(&run.flags) {
+                *dst |= flag;
             }
             let saved = self.runs.entry(run.block).or_default();
             if let Some(last) = saved.last_mut().filter(|last| {
@@ -407,6 +400,18 @@ impl Recorder {
                 .map(|runs| runs.iter().map(|r| r.spectra).sum())
                 .unwrap_or(0);
             ensure!(represented <= expected, "too many spectrum times");
+            let n = self.contract.inputs.len();
+            let flags = &self.mapped_flags[bi * n..(bi + 1) * n];
+            if flags.iter().any(|&f| f != 0) {
+                let width = self.pairs.len();
+                for channel in self.row.flags[bi * 256 * width..(bi + 1) * 256 * width]
+                    .chunks_exact_mut(width)
+                {
+                    for (dst, &[a, b]) in channel.iter_mut().zip(&self.pairs) {
+                        *dst |= flags[a as usize] | flags[b as usize];
+                    }
+                }
+            }
             if represented < expected {
                 for f in &mut self.row.flags
                     [bi * 256 * self.pairs.len()..(bi + 1) * 256 * self.pairs.len()]
@@ -444,6 +449,7 @@ impl Recorder {
         self.row.sum.fill(0);
         self.row.count.fill(0);
         self.row.flags.fill(0);
+        self.mapped_flags.fill(0);
         self.runs.clear();
         self.contract.science["close_reason"]=json!("complete");
         Ok(())
