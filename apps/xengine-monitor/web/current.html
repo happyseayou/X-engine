@@ -513,6 +513,17 @@
           <canvas role="img" aria-label="磁盘写入趋势"></canvas><p class="muted">—</p>
         </article>
       </div>
+      <article class="perf-placement" aria-label="CPU 负载与绑核">
+        <div class="perf-heading">
+          <h3>CPU 负载与绑核</h3>
+          <span class="perf-extra muted">整核占用 · 核下标注固定线程 · 点击查看明细</span>
+          <span class="core-irq-key">其中软中断</span>
+        </div>
+        <div id="perfCores">等待采样</div>
+        <div id="perfCoreDetail" hidden></div>
+        <div id="perfDynamic" hidden></div>
+        <div id="perfAffinityNote" class="muted" hidden></div>
+      </article>
       <div class="perf-panels">
         <article class="perf-plot" data-plot="net">
           <div class="perf-heading"><h3 title="数据网口的系统计数差分，包含未选频块。X 处理速率仅计实际消费的包。">数据口接收</h3><div class="perf-reading"><b>—</b> <span>Gbit/s</span></div><span class="perf-extra muted"></span></div>
@@ -540,10 +551,6 @@
         </article>
       </div>
       <div class="perf-panels">
-        <article class="perf-info">
-          <div class="perf-heading"><h3>CPU 核心负载</h3><span class="muted perf-extra">系统占用 · 标注 X 线程绑定</span></div>
-          <div id="perfCores">等待采样</div>
-        </article>
         <article class="perf-info">
           <div class="perf-heading"><h3>接收质量与诊断</h3><span class="perf-extra" id="perfCoverage">—</span></div>
           <dl id="perfHealth"></dl>

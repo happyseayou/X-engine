@@ -1,4 +1,6 @@
 //! A bounded, shared 1 Hz history. No per-browser probes or upstream requests.
+mod placement;
+
 use axum::{extract::Query, http::header, response::IntoResponse, Json};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -196,14 +198,16 @@ impl Snapshot {
 }
 #[derive(Default)]
 struct Host {
-    cores: BTreeMap<String, (u64, u64)>,
+    cores: BTreeMap<String, (u64, u64, u64)>,
+    topology: Value,
+    affinity: Value,
     memory: Option<(u64, u64)>,
     device: Option<u64>,
     sectors: Option<u64>,
     disk: Option<(u64, u64)>,
     at: Option<Instant>,
 }
-fn parse_cpu(text: &str) -> BTreeMap<String, (u64, u64)> {
+fn parse_cpu(text: &str) -> BTreeMap<String, (u64, u64, u64)> {
     text.lines()
         .filter_map(|s| {
             let mut fields = s.split_whitespace();
@@ -216,7 +220,10 @@ fn parse_cpu(text: &str) -> BTreeMap<String, (u64, u64)> {
             if ticks.len() != 8 {
                 return None;
             }
-            Some((id.into(), (ticks.iter().sum(), ticks[3] + ticks[4])))
+            Some((
+                id.into(),
+                (ticks.iter().sum(), ticks[3] + ticks[4], ticks[6]),
+            ))
         })
         .collect()
 }
@@ -243,7 +250,7 @@ fn disk() -> Option<(u64, u64)> {
     Some((v.f_blocks * v.f_frsize, v.f_bavail * v.f_frsize))
 }
 impl Host {
-    fn sample() -> Self {
+    fn sample(topology: Value) -> Self {
         let device = fs::metadata("/var/lib/mswriter").ok().map(|v| v.dev());
         let sectors = device.and_then(|dev| {
             let path = format!(
@@ -258,8 +265,21 @@ impl Host {
                 .parse()
                 .ok()
         });
+        let cores = parse_cpu(&fs::read_to_string("/proc/stat").unwrap_or_default());
+        // MIDR is static. Refresh only if the online CPU set changes.
+        let topology = match topology.as_object() {
+            Some(t)
+                if t.len() == cores.len().saturating_sub(1)
+                    && t.keys().all(|id| cores.contains_key(id)) =>
+            {
+                topology
+            }
+            _ => placement::topology(cores.keys()),
+        };
         Self {
-            cores: parse_cpu(&fs::read_to_string("/proc/stat").unwrap_or_default()),
+            cores,
+            topology,
+            affinity: placement::affinity(),
             memory: parse_mem(&fs::read_to_string("/proc/meminfo").unwrap_or_default()),
             device,
             sectors,
@@ -268,8 +288,10 @@ impl Host {
         }
     }
     fn fill(&self, prev: &Self, row: &mut Value, details: &mut Value) {
-        for (id, (total, idle)) in &self.cores {
-            let Some((t, i)) = prev.cores.get(id) else {
+        details["cpu_topology"] = self.topology.clone();
+        details["affinity"] = self.affinity.clone();
+        for (id, (total, idle, softirq)) in &self.cores {
+            let Some((t, i, s)) = prev.cores.get(id) else {
                 continue;
             };
             if let (Some(elapsed), Some(rest)) = (total.checked_sub(*t), idle.checked_sub(*i)) {
@@ -281,6 +303,9 @@ impl Host {
                     row["cpu"] = pct;
                 } else {
                     details["cores"][id] = pct;
+                    if let Some(ticks) = softirq.checked_sub(*s).filter(|n| *n <= elapsed - rest) {
+                        details["softirq_pct"][id] = json!(100. * ticks as f64 / elapsed as f64);
+                    }
                 }
             }
         }
@@ -375,7 +400,8 @@ pub(super) fn start() -> (mpsc::Sender<Snapshot>, Store) {
         let mut host = Host::default();
         while let Some(mut s) = rx.recv().await {
             let mut row = s.point(prev.as_ref());
-            let next = tokio::task::spawn_blocking(Host::sample)
+            let topology = host.topology.take();
+            let next = tokio::task::spawn_blocking(move || Host::sample(topology))
                 .await
                 .unwrap_or_default();
             let mut details = s.detail.take();
@@ -476,9 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn softirq_is_a_share_of_total_ticks_and_counter_resets_are_unknown() {
+        let host = |stat| Host {
+            cores: parse_cpu(stat),
+            ..Host::default()
+        };
+        let prev = host("cpu12 10 0 0 60 0 0 10 0\n");
+        let mut details = json!({});
+        host("cpu12 20 0 0 130 0 0 30 0\n").fill(&prev, &mut json!({}), &mut details);
+        assert_eq!(details["cores"]["12"], 30.);
+        assert_eq!(details["softirq_pct"]["12"], 20.);
+        let mut reset = json!({});
+        host("cpu12 50 0 0 130 0 0 0 0\n").fill(&prev, &mut json!({}), &mut reset);
+        assert!(reset["softirq_pct"]["12"].is_null());
+    }
+
+    #[test]
     fn host_measurements_omit_unavailable_counters() {
         let cpu = parse_cpu("cpu 10 1 30 15 5 3 4 0 9 20\ncpu0 2 3\n");
-        assert_eq!(cpu[""], (68, 20));
+        assert_eq!(cpu[""], (68, 20, 4));
         assert_eq!(cpu.len(), 1);
         assert_eq!(
             parse_mem("MemTotal: 80 kB\nMemAvailable: 30 kB"),

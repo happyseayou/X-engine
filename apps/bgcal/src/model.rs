@@ -37,18 +37,54 @@ pub struct Bank {
     models: BTreeMap<(u16, u64, u64, u64), Model>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct State {
     pub coarse_i: i32,
     pub coarse_j: i32,
+}
+
+/// Within a coarse state only the fine delay terms depend on the bin.
+/// Parse fixed-point channel data and find state boundaries once per run.
+#[derive(Clone, Copy, Debug)]
+struct Phase {
+    offset: f64,
+    fine: f64,
+    rate: f64,
+    delay_rate: f64,
+    stride: u64,
+}
+impl Phase {
+    fn at(self, bin: i32) -> (f64, f64) {
+        let phase = self.offset - bin as f64 * self.fine / 4096.;
+        let rate = self.rate - bin as f64 * self.delay_rate / 281474976710656. / 4096.;
+        (
+            phase * std::f64::consts::TAU,
+            rate * self.stride as f64 * std::f64::consts::TAU,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Support {
     pub state: State,
     pub spectra: u64,
-    pub u: C,
-    pub frequency_independent: bool,
+    phases: [Phase; 2],
+    constant: Option<C>,
+}
+impl Support {
+    #[inline]
+    pub fn rotation(&self, bin: u32) -> C {
+        self.constant.unwrap_or_else(|| {
+            let signed = if bin >= 2048 {
+                bin as i32 - 4096
+            } else {
+                bin as i32
+            };
+            let (pi, ri) = self.phases[0].at(signed);
+            let (pj, rj) = self.phases[1].at(signed);
+            phasor_mean(pi - pj, ri - rj, self.spectra)
+        })
+    }
 }
 
 // The RTL rounds both fixed-point delay reductions half away from zero.
@@ -71,7 +107,7 @@ fn coarse(c: &Channel, dt: u64) -> Result<i32> {
     ensure!(d.abs() <= 4095, "coarse delay outside firmware range");
     Ok(d as i32)
 }
-fn phase(c: &Channel, dt: u64, signed_bin: i32, stride: u64) -> Result<(i32, f64, f64)> {
+fn phase(c: &Channel, dt: u64, stride: u64) -> Result<(i32, Phase)> {
     let d16 = rounded_shift(delay(c, dt)?, 32);
     let d = coarse(c, dt)?;
     let fine = (d16 - (i128::from(d) << 16)) as f64 / 65536.;
@@ -79,13 +115,15 @@ fn phase(c: &Channel, dt: u64, signed_bin: i32, stride: u64) -> Result<(i32, f64
         .phase_u64
         .parse::<u64>()?
         .wrapping_add((c.phase_rate_i64.parse::<i64>()? as u64).wrapping_mul(dt));
-    let p = phase as f64 / 18446744073709551616. - signed_bin as f64 * fine / 4096.;
-    let rate = c.phase_rate_i64.parse::<i64>()? as f64 / 18446744073709551616.
-        - signed_bin as f64 * c.delay_rate_q48.parse::<i64>()? as f64 / 281474976710656. / 4096.;
     Ok((
         d,
-        p * std::f64::consts::TAU,
-        rate * stride as f64 * std::f64::consts::TAU,
+        Phase {
+            offset: phase as f64 / 18446744073709551616.,
+            fine,
+            rate: c.phase_rate_i64.parse::<i64>()? as f64 / 18446744073709551616.,
+            delay_rate: c.delay_rate_q48.parse::<i64>()? as f64,
+            stride,
+        },
     ))
 }
 
@@ -183,8 +221,8 @@ impl Bank {
         run: &ValidRun,
         i: usize,
         j: usize,
-        bin: u32,
-    ) -> Result<Vec<Support>> {
+        result: &mut Vec<Support>,
+    ) -> Result<()> {
         ensure!(
             run.valid_inputs[i] != 0 && run.valid_inputs[j] != 0,
             "no joint support"
@@ -254,18 +292,12 @@ impl Bank {
                 && rounded_shift(delay(channel, *dt)?, 32)
                     == i128::from(coarse(channel, *dt)?) << 16;
         }
-        let signed = if bin >= 2048 {
-            bin as i32 - 4096
-        } else {
-            bin as i32
-        };
-        let mut result = Vec::new();
         let mut at = 0;
         while at < run.spectra {
             let (a, da) = channels[0];
             let (b, db) = channels[1];
-            let (di, pi, ri) = phase(a, da + at * stride, signed, stride)?;
-            let (dj, pj, rj) = phase(b, db + at * stride, signed, stride)?;
+            let (di, a_phase) = phase(a, da + at * stride, stride)?;
+            let (dj, b_phase) = phase(b, db + at * stride, stride)?;
             let same = |k| -> Result<bool> {
                 Ok(coarse(a, da + k * stride)? == di && coarse(b, db + k * stride)? == dj)
             };
@@ -284,18 +316,22 @@ impl Bank {
                 end = lo;
             }
             let n = end - at;
-            result.push(Support {
+            let mut part = Support {
                 state: State {
                     coarse_i: di,
                     coarse_j: dj,
                 },
                 spectra: n,
-                u: phasor_mean(pi - pj, ri - rj, n),
-                frequency_independent,
-            });
+                phases: [a_phase, b_phase],
+                constant: None,
+            };
+            if frequency_independent {
+                part.constant = Some(part.rotation(0));
+            }
+            result.push(part);
             at = end;
         }
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -320,23 +356,78 @@ mod tests {
             phase_u64: "0".into(),
             phase_rate_i64: "0".into(),
         };
-        let (coarse, p, _) = phase(&c, 0, -1024, 4096).unwrap();
+        let (coarse, phase) = phase(&c, 0, 4096).unwrap();
+        let (p, _) = phase.at(-1024);
         assert_eq!(coarse, 1);
         assert!((p - std::f64::consts::TAU / 16.).abs() < 1e-12);
     }
 
     #[test]
     fn frequency_reuse_requires_zero_fine_delay_and_rate() {
-        let mut engine=crate::engine::tests::setup();
-        let row=crate::engine::tests::row(0,100000,0);
-        let run:Vec<ValidRun>=serde_json::from_value(row.provenance["valid_runs"].clone()).unwrap();
-        for bin in [2048,3164,4095] {
-            assert!(engine.bank.support(&engine.manifest.contract,&run[0],0,1,bin).unwrap().iter().all(|s|s.frequency_independent));
+        let mut engine = crate::engine::tests::setup();
+        let row = crate::engine::tests::row(0, 100000, 0);
+        let run: Vec<ValidRun> =
+            serde_json::from_value(row.provenance["valid_runs"].clone()).unwrap();
+        let mut parts = Vec::new();
+        engine
+            .bank
+            .support(&engine.manifest.contract, &run[0], 0, 1, &mut parts)
+            .unwrap();
+        assert!(parts.iter().all(|s| s.constant.is_some()));
+        parts.clear();
+        engine
+            .bank
+            .models
+            .values_mut()
+            .next()
+            .unwrap()
+            .segment
+            .channels[0]
+            .delay_q48 = (281474976710656i128 / 4).to_string();
+        engine
+            .bank
+            .support(&engine.manifest.contract, &run[0], 0, 1, &mut parts)
+            .unwrap();
+        assert!(parts[0].constant.is_none());
+        assert!((parts[0].rotation(3072) - parts[0].rotation(3164)).norm() > 0.01);
+    }
+}
+
+#[cfg(test)]
+mod rotating_support_tests {
+    use super::*;
+
+    #[test]
+    fn moving_delay_and_phase_match_direct_sum_on_both_sides_of_fft_wrap() {
+        // 1/16384 sample of delay and 1/32768 turn per spectrum. These
+        // rates are exactly representable on both hardware grids. The pair
+        // crosses the first coarse-delay boundary at spectrum 8192.
+        let mut engine = crate::engine::tests::setup();
+        let row = crate::engine::tests::row(0, 100000, 0);
+        let runs: Vec<ValidRun> =
+            serde_json::from_value(row.provenance["valid_runs"].clone()).unwrap();
+        let model = engine.bank.models.values_mut().next().unwrap();
+        let a = &mut model.segment.channels[0];
+        a.delay_rate_q48 = (1i64 << 22).to_string();
+        a.phase_rate_i64 = (1i64 << 37).to_string();
+        let mut parts = Vec::new();
+        engine.bank.support(&engine.manifest.contract, &runs[0], 0, 1, &mut parts).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].spectra, 8192);
+        assert_eq!(parts[1].spectra, 7808);
+        for bin in [0u32, 127, 2047, 2048, 3164, 4095] {
+            let signed = if bin >= 2048 { bin as f64 - 4096. } else { bin as f64 };
+            let mut start = 0;
+            for (coarse, part) in parts.iter().enumerate() {
+                assert_eq!(part.state.coarse_i, coarse as i32);
+                let direct = (start..start+part.spectra).map(|k| {
+                    let fine = k as f64 / 16384. - coarse as f64;
+                    let turns = k as f64 / 32768. - signed * fine / 4096.;
+                    C::from_polar(1., turns * std::f64::consts::TAU)
+                }).sum::<C>() / part.spectra as f64;
+                assert!((part.rotation(bin) - direct).norm() < 2e-11);
+                start += part.spectra;
+            }
         }
-        engine.bank.models.values_mut().next().unwrap().segment.channels[0].delay_q48=(281474976710656i128/4).to_string();
-        let a=engine.bank.support(&engine.manifest.contract,&run[0],0,1,3072).unwrap();
-        let b=engine.bank.support(&engine.manifest.contract,&run[0],0,1,3164).unwrap();
-        assert!(!a[0].frequency_independent);
-        assert!((a[0].u-b[0].u).norm()>0.01);
     }
 }

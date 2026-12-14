@@ -42,6 +42,58 @@ pub(super) fn validate_placement(rx: &[usize], compute: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_service_pool(c: &super::Config) -> Result<()> {
+    if c.service_cpus.is_empty() {
+        return Ok(());
+    }
+    let mut assigned = BTreeSet::new();
+    for cpu in c
+        .rx_cpus
+        .iter()
+        .copied()
+        .chain(c.prepare_cpu)
+        .chain([c.gpu_cpu, c.writer_cpu])
+        .chain(c.service_cpus.iter().copied())
+    {
+        ensure!(
+            cpu < libc::CPU_SETSIZE as usize && assigned.insert(cpu),
+            "duplicate, overlapping or invalid assigned CPU {cpu}"
+        );
+    }
+    Ok(())
+}
+
+/// Check against the original launch mask before narrowing the current thread.
+/// Newly created Tokio, blocking, diagnostic and display workers inherit this pool.
+pub(super) fn enter_service_pool(c: &super::Config) -> Result<()> {
+    if c.service_cpus.is_empty() {
+        return Ok(());
+    }
+    validate_service_pool(c)?;
+    let mut io = c.rx_cpus.clone();
+    io.extend(c.prepare_cpu);
+    io.extend(&c.service_cpus);
+    validate_placement(&io, c.gpu_cpu)?;
+    let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    for &cpu in &c.service_cpus {
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) };
+    ensure!(
+        rc == 0,
+        "service CPU affinity: {}",
+        std::io::Error::last_os_error()
+    );
+    verify_service_pool(c)
+}
+
+pub(super) fn verify_service_pool(c: &super::Config) -> Result<()> {
+    let mut expected = c.service_cpus.clone();
+    expected.sort_unstable();
+    ensure!(current_mask()? == expected, "service CPU affinity changed");
+    Ok(())
+}
+
 pub(super) fn verify_current(cpu: usize) -> Result<Evidence> {
     let actual = current_mask()?;
     ensure!(
@@ -107,6 +159,46 @@ mod tests {
             report.tid,
             unsafe { libc::syscall(libc::SYS_gettid) }.to_string()
         );
+        assert_eq!(current_mask().unwrap(), allowed);
+    }
+
+    #[test]
+    fn pooled_service_workers_and_dedicated_workers_inherit_separately() {
+        let allowed = current_mask().unwrap();
+        if allowed.len() < 6 {
+            return;
+        }
+        let mut config = super::super::Config {
+            rx_cpus: vec![allowed[0]],
+            prepare_cpu: Some(allowed[1]),
+            gpu_cpu: allowed[2],
+            writer_cpu: allowed[3],
+            service_cpus: vec![allowed[5], allowed[4]],
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            enter_service_pool(&config).unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                tokio::spawn(async move {
+                    verify_service_pool(&config).unwrap();
+                    let gpu = config.gpu_cpu;
+                    std::thread::spawn(move || pin_prevalidated(gpu).unwrap())
+                        .join()
+                        .unwrap();
+                    verify_service_pool(&config).unwrap();
+                    config.service_cpus.push(gpu);
+                    assert!(validate_service_pool(&config).is_err());
+                })
+                .await
+                .unwrap();
+            });
+        })
+        .join()
+        .unwrap();
         assert_eq!(current_mask().unwrap(), allowed);
     }
 

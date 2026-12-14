@@ -299,8 +299,9 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
                     "anchor_utc_ns":"1700000000000000000","utc_label_source":"synchronized_system_clock"}}});
             manifest.contract.science["raw_sample0_offsets"] = json!({"1":"8000"});
         }
+        manifest.contract.science["metadata"]["file_name"] = json!("测试 01-A.2");
         writer.arm(&manifest, mode);
-        let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+        let publisher = Publisher::start(socket, &manifest, vec![]).unwrap();
         publisher.row(product(&manifest, 0, 4, 1, false));
         publisher.event(json!({"type":"integration_scheduled","integration_spectra":"3","integration_revision":"2"}));
         publisher.row(product(&manifest, 4, 3, 2, true));
@@ -313,6 +314,11 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
         assert_eq!(files.len(), if *mode == "both" { 2 } else { 1 });
         for item in files {
             let path = PathBuf::from(item["path"].as_str().unwrap());
+            assert_eq!(status["file_name"],"测试 01-A.2");
+            assert_eq!(status["node_id"],manifest.contract.node_id);
+            let ext = if item["format"]=="hdf5" {"h5"} else {"ms"};
+            assert_eq!(path.file_name().unwrap().to_str().unwrap(),format!("测试 01-A.2.{ext}"));
+            assert_eq!(path.parent().unwrap().file_name().unwrap(),manifest.contract.observation_id.as_str());
             if item["format"] == "hdf5" {
                 let reviewed = review(&path).unwrap();
                 assert_eq!(reviewed["rows"], 2);
@@ -388,7 +394,7 @@ fn missing_terminal_preserves_partial_and_explicit_stop_seals_a_prefix() {
     let mut writer = WriterProcess::launch();
     let (socket, manifest1) = manifest(&writer, 10);
     writer.arm(&manifest1, "hdf5");
-    let publisher = Publisher::start(socket, &manifest1, 100, vec![]).unwrap();
+    let publisher = Publisher::start(socket, &manifest1, vec![]).unwrap();
     publisher.row(product(&manifest1, 0, 4, 1, false));
     let wrote = Instant::now() + Duration::from_secs(4);
     while writer.request("GET", "status", Value::Null).unwrap()["rows_written"] != "1" {
@@ -410,7 +416,7 @@ fn missing_terminal_preserves_partial_and_explicit_stop_seals_a_prefix() {
         writer.write("record/stop", stop)["result"]["state"],
         "DRAINING"
     );
-    let publisher = Publisher::start(socket, &manifest2, 100, vec![]).unwrap();
+    let publisher = Publisher::start(socket, &manifest2, vec![]).unwrap();
     publisher.row(product(&manifest2, 0, 4, 1, false));
     publisher.finish(EndReason::Stopped);
     let stopped = writer.wait_for(&["SEALED"]);
@@ -551,7 +557,7 @@ fn fx_sized_loopback_capacity() {
                     "close_reason":"complete","valid_runs":valid_runs,"visibility_phase_center":phase(1)}) })
         }).collect();
         let started = Instant::now();
-        let publisher = Publisher::start(socket, &m, 1200, vec![]).unwrap();
+        let publisher = Publisher::start(socket, &m, vec![]).unwrap();
         for row in rows {
             publisher.row(row);
             thread::sleep(Duration::from_millis(105));
@@ -563,9 +569,9 @@ fn fx_sized_loopback_capacity() {
         assert_eq!(status["rows_written"], windows.to_string());
         eprintln!(
             "{}",
-            json!({"case":mode,"data_origin":"simulator","transport":"loopback_udp_1200",
+            json!({"case":mode,"data_origin":"simulator","transport":"loopback_udp","fragment_bytes":m.fragment_bytes,
             "inputs":16,"bins":2048,"windows":windows,"seconds":seconds,"science_bytes":bytes,
-            "science_mib_per_second":bytes/seconds/(1024.*1024.),"includes_pacing_and_seal":true})
+            "science_mib_per_second":bytes/seconds/(1024.*1024.),"producer_interval_ms":105,"includes_seal":true})
         );
     }
 }
@@ -595,7 +601,7 @@ os.execvp(interpreter, [interpreter, *sys.argv[1:-1], backend])
     );
     let (socket, manifest) = manifest(&writer, 30);
     writer.arm(&manifest, "ms");
-    let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+    let publisher = Publisher::start(socket, &manifest, vec![]).unwrap();
     publisher.row(product(&manifest, 0, 4, 1, false));
     publisher.row(product(&manifest, 4, 3, 2, false));
     publisher.finish(EndReason::Completed);
@@ -621,7 +627,7 @@ fn configured_ms_metadata_and_horizon_direction_survive_udp_archive() {
     manifest.contract.science["visibility_phase_center"] = json!({"direction":direction,"revision_id":"1","compensation":"fixed_azel"});
     manifest.contract.science["metadata"]["ms"] = json!({"project":"scan-project","observer":"operator","field_name":"south-scan","telescope_name":"Lab"});
     writer.arm(&manifest, "ms");
-    let publisher = Publisher::start(socket, &manifest, 100, vec![]).unwrap();
+    let publisher = Publisher::start(socket, &manifest, vec![]).unwrap();
     for (first, count, revision) in [(0, 4, 1), (4, 3, 2)] {
         let mut row = (*product(&manifest, first, count, revision, false)).clone();
         row.provenance["visibility_phase_center"] = json!({"direction":direction,"revision_id":revision.to_string(),"compensation":"fixed_azel"});
@@ -647,4 +653,20 @@ with tables.table(sys.argv[1], ack=False) as ms:
         assert np.isfinite(field.getcol('PHASE_DIR')).all()
 "#]).arg(status["files"][0]["path"].as_str().unwrap()).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn output_stem_is_bound_to_manifest_and_cannot_redirect_products() {
+    use xengine_output::observation::product_stem;
+    let writer = WriterProcess::launch();
+    let (_socket, mut m) = manifest(&writer, 58);
+    let old_hash = m.sha256().unwrap();
+    assert_eq!(product_stem(&m.contract).unwrap(), "spark-fixture");
+    for invalid in ["", ".", "..", "a/b", "a\\b", "a.h5", "a.MS", "a.partial", "a\n", "  a", &"测".repeat(54)] {
+        m.contract.science["metadata"]["file_name"] = json!(invalid);
+        assert!(product_stem(&m.contract).is_err(), "{invalid:?}");
+    }
+    m.contract.science["metadata"]["file_name"] = json!("长测 01");
+    assert_eq!(product_stem(&m.contract).unwrap(), "长测 01");
+    assert_ne!(m.sha256().unwrap(), old_hash);
 }

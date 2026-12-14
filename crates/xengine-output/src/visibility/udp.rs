@@ -3,7 +3,7 @@
 use super::{encode_row, uuid_bytes, End, EndReason, Kind, Manifest, MAX_MESSAGE, MAX_METADATA};
 use crate::observation::Row;
 use anyhow::{bail, ensure, Context, Result};
-use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -65,28 +65,9 @@ impl Key {
     }
 }
 
-struct Pacer {
-    since: Instant,
-    bytes: usize,
-    bytes_per_sec: f64,
-}
-
-impl Pacer {
-    fn send(&mut self, socket: &UdpSocket, packet: &[u8]) -> Result<()> {
-        ensure!(socket.send(packet)? == packet.len(), "short UDP datagram");
-        self.bytes += packet.len();
-        // Pace bursts as well as average traffic. A shared NIC or small OS
-        // receive buffer can otherwise lose many loopback/jumbo packets at once.
-        if self.bytes >= 64 * 1024 {
-            let delay = Duration::from_secs_f64(self.bytes as f64 / self.bytes_per_sec);
-            if let Some(wait) = delay.checked_sub(self.since.elapsed()) {
-                thread::sleep(wait);
-            }
-            self.bytes = 0;
-            self.since = Instant::now();
-        }
-        Ok(())
-    }
+fn send_datagram(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
+    ensure!(socket.send(packet)? == packet.len(), "short UDP datagram");
+    Ok(())
 }
 
 enum Publish {
@@ -104,7 +85,8 @@ struct TxState {
 }
 
 /// The producer only enqueues shared rows. Send calls and serialization happen
-/// on the outlet worker, with a separate budget and result for each destination.
+/// on the outlet worker as soon as each message is available. The bounded
+/// queue isolates slow destinations from the correlator without pacing UDP.
 pub struct Publisher {
     tx: Sender<Publish>,
     state: Arc<Mutex<TxState>>,
@@ -114,13 +96,8 @@ impl Publisher {
     pub fn start(
         socket: UdpSocket,
         manifest: &Manifest,
-        rate_mbps: u32,
         initial_events: Vec<Value>,
     ) -> Result<Self> {
-        ensure!(
-            (1..=40_000).contains(&rate_mbps),
-            "invalid visibility rate_mbps"
-        );
         manifest.validate()?;
         let key = Key::new(manifest)?;
         let cells = manifest.cells();
@@ -138,11 +115,6 @@ impl Publisher {
             .spawn(move || {
                 let run = || -> Result<()> {
                     let mut packet = Vec::with_capacity(HEADER_BYTES + key.fragment);
-                    let mut pacer = Pacer {
-                        since: Instant::now(),
-                        bytes: 0,
-                        bytes_per_sec: f64::from(rate_mbps) * 125_000.,
-                    };
                     let mut sequence = 0u64;
                     let mut last = start;
                     let mut rows = 0u64;
@@ -157,7 +129,7 @@ impl Publisher {
                             match rx.recv_timeout(HEARTBEAT) {
                                 Ok(message) => message,
                                 Err(RecvTimeoutError::Timeout) => {
-                                    pacer.send(
+                                    send_datagram(
                                         &socket,
                                         &key.header(Kind::Heartbeat, sequence, &[]),
                                     )?;
@@ -209,7 +181,7 @@ impl Publisher {
                             packet.clear();
                             packet.extend_from_slice(&header);
                             packet.extend_from_slice(chunk);
-                            pacer.send(&socket, &packet)?;
+                            send_datagram(&socket, &packet)?;
                         }
                         sequence += 1;
                         let mut state = shared.lock();
@@ -234,9 +206,15 @@ impl Publisher {
 
     fn enqueue(&self, message: Publish) {
         let mut state = self.state.lock();
-        if state.state == "SENDING" && self.tx.try_send(message).is_err() {
+        if state.state != "SENDING" {
+            return;
+        }
+        if let Err(error) = self.tx.try_send(message) {
             state.state = "FAILED";
-            state.error = Some("visibility send queue full or disconnected".into());
+            state.error = Some(match error {
+                TrySendError::Full(_) => "visibility send queue full".into(),
+                TrySendError::Disconnected(_) => "visibility send worker disconnected".into(),
+            });
         }
     }
 
@@ -485,6 +463,36 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_queue_and_a_disconnected_sender_report_distinct_failures() {
+        for disconnected in [false, true] {
+            let (tx, rx) = bounded(1);
+            let publisher = Publisher {
+                tx,
+                state: Arc::new(Mutex::new(TxState {
+                    state: "SENDING",
+                    ..TxState::default()
+                })),
+            };
+            publisher.event(Value::Null);
+            assert!(publisher.busy());
+            if disconnected {
+                drop(rx);
+            }
+            publisher.event(Value::Null);
+            let status = publisher.status();
+            assert_eq!(status["state"], "FAILED");
+            let expected = if disconnected {
+                "visibility send worker disconnected"
+            } else {
+                "visibility send queue full"
+            };
+            assert_eq!(status["error"], expected);
+            publisher.finish(EndReason::Stopped);
+            assert_eq!(publisher.status(), status);
+        }
+    }
 
     fn fixture() -> Reassembler {
         Reassembler {

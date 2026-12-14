@@ -48,8 +48,7 @@ struct Args {
     dry_run: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -95,7 +94,7 @@ async fn main() -> Result<()> {
         return xengine_live::gpu_check();
     }
     if let Some(path) = args.current_config {
-        return xengine_live::run(&path, args.validate_config || args.dry_run).await;
+        return xengine_live::run(&path, args.validate_config || args.dry_run);
     }
     if args.validate_config || args.dry_run {
         if let Some(path) = args.cluster_config.as_ref() {
@@ -153,6 +152,11 @@ async fn main() -> Result<()> {
     let cluster_path = args
         .cluster_config
         .context("distributed run requires --cluster-config")?;
+    run_cluster(cluster_path)
+}
+
+#[tokio::main]
+async fn run_cluster(cluster_path: PathBuf) -> Result<()> {
     let cluster: ClusterConfig = load_yaml(cluster_path)?;
     cluster.validate()?;
     let mpi = Arc::new(MpiContext::initialize()?);

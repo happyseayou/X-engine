@@ -12,14 +12,18 @@ data_root: /var/lib/xengine
 ring_slots: 131072
 kernel_ring_mb_per_worker: 512
 gpu_batch: 4096
-rx_cpus: [5, 6, 7, 8, 9, 15, 16]
-gpu_cpu: 18
+# Spark CPU placement. Independent bgcal and mswriter use CPU 17 and 9 via Hub.
+# CPUs 18 and 19 are unassigned. The OS can still schedule unrelated work there.
+service_cpus: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]
+rx_cpus: [5, 6, 7, 8]
+rx_workers_per_cpu: 1
+gpu_cpu: 16
 gpu_device: 0
 gpu_memory_mode: auto
-writer_cpu: 19
+writer_cpu: 9
 
 # CPU preparation overlaps GPU work; packet loss remains explicit in counts/flags.
-prepare_cpu: 17
+prepare_cpu: 15
 prepared_batches: 8
 pipeline_lag_ms: 1000
 packet_loss_policy: bounded_missing

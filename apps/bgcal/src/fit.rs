@@ -24,6 +24,14 @@ pub struct Estimate {
     pub phase_diversity: f64,
 }
 
+/// Hot coefficients exclude the evidence strings and fit statistics.
+#[derive(Clone, Copy, Debug)]
+pub struct Coefficients {
+    pub k: C,
+    pub q: C,
+    pub static_u: Option<C>,
+}
+
 impl Fit {
     pub fn add(&mut self, u: C, y: C, count: u64) {
         if count == 0 {
@@ -38,7 +46,7 @@ impl Fit {
         self.uy += n * u.conj() * y;
         self.yy += n * y.norm_sqr();
     }
-    pub fn estimate(&self, min_rows: u64) -> Option<Estimate> {
+    pub fn coefficients(&self, min_rows: u64) -> Option<Coefficients> {
         if self.rows < min_rows || self.weight <= 0. {
             return None;
         }
@@ -56,6 +64,11 @@ impl Fit {
             }
             (C::default(), y, Some(u))
         };
+        Some(Coefficients { k, q, static_u })
+    }
+    pub fn estimate(&self, min_rows: u64) -> Option<Estimate> {
+        let Coefficients { k, q, static_u } = self.coefficients(min_rows)?;
+        let d = (self.uu / self.weight - (self.u / self.weight).norm_sqr()).max(0.);
         let rss = self.yy - 2. * (k.conj() * self.uy + q.conj() * self.y).re
             + k.norm_sqr() * self.uu
             + q.norm_sqr() * self.weight
@@ -73,6 +86,19 @@ impl Fit {
 }
 
 impl Estimate {
+    pub fn coefficients(&self) -> Coefficients {
+        Coefficients {
+            k: self.k,
+            q: self.q,
+            static_u: self.static_u,
+        }
+    }
+    #[cfg(test)]
+    fn predict(&self, u: C) -> Option<C> {
+        self.coefficients().predict(u)
+    }
+}
+impl Coefficients {
     pub fn predict(&self, u: C) -> Option<C> {
         if self.static_u.is_some_and(|s| (s - u).norm() > 1e-5) {
             return None;

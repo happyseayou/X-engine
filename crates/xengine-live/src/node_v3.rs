@@ -705,9 +705,14 @@ impl Pipeline {
         // Scientific dumps stay 100/200/500/1000 ms. Durability may lag by one
         // second, explicitly recorded in the immutable observation contract.
         c.science["archive_commit_ms"]=json!(1000);
-        let mut io_cpus = config.rx_cpus.clone();
-        io_cpus.extend(config.prepare_cpu);
-        affinity::validate_placement(&io_cpus, config.gpu_cpu)?;
+        if config.service_cpus.is_empty() {
+            let mut io_cpus = config.rx_cpus.clone();
+            io_cpus.extend(config.prepare_cpu);
+            affinity::validate_placement(&io_cpus, config.gpu_cpu)?;
+        } else {
+            // RX and GPU CPUs were checked against the launch mask before starting Tokio.
+            affinity::verify_service_pool(config)?;
+        }
         view.lock().packet_loss_policy=config.packet_loss_policy.clone();
         let blocks = c
             .assignments
@@ -811,7 +816,7 @@ impl Pipeline {
         threads.handles.push(observer);
         threads.handles.push(thread::Builder::new().name("x-compute".into()).spawn(move || {
             let result = (|| -> Result<()> {
-                let evidence = affinity::pin_current(cfg.gpu_cpu)?;
+                let evidence = affinity::pin_prevalidated(cfg.gpu_cpu)?;
                 v.lock().thread_affinity.insert("compute".into(), evidence);
                 xengine_gpu::memory_info(cfg.gpu_device)?;
                 let device = xengine_gpu::device_identity(cfg.gpu_device)?;
@@ -866,7 +871,7 @@ impl Pipeline {
                 .push(thread::Builder::new().name(format!("x-{role}")).spawn(
                 move || {
                     let result = (|| -> Result<()> {
-                        let evidence = affinity::pin_current(cpu)?;
+                        let evidence = affinity::pin_prevalidated(cpu)?;
                         view.lock().thread_affinity.insert(role.clone(), evidence);
                         ready.send(Ok(())).ok();
                         while !admission.load(Ordering::Acquire) && !receiver_stop.load(Ordering::Acquire) {
@@ -1843,7 +1848,7 @@ fn router(e: Arc<Engine>) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(e)
 }
-pub async fn run(path: &Path, validate: bool) -> Result<()> {
+pub fn run(path: &Path, validate: bool) -> Result<()> {
     let c: Config = serde_yaml::from_slice(&fs::read(path)?)?;
     ensure!(
         c.control_mode == "managed",
@@ -1872,13 +1877,21 @@ pub async fn run(path: &Path, validate: bool) -> Result<()> {
         c.listen.parse::<std::net::SocketAddr>()?.ip().is_loopback(),
         "managed API must listen on loopback"
     );
+    affinity::validate_service_pool(&c)?;
     if validate {
-        println!(
-            "{}",
-            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":6,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false})
-        );
+        let mut report =
+            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":6,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
+        if !c.service_cpus.is_empty() {
+            report["requested_affinity"]["service_cpus"] = json!(c.service_cpus);
+        }
+        println!("{report}");
         return Ok(());
     }
+    affinity::enter_service_pool(&c)?;
+    tokio::runtime::Runtime::new()?.block_on(serve_managed(c))
+}
+
+async fn serve_managed(c: Config) -> Result<()> {
     fs::create_dir_all(&c.data_root)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -2056,6 +2069,21 @@ mod tests {
                 }
             }
             if boards==2 && blocks==16 {assert_eq!(sockets,workers,"one useful NIC per worker");}
+        }
+    }
+    #[test]
+    fn four_rx_workers_split_two_boards_without_cross_ingress_sockets() {
+        let config = Config { rx_cpus: vec![5, 6, 7, 8], ..Config::default() };
+        let routes = (8..16).flat_map(|f| [(1, f), (130, f)]).collect::<Vec<_>>();
+        let workers = receive_workers(&config, routes.len()).unwrap();
+        assert_eq!(workers, 4);
+        for (board, expected) in [(1, [0, 2]), (130, [1, 3])] {
+            let (members, owners) = ingress_fanout(&routes, &BTreeSet::from([board]), workers);
+            assert_eq!(members, expected);
+            for (i, blocks) in [[8, 10, 12, 14], [9, 11, 13, 15]].iter().enumerate() {
+                let actual = owners.iter().filter(|r| r.2 == i).map(|r| r.1).collect::<Vec<_>>();
+                assert_eq!(&actual, blocks);
+            }
         }
     }
     #[test]

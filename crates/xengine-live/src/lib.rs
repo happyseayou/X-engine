@@ -72,6 +72,8 @@ pub struct Config {
     pub ring_slots: usize,
     pub kernel_ring_mb_per_worker: usize,
     pub gpu_batch: usize,
+    /// Optional CPU pool for managed HTTP, Tokio, diagnostics and display.
+    pub service_cpus: Vec<usize>,
     pub rx_cpus: Vec<usize>,
     pub rx_workers_per_cpu: usize,
     pub prepare_cpu: Option<usize>,
@@ -100,6 +102,7 @@ impl Default for Config {
             ring_slots: 32768,
             kernel_ring_mb_per_worker: 1024,
             gpu_batch: 512,
+            service_cpus: Vec::new(),
             rx_cpus: (2..18).collect(),
             rx_workers_per_cpu: 1,
             prepare_cpu: None,
@@ -1367,8 +1370,9 @@ pub fn validate_node_preparation(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(path: &Path, validate: bool) -> Result<()> {
-    node_v3::run(path, validate).await
+/// Set the service affinity before Tokio creates any workers.
+pub fn run(path: &Path, validate: bool) -> Result<()> {
+    node_v3::run(path, validate)
 }
 
 #[allow(dead_code)]

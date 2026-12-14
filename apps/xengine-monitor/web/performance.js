@@ -176,20 +176,97 @@ function draw(card, spec, picked, stale) {
   }
 }
 
-function renderCores(d) {
-  const entries=Object.entries(d.cores || {});
-  if (!entries.length) { text($('#perfCores'),'无逐核读数'); return; }
-  $('#perfCores').replaceChildren(...entries.map(([id,pct])=>{
-    const el=node('div'), role=d.roles?.[id] || '';
-    const name=role.startsWith('rx-')?'RX '+role.slice(3):role==='compute'?'计算':role==='prepare'?'预备':role || '·';
-    const color=pct>90?amber:role.startsWith('rx-')?teal:role?lilac:blue;
-    el.style.setProperty('--color',color);
-    el.style.setProperty('--fill',pct+'%');
-    el.title='CPU '+id+' · '+fmt(pct)+'%'+(role?' · '+role:'');
-    el.append(node('span','C'+id,'core-id'),node('b',fmt(pct,0)+'%'),node('span',name));
-    return el;
-  }));
+const coreNames={big:'大核', little:'小核', unknown:'型号未知'};
+const roleNames={
+  compute:'GPU 调度', prepare:'数据准备', display:'X 显示', diagnostics:'X 诊断',
+  'visibility-tx':'数据发送', cuda:'CUDA', xengine:'X 服务',
+  'xengine-monitor':'Web 监控', 'processor-agent':'Spark Agent'
+};
+const roleName=role=>role.startsWith('rx-')?'RX '+role.slice(3):roleNames[role] || role;
+const coreRoot=$('#perfCores');
+let coreLayout='', selectedCore=null;
+
+function coreGroup(kind, ids, topology) {
+  const group=node('div',null,'core-group'), heading=node('header'), bank=node('div',null,'core-bank');
+  group.dataset.kind=kind;
+  const model=topology[ids[0]]?.model;
+  heading.append(node('strong',coreNames[kind]),node('span',(model?model+' · ':'')+ids.length+' 核'),node('b'));
+  for (const id of ids) {
+    const tile=node('button'), top=node('span',null,'core-top');
+    tile.type='button';
+    tile.dataset.cpu=id;
+    tile.setAttribute('aria-controls','perfCoreDetail');
+    top.append('CPU '+id,node('b'));
+    tile.append(top,node('span',null,'core-meter'),node('span'));
+    bank.append(tile);
+  }
+  group.append(heading,bank);
+  return group;
 }
+
+function renderCores(d) {
+  const topology=d.cpu_topology || {}, loads=d.cores || {};
+  const ids=Object.keys({...topology,...loads});
+  const layout=JSON.stringify(ids.map(id=>[id,topology[id]]));
+  if (layout!==coreLayout) {
+    coreLayout=layout;
+    if (!ids.includes(selectedCore)) selectedCore=null;
+    const groups={little:[], big:[], unknown:[]};
+    for (const id of ids) (groups[topology[id]?.kind] || groups.unknown).push(id);
+    coreRoot.replaceChildren(...Object.entries(groups).filter(([,list])=>list.length)
+      .map(([kind,list])=>coreGroup(kind,list,topology)));
+    if (!ids.length) text(coreRoot,'无逐核读数');
+  }
+  const masks=d.affinity?.masks || {}, missing=d.affinity?.unavailable || [];
+  const fallback=!d.affinity || missing.includes('xengine');
+  const detail=$('#perfCoreDetail');
+  detail.hidden=selectedCore===null;
+  if (detail.hidden) text(detail,'');
+  for (const group of coreRoot.children) {
+    let total=0, n=0;
+    for (const tile of group.querySelectorAll('[data-cpu]')) {
+      const id=tile.dataset.cpu, pct=loads[id], irq=d.softirq_pct?.[id];
+      const roles={...masks[id]};
+      if (fallback && d.roles?.[id]) roles[d.roles[id]] ??= 1;
+      const labels=Object.keys(roles).map(roleName);
+      const pinned=Object.entries(roles).map(([role,num])=>roleName(role)+' × '+num).join('、');
+      const load=finite(pct)?fmt(pct)+'%':'—';
+      if (finite(pct)) {total+=pct;n++;}
+      const summary='CPU '+id+' · '+coreNames[group.dataset.kind]+' · 整核 '+load+
+        ' · 软中断 '+(finite(irq)?fmt(irq)+'%':'—')+' · '+(pinned?'固定线程 '+pinned:'未见受管线程固定在此核');
+      tile.title=summary;
+      tile.setAttribute('aria-label',summary);
+      tile.setAttribute('aria-pressed',String(selectedCore===id));
+      tile.style.setProperty('--busy',(pct ?? 0)+'%');
+      tile.style.setProperty('--irq',(irq ?? 0)+'%');
+      const value=tile.querySelector('b');
+      value.classList.toggle('hot',pct>90);
+      text(value,load);
+      tile.lastElementChild.className=labels.length?'core-pin':'';
+      text(tile.lastElementChild,labels.join(' · ') || '—');
+      if (selectedCore===id) text(detail,summary);
+    }
+    text(group.querySelector('header b'),'平均 '+(n?fmt(total/n)+'%':'—'));
+  }
+  const dynamic=$('#perfDynamic');
+  const sets=Object.entries(masks).filter(([list])=>!/^[0-9]+$/.test(list));
+  dynamic.hidden=!sets.length;
+  dynamic.replaceChildren('动态调度',...sets.map(([list,roles])=>{
+    const item=node('span');
+    item.append(node('b','CPU '+list),Object.keys(roles).map(roleName).join(' · '));
+    item.title=Object.entries(roles).map(([role,n])=>roleName(role)+' × '+n).join(' · ');
+    return item;
+  }));
+  const note=$('#perfAffinityNote');
+  note.hidden=!ids.length || (!!d.affinity && !missing.length);
+  text(note,missing.length?'线程亲和性采样不完整 · '+missing.map(roleName).join('、'):'受管服务亲和性不可用，仅显示可用的 X 线程回读');
+}
+coreRoot.addEventListener('click',event=>{
+  const tile=event.target.closest('[data-cpu]');
+  if (!tile) return;
+  selectedCore=selectedCore===tile.dataset.cpu?null:tile.dataset.cpu;
+  renderCores(details);
+});
 
 function renderHealth(d, now) {
   const coverage=d.coverage;

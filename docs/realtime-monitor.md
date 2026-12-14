@@ -22,8 +22,18 @@ uses the existing status and network cache and never polls the correlator
 on behalf of an individual browser.
 
 - CPU utilization uses per-core Linux tick differences excluding idle and
-  I/O wait. Labels show confirmed X thread affinity, not thread utilization.
-  Memory uses MemAvailable and MemTotal. The GPU query uses a shared
+  I/O wait. The amber portion shows softirq time as a share of total ticks.
+  Select a CPU to see its load and fixed thread counts. The monitor identifies
+  Spark's Cortex-X925 and Cortex-A725 cores by ARM MIDR from sysfs. Unrecognized
+  or unreadable IDs are grouped under unknown.
+- The latest sample includes `cpu_topology`, `softirq_pct` and `affinity`.
+  The monitor reads per-thread `Cpus_allowed_list` in the xengine,
+  xengine-monitor and processor-agent systemd cgroups, including bgcal and
+  mswriter. Single-CPU masks label the core. Multi-CPU masks list eligible
+  cores separately. Bindings confer no exclusivity and can include idle threads.
+  Missing service data is flagged. The existing X worker readback remains
+  available if the xengine cgroup cannot be read.
+- Memory uses MemAvailable and MemTotal. The GPU query uses a shared
   nvidia-smi sample about every three seconds. Unsupported readings stay empty.
 - Write rate is based on sectors written to the block device containing
   `/var/lib/mswriter`. Free space is filesystem space available to the service.
@@ -198,3 +208,22 @@ Failure keeps evidence and stops the failed component without rollback.
 
 Design references: [MeerKAT SDP signal-display architecture](https://skaafrica.atlassian.net/wiki/spaces/ESDKB/pages/1333067787/Meerkat%2BSDP%2BCode%2BRepositories%2Band%2BTechnical%2BDocumentation),
 [CASA plotms axes and vector averaging](https://casadocs.readthedocs.io/en/latest/api/tt/casaplotms.plotms.html).
+
+## Background processing latency
+
+The Hub background panel reads `compute_queue` from each bgcal processor.
+The last 128 completed live rows contribute to the mean and P95 service time
+and maximum queue wait. Service time includes visibility decode, engine lock
+wait and row computation. It excludes wire reassembly, queue residence and
+browser display. The sampled backlog is the number of pending messages at
+row completion. The historical maximum of these samples can miss a shorter
+burst. The capacity is four messages, shared by rows, model events and end
+markers. A full queue still terminates that outlet and preserves its error.
+A failed outlet does not release Hub ownership.
+
+The full-band benchmark uses synthesized, encoded 8,000-spectrum windows.
+Run `cargo test --release --locked -p bgcal full_band_8000 -- --ignored --nocapture`.
+It computes all 120 cross-correlations over 2,048 bins, including a fractional
+delay case. It tests the decoder and calibration on a single compute thread.
+The source is synthetic. UDP, X correlation and GPU resource contention
+require separate live checks.

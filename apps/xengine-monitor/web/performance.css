@@ -53,30 +53,56 @@
 #nodePerformance canvas:focus-visible { outline: 1px solid var(--teal); }
 .perf-caption { display: flex; gap: 3px 18px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 4px; }
 .perf-caption span { overflow-wrap: anywhere; }
-#perfCores { margin-top: 12px; display: grid; grid-template-columns: repeat(10,minmax(0,1fr)); gap: 5px; }
-#perfCores div { background: #0b141f; padding: 5px 1px; text-align: center; border-radius: 4px; color: var(--muted); font: 11px/1.55 var(--mono); position: relative; overflow: hidden; }
-#perfCores div::before { content: ''; background: var(--color); opacity: .24; position: absolute; bottom: 0; left: 0; right: 0; height: var(--fill); border-top: 2px solid var(--color); }
-#perfCores span, #perfCores b { position: relative; display: block; }
-#perfCores b { color: var(--ink); font-size: 13px; }
-#perfCores .core-id { color: var(--color); }
-#perfHealth { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin: 10px 0 0; gap: 10px; }
+/* Keep the two five-core banks aligned on Spark. Unknown cores stay visible. */
+.perf-placement { margin-bottom: var(--gap); }
+.perf-info { grid-column: 1 / -1; }
+.core-irq-key, #perfDynamic, #perfCoreDetail, #perfAffinityNote { font-size: 12px; color: var(--muted); }
+.core-irq-key::before { content: ''; display: inline-block; width: 10px; height: 5px; background: var(--amber); border-radius: 1px; margin: 0 5px 2px 0; }
+#perfCores { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 24px; margin: 9px 0; }
+.core-group { --core: #a6b9ce; min-width: 0; }
+.core-group:only-child, .core-group:nth-child(3) { grid-column: 1 / -1; }
+.core-group[data-kind=big] { --core: var(--teal); }
+.core-group[data-kind=little] { --core: var(--blue); }
+.core-group header { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.core-group header strong { color: var(--core); font-size: 13px; }
+.core-group header b { color: var(--ink); margin-left: auto; font-weight: 500; }
+.core-bank { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 5px; }
+.core-group:only-child .core-bank { grid-template-columns: repeat(10,minmax(0,1fr)); }
+#perfCores button { display: flex; flex-flow: column; text-align: left; padding: 7px 9px 5px; color: var(--muted); background: #0b141f; border-color: transparent; font: 12px/1.35 var(--mono); white-space: normal; }
+#perfCores button:hover, #perfCores button[aria-pressed=true] { border-color: var(--core); background: var(--surface); }
+.core-top { display: flex; flex-wrap: wrap; gap: 1px 3px; width: 100%; justify-content: space-between; color: var(--core); }
+.core-top b { color: var(--ink); font-size: 13px; }
+.core-top .hot { color: var(--amber); }
+.core-meter { display: block; height: 4px; width: 100%; margin: 5px 0; border-radius: 2px;
+  background: linear-gradient(to right,var(--amber) var(--irq),var(--core) var(--irq) var(--busy),#253449 var(--busy)); }
+.core-pin { font: 12px/1.4 system-ui,sans-serif; color: var(--ink); overflow-wrap: anywhere; word-break: keep-all; }
+#perfDynamic, #perfCoreDetail { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; padding-top: 8px; border-top: 1px solid var(--line); }
+#perfDynamic span { color: var(--ink); overflow-wrap: anywhere; }
+#perfDynamic b { font: 12px var(--mono); color: var(--muted); margin-right: 9px; }
+#perfCoreDetail { margin-bottom: 8px; color: var(--ink); }
+#perfAffinityNote { color: var(--amber); margin-top: 6px; }
+#perfHealth { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); margin: 10px 0 0; gap: 10px; }
 #perfHealth dt { color: var(--muted); font-size: 12px; }
 #perfHealth dd { color: var(--ink); font: 14px/1.5 var(--mono); margin: 2px 0 0; }
 #perfIncident { margin-top: 6px; color: var(--amber); font: 12px var(--mono); overflow-wrap: anywhere; }
+@media(min-width:951px) and (max-width:1279px) {
+  .core-top { flex-direction: column; }
+}
 @media(max-width:1199px){
   #nodePerformance article { padding: 10px 12px; }
   .perf-resource canvas { width: 35%; }
   .perf-resource .perf-reading b, .perf-reading b { font-size: 20px; }
   .perf-heading { gap: 4px 9px; }
   .perf-extra { font-size: 11px; }
-  #perfCores { grid-template-columns: repeat(5,minmax(0,1fr)); }
-  #perfHealth { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  #perfCores { gap: 12px; }
+  #perfCores button { padding: 6px; }
+  #perfHealth { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @media(max-width:950px){
   .perf-resources { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .perf-panels, .perf-bottom { grid-template-columns: 1fr; }
-  #perfCores { grid-template-columns: repeat(10,minmax(0,1fr)); }
-  #perfHealth { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  #perfCores { grid-template-columns: minmax(0,1fr); }
+  .core-group:only-child .core-bank { grid-template-columns: repeat(5,minmax(0,1fr)); }
 }
 @media(max-width:610px){
   #overview { --gap: 7px; }
@@ -84,7 +110,13 @@
   .perf-ranges button { padding: 3px 7px; }
   .perf-resource canvas { position: static; display: block; width: 100%; height: 30px; margin-bottom: 4px; }
   .perf-resource .perf-reading b { font-size: 21px; }
-  #perfCores { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  #perfCores button { padding: 5px 3px; text-align: center; align-items: center; }
+  .core-top { flex-direction: column; align-items: center; }
+  .core-bank { gap: 3px; }
+  .core-pin { font-size: 11px; }
+  #perfDynamic { flex-direction: column; }
+  #nodePerformance .perf-placement .perf-extra { width: auto; order: 1; }
+  .core-irq-key { margin-left: auto; }
   #perfHealth { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .perf-traces, .perf-caption { gap: 3px 10px; }
   .perf-heading .perf-extra { margin-left: 0; width:100%; }

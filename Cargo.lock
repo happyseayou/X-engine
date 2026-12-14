@@ -164,6 +164,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "crossbeam-channel",
  "hdf5-metno",
  "hex",
  "libc",

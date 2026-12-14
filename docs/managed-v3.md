@@ -80,19 +80,36 @@ uses `gpu_cpu`. Before opening the NIC, the configured CPU list must be unique,
 disjoint from preparation/compute/writer and allowed by the host. Each worker applies `sched_setaffinity`, reads
 back the actual singleton mask, and repeats the readback once per second. Any
 failure or changed mask faults the receiver. `status.thread_affinity.threads`
-maps `compute` and `rx-N` to `{tid,requested_cpu,actual_cpus,verified_at_unix_ms}`;
+maps `prepare`, `compute` and `rx-N` to `{tid,requested_cpu,actual_cpus,verified_at_unix_ms}`.
 IDs and timestamps are decimal strings. These are last successful kernel
 readbacks, not a claim that stopped threads are alive. Each recording stores a
-snapshot inside `science.compute.thread_affinity`. Default SPARK placement is
-RX CPUs 0..13,15,16, preparation CPU17, GPU CPU18 and writer CPU19. All worker startup failures stop and join the
-workers already created before returning a failed prepare receipt.
+snapshot inside `science.compute.thread_affinity`. Worker startup failures stop
+and join the workers already created before returning a failed prepare receipt.
+
+The Spark managed preset assigns four RX workers to CPUs 5–8, preparation to 15
+and GPU dispatch to 16. With F1 and F130 interleaved in block order 8–15, CPUs
+5 and 6 receive blocks 8, 10, 12, 14 from F1 and F130 respectively. CPUs 7 and 8
+receive blocks 9, 11, 13, 15 in the same board order. Each worker opens one
+packet socket in this layout. Other contracts can change this mapping.
+
+The optional `service_cpus` list selects a shared pool for X HTTP, Tokio,
+display and diagnostics. X checks the launch mask before narrowing the main
+thread to this pool and creating the runtime. An empty list preserves the
+inherited mask. On Spark the pool uses CPUs 0–4 and 10–14. The monitor and
+Processor Agent have their own systemd affinity settings for the same pool.
+Hub sets bgcal's CPU to 17. The Agent drop-in
+[`spark-processor-affinity.conf`](../deploy/spark-processor-affinity.conf)
+sets [mswriter](mswriter.md) to CPU 9, matching the preset's `writer_cpu`.
+CPUs 18 and 19 remain available to the OS. Check the node overview for measured
+thread masks, including idle processors. A fixed mask alone provides no evidence
+of active background correction or recording.
 
 The SPARK preset runs CPU preparation and GPU consumption as separate workers,
 linked by a bounded descriptor queue. CPU preparation reserves absolute ring
 slots; only completed GPU consumption releases IQ for reuse. Batches contain up
 to 4096 spectra and retain every model/validity/100 ms boundary. The default
 131072-slot route rings cover ~1.68 s at 320 MS/s; eight prepared descriptors and
-a 250 ms route lateness allowance absorb scheduling jitter. Preparation waits
+the configured `pipeline_lag_ms` allowance absorb scheduling jitter. Preparation waits
 for each route's progress before using the explicit lateness bound to close
 missing input. `status.compute.pipeline` reports actual batch sizes, per-stage
 timings, queue occupancy and route high-water marks once per second. Synthetic

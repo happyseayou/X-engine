@@ -21,7 +21,6 @@ struct Outlet {
     publisher: Option<Publisher>,
     pending: Vec<Value>,
     pending_bytes: usize,
-    rate_mbps: u32,
     start: u64,
     end: u64,
     requested_end: u64,
@@ -105,13 +104,6 @@ impl Outputs {
                     value.as_u64().context("fragment_bytes must be an integer")
                 })?,
         )?;
-        let rate_mbps = u32::try_from(body.get("rate_mbps").map_or(Ok(2000), |value| {
-            value.as_u64().context("rate_mbps must be an integer")
-        })?)?;
-        ensure!(
-            (1..=40_000).contains(&rate_mbps),
-            "invalid visibility rate_mbps"
-        );
         contract::validate_link(source, destination, fragment)?;
         let socket = udp::bind(source)?;
         socket.connect(destination)?;
@@ -136,8 +128,12 @@ impl Outputs {
         );
         let hash = manifest.sha256()?;
         let (start, end) = manifest.window()?;
-        ensure!(manifest.contract.science["metadata"].get("background_archive").is_none(),
-            "live corrected archives retired; use offline subtraction");
+        ensure!(
+            manifest.contract.science["metadata"]
+                .get("background_archive")
+                .is_none(),
+            "live corrected archives retired; use offline subtraction"
+        );
         let result = json!({"state":"PREPARED","manifest":manifest,"manifest_sha256":hash});
         self.used.insert(stream.into());
         self.outlets.insert(
@@ -149,7 +145,6 @@ impl Outputs {
                 publisher: None,
                 pending: Vec::new(),
                 pending_bytes: 0,
-                rate_mbps,
                 start,
                 end,
                 requested_end: end,
@@ -173,7 +168,6 @@ impl Outputs {
         let publisher = Publisher::start(
             outlet.socket.as_ref().unwrap().try_clone()?,
             &outlet.manifest,
-            outlet.rate_mbps,
             outlet.pending.clone(),
         )?;
         outlet.socket.take();
@@ -344,6 +338,121 @@ impl PhaseCenters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Feed the managed outlet at the cadence of 16 inputs and 2,048 bins.
+    // This exercises only the visibility transport, without processing live data.
+    #[test]
+    #[ignore = "release loopback throughput test, requires a full-sized UDP receive buffer"]
+    fn full_band_1000_spectra_loopback() {
+        let gbps = full_band_loopback::<1000>();
+        assert!(gbps > 2.0, "did not exceed the old software rate cap");
+    }
+
+    #[test]
+    #[ignore = "release loopback throughput test, requires a full-sized UDP receive buffer"]
+    fn full_band_5000_spectra_two_outlets() {
+        // Both publishers share the integration cadence. Each consumer verifies
+        // every row independently, including the final sample and row count.
+        let a = std::thread::spawn(full_band_loopback::<5000>);
+        let b = full_band_loopback::<5000>();
+        assert!(a.join().unwrap() > 0.90 && b > 0.90);
+    }
+
+    fn full_band_loopback<const SPECTRA: u64>() -> f64 {
+        const WINDOWS: u64 = 64;
+        let ticks = SPECTRA * 4096;
+        let (mut c, _) = super::super::tests::fixture(2, 1, 0, false);
+        let start = decimal(&c.start_sample0).unwrap();
+        let end = start + WINDOWS * ticks;
+        c.contract_version = 4;
+        c.integration_spectra = Some(SPECTRA.to_string());
+        c.end_sample0 = end.to_string();
+        c.selected_blocks = (8..16).collect();
+        c.assignments[0].blocks = c.selected_blocks.clone();
+        c.science["receiver_observation_id"] = json!(c.observation_id);
+        let owner = c.observation_id.clone();
+        c.observation_id = "93010000-0000-4000-8000-000000000001".into();
+        let sink = udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut body = json!({
+            "source":"127.0.0.1:0", "destination":sink.local_addr().unwrap().to_string(),
+            "stream_id":"93010000-0000-4000-8000-000000000002",
+            "owner_id":owner, "owner_generation":c.owner_generation,
+            "observation_id":owner, "receiver_session_id":"receiver-session",
+            "consumer_session_id":c.observation_id
+        });
+        let mut outputs = Outputs::default();
+        let prepared = outputs
+            .prepare(&body, c, &owner, "receiver-session")
+            .unwrap();
+        let m: Manifest = serde_json::from_value(prepared["manifest"].clone()).unwrap();
+        body["manifest_sha256"] = prepared["manifest_sha256"].clone();
+        let mut rx = udp::Receiver::new(sink, &m).unwrap();
+        outputs.start(&body, 0).unwrap();
+        let cells = m.cells();
+        assert_eq!(cells, 136 * 2048);
+        let reader = std::thread::spawn(move || {
+            let timeout = Duration::from_secs(3);
+            let mut count = 0;
+            let mut bytes = 0;
+            loop {
+                let Some(msg) = rx.poll(timeout, timeout).unwrap() else {
+                    continue;
+                };
+                if msg.kind == contract::Kind::End {
+                    let stop: contract::End = serde_json::from_slice(&msg.bytes).unwrap();
+                    assert_eq!(stop.reason, EndReason::Completed);
+                    assert_eq!(stop.next_sample0, end.to_string());
+                    assert_eq!(stop.rows, WINDOWS.to_string());
+                    assert_eq!(count, WINDOWS);
+                    return bytes;
+                }
+                assert_eq!(msg.kind, contract::Kind::Row);
+                let row = contract::decode_row(&msg.bytes, cells).unwrap();
+                assert_eq!(row.start, start + count * ticks);
+                assert_eq!(row.end, row.start + ticks);
+                assert_eq!(row.dump_index, count);
+                assert!(row.count.iter().all(|&n| n == SPECTRA));
+                bytes += msg.bytes.len();
+                count += 1;
+            }
+        });
+        let period = Duration::from_nanos(SPECTRA * 12_800);
+        let begin = Instant::now();
+        for i in 0..WINDOWS {
+            let first = start + i * ticks;
+            let runs = (8..16).map(|block| json!({
+                "block":block,"first_sample0":first.to_string(),"spectra":SPECTRA,
+                "valid_inputs":vec![1;16],"flags":vec![0;16],
+                "contexts":[{"correction_id":1,"model_tag":1},{"correction_id":1,"model_tag":1}]
+            })).collect::<Vec<_>>();
+            let row = Arc::new(Row {
+                start: first,
+                end: first + ticks,
+                dump_index: i,
+                sum: vec![0; cells * 2],
+                count: vec![SPECTRA; cells],
+                flags: vec![0; cells],
+                provenance: json!({
+                    "schema":"xengine.valid-runs.v1","spectrum_origin_sample0":start.to_string(),
+                    "stride":4096,"expected_spectra":SPECTRA,"valid_runs":runs
+                }),
+            });
+            // Only the simulated producer follows the integration clock.
+            std::thread::sleep((period * (i + 1) as u32).saturating_sub(begin.elapsed()));
+            outputs.row(&row);
+            assert_ne!(
+                outputs.status()[0]["state"],
+                "FAILED",
+                "{:?}",
+                outputs.status()
+            );
+        }
+        let bytes = reader.join().unwrap();
+        let elapsed = begin.elapsed().as_secs_f64();
+        let gbps = bytes as f64 * 8.0 / elapsed / 1e9;
+        eprintln!("synthetic visibility loopback: {WINDOWS} windows, {bytes} bytes, {elapsed:.3} s, {gbps:.3} Gbit/s");
+        gbps
+    }
 
     #[test]
     fn confirmed_target_revisions_use_the_first_common_spectrum_on_or_after_the_change() {

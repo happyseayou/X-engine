@@ -29,6 +29,9 @@ use xengine_output::visibility::{digest, udp, uuid_bytes, Manifest, MAX_METADATA
 
 #[derive(Clone, Parser)]
 struct Args {
+    /// Pin the whole writer, including UDP, storage and any MS subprocess.
+    #[arg(long, env = "MSWRITER_CPU")]
+    cpu: Option<usize>,
     #[arg(long, default_value = "127.0.0.1:50073")]
     control_listen: SocketAddr,
     /// Optional status-only HTTP listener on the control network.
@@ -81,6 +84,7 @@ struct Saved {
 impl Saved {
     fn files_at_failure(&self, root: &Path) -> Vec<Value> {
         let contract = &self.manifest.contract;
+        let Ok(stem) = xengine_output::observation::product_stem(contract) else { return vec![]; };
         let dir = root.join("observations").join(&contract.observation_id);
         let paths = [
             (self.format.ms(), "ms", "ms", "Measurement Set v2"),
@@ -95,8 +99,8 @@ impl Saved {
             if !wanted {
                 return None;
             }
-            let final_path = dir.join(format!("{}.{ext}", contract.node_id));
-            let partial = dir.join(format!("{}.{ext}.partial", contract.node_id));
+            let final_path = dir.join(format!("{stem}.{ext}"));
+            let partial = dir.join(format!("{stem}.{ext}.partial"));
             if partial.exists() {
                 Some(json!({"path":partial,"format":format,"schema":schema,"state":"PARTIAL"}))
             } else if final_path.exists() {
@@ -146,6 +150,7 @@ impl Session {
         result["format"] = json!(self.saved.format);
         result["stream_id"] = json!(m.stream_id);
         result["node_id"] = json!(m.contract.node_id);
+        result["file_name"] = json!(xengine_output::observation::product_stem(&m.contract).ok());
         result["observation_id"] = json!(m.observation_id);
         result["receiver_session_id"] = json!(m.receiver_session_id);
         result["owner_id"] = json!(m.owner_id);
@@ -456,7 +461,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
         json!({"schema":"mswriter.capabilities.v1","managed_api":"/api/mswriter/v1","visibility_input":SCHEMA,
-        "formats":["ms","hdf5","both"],"writers_per_instance":1,"data_bind":app.args.data_bind}),
+        "formats":["ms","hdf5","both"],"custom_file_name":true,"writers_per_instance":1,"data_bind":app.args.data_bind}),
     )
 }
 
@@ -482,9 +487,36 @@ async fn action(
         .map_err(error)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn pin_writer(cpu: usize) -> Result<()> {
+    ensure!(cpu < libc::CPU_SETSIZE as usize, "invalid mswriter CPU {cpu}");
+    // This child can inherit the Agent's smaller management mask. Set our
+    // own mask before creating Tokio workers and check the kernel readback.
+    let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    let size = std::mem::size_of_val(&set);
+    unsafe {
+        libc::CPU_SET(cpu, &mut set);
+        if libc::sched_setaffinity(0, size, &set) != 0 {
+            return Err(std::io::Error::last_os_error()).context("pin mswriter");
+        }
+        libc::CPU_ZERO(&mut set);
+        if libc::sched_getaffinity(0, size, &mut set) != 0 {
+            return Err(std::io::Error::last_os_error()).context("read mswriter affinity");
+        }
+        ensure!(libc::CPU_COUNT(&set) == 1 && libc::CPU_ISSET(cpu, &set),
+                "mswriter CPU {cpu} affinity mismatch");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(cpu) = args.cpu {
+        pin_writer(cpu)?;
+    }
+    tokio::runtime::Runtime::new()?.block_on(serve(args))
+}
+
+async fn serve(args: Args) -> Result<()> {
     ensure!(
         args.control_listen.ip().is_loopback(),
         "managed control must listen on loopback"
@@ -529,4 +561,27 @@ async fn main() -> Result<()> {
         .with_state(app);
     axum::serve(control, managed).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn writer_and_children_on_selected_cpu() {
+        std::thread::spawn(|| {
+            assert!(pin_writer(libc::CPU_SETSIZE as usize).is_err());
+            let cpu = unsafe { libc::sched_getcpu() };
+            assert!(cpu >= 0);
+            pin_writer(cpu as usize).unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                tokio::task::spawn_blocking(move || {
+                    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+                    let mask = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).unwrap();
+                    assert_eq!(mask.trim(), cpu.to_string());
+                }).await.unwrap();
+            });
+        }).join().unwrap();
+    }
 }

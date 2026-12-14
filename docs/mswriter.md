@@ -23,6 +23,14 @@ target/debug/mswriter --data-bind 127.0.0.1:51000 --root /tmp/mswriter-example \
 
 The Python dependencies are used by `ms` and `both`. HDF5 uses the Rust archive library.
 
+Use `--cpu N` or `MSWRITER_CPU=N` to pin the writer before it creates the
+Tokio runtime. The command line takes precedence. The writer checks the
+single-CPU mask at startup and fails if it cannot apply it. Its receive and
+storage workers inherit that mask. Without either setting the writer inherits
+its launcher's CPU mask. On Spark the Processor Agent passes
+`MSWRITER_CPU=9` through its systemd environment. Changing X's `writer_cpu`
+alone does not configure the independent writer.
+
 ### Updating a co-located Hub writer
 
 Check the executable in the Hub process type before publication. The Spark installation runs `/opt/mswriter/current/bin/mswriter` as a Processor Agent child. Updating `/opt/xengine/current` alone leaves that child on its previous binary. Build with `scripts/build_bgcal.sh` and retain the SHA256 of the resulting `build/current/release.json` from the build log.
@@ -49,7 +57,6 @@ Fields specific to X `outputs/prepare` are shown below. Sample values illustrate
   "source": "192.0.2.10:51001",
   "destination": "192.0.2.20:51000",
   "fragment_bytes": 8192,
-  "rate_mbps": 2000,
   "start_sample0": "33561944",
   "end_sample0": "67116376",
   "metadata": {}
@@ -60,9 +67,32 @@ Source port 0 lets the OS select a port and X returns it in the manifest. Preser
 
 ## Visibility wire and archive semantics
 
+X sends each visibility message immediately once it is ready. The same UDP
+publisher serves bgcal and mswriter on local and remote links. The former
+`rate_mbps` field has no effect. Size the link and receiver for the full
+integration stream and for bursts at window boundaries. For example, 16 inputs
+and 2,048 bins at 1,000 spectra per window (12.8 ms) require 4.87 Gbit/s
+per outlet before metadata and headers.
+
 Each datagram starts with the 104-byte header in the machine contract. Messages carry a single integration, a JSON event or a terminal marker. A product has channel-major, input-pair-minor arrays in the frozen node bin order. Raw complex sums are `Xi * conj(Xj)`; the manifest defines inputs, frequencies, selected blocks and the raw 320 MHz sample clock. The `xengine.valid-runs.v1` JSON carries integration revisions, quality and actual per-board model and source identities. Heartbeats declare the sender's next sequence. A gap, hash disagreement, reorder overflow, missing terminal marker or archive failure leaves the recording incomplete. Each outlet has a bounded queue and its own result, so the correlator and other outlets can continue. A row is limited to 120 MiB of fixed arrays with 8 MiB reserved for its provenance.
 
-HDF5 keeps `<root>/observations/<recording_id>/<node_id>.h5` and uses the existing integer-spectrum v2 writer and seal. `xengine --review-node FILE` checks a completed file. `--review-node-committed` reads a partial file's verified prefix. MS uses a sibling `<node_id>.ms` directory. An interrupted recording leaves `.partial` paths and reports the status of each product independently. A request for both formats completes when both products seal. Acquisition flags, transfer and archive integrity, offline review, and scientific qualification retain their own status.
+### Product names
+
+The Hub recording form accepts an optional file name. The equivalent
+`record_start` field is `file_name`. A request with `"file_name":"双板 01"`
+and `"format":"both"` produces `双板 01.h5` and `双板 01.ms` in
+`<root>/observations/<recording_id>/`. Without a name, the stem is the node ID.
+The UUID directory and scientific node identity do not change. Read the actual
+paths from the writer's sealed `files` list.
+
+Hub accepts a matching product suffix and sends a normalized stem in
+`contract.science.metadata.file_name` only to a writer advertising
+`custom_file_name`. This value is covered by the manifest hash. Stems must fit
+in 160 UTF-8 bytes and contain only letters, numbers, spaces, periods, underscores
+or hyphens. No leading or trailing dots or whitespace, path components or product
+suffixes are allowed. A conflicting existing product or partial blocks preparation.
+
+HDF5 uses the existing integer-spectrum v2 writer and seal. `xengine --review-node FILE` checks a completed file. `--review-node-committed` reads a partial file's verified prefix. MS uses a sibling `<stem>.ms` directory. An interrupted recording leaves `.partial` paths and reports the status of each product independently. A request for both formats completes when both products seal. Acquisition flags, transfer and archive integrity, offline review, and scientific qualification retain their own status.
 
 The Measurement Set groups input pairs by physical antenna, then by linear X/Y products. Its spectral windows each represent one contiguous F block. The complex mean uses actual per-cell counts. Flags remain conservative and weights are count-based relative weights for unflagged cells. The `XENGINE_*` columns and provenance subtable retain exact integer sums, joint counts, flags, sample ranges and validity runs. `TIME_CENTROID` is the weighted center of contributing spectrum intervals for the antenna pair and spectral window. `EXPOSURE` is the mean joint effective time across physically present correlator products.
 
@@ -82,7 +112,17 @@ cargo test --locked -p xengine-live -p xengine-output --no-default-features
 ```
 
 The tests exercise the real outlet and an independent local writer process.
-The short capacity case uses eight synthetic 16-input × 2048-channel windows and includes pacing and sealing. Run it with the same test interpreter and `cargo test --locked -p mswriter --test loopback fx_sized_loopback_capacity -- --ignored --nocapture`. The Measurement Set test opens the finished tables through casacore. Run the instrument and storage qualification separately on the intended hardware.
+The short capacity case uses eight synthetic 16-input × 2048-channel windows with a 105 ms producer interval and includes sealing. Run it with the same test interpreter and `cargo test --locked -p mswriter --test loopback fx_sized_loopback_capacity -- --ignored --nocapture`. The Measurement Set test opens the finished tables through casacore. Run the instrument and storage qualification separately on the intended hardware.
+
+To check the UDP transport alone, run the following on a host with a 16 MiB
+UDP receive buffer. The test feeds the managed X outlet 64 synthetic windows
+at 12.8 ms intervals, verifies all rows and the terminal message, and reports
+payload throughput including startup and drain. It excludes background fitting,
+GPU correlation and storage.
+
+```sh
+cargo test --locked --release -p xengine-live --no-default-features --lib full_band_1000_spectra_loopback -- --ignored --nocapture
+```
 
 ## Raw recording and optional offline background subtraction
 

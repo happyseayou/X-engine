@@ -59,6 +59,7 @@ impl Progress {
 impl Capture {
     pub fn validate_paths(args: &Args, saved: &Saved) -> Result<()> {
         let contract = &saved.manifest.contract;
+        let stem = observation::product_stem(contract)?;
         let dir = args
             .root
             .join("observations")
@@ -67,7 +68,7 @@ impl Capture {
             if (ext == "h5" && saved.format.hdf5()) || (ext == "ms" && saved.format.ms()) {
                 for suffix in [ext.to_owned(), format!("{ext}.partial")] {
                     ensure!(
-                        !dir.join(format!("{}.{suffix}", contract.node_id)).exists(),
+                        !dir.join(format!("{stem}.{suffix}")).try_exists()?,
                         "recording product already exists"
                     );
                 }
@@ -79,14 +80,15 @@ impl Capture {
     pub fn open(args: Args, saved: Saved) -> Result<Self> {
         Self::validate_paths(&args, &saved)?;
         let contract = &saved.manifest.contract;
+        let stem = observation::product_stem(contract)?;
         let root = args.root.join("observations");
         let mut files = Vec::new();
         let mut ms_paths = None;
         let ms = if saved.format.ms() {
             let dir = root.join(&contract.observation_id);
             fs::create_dir_all(&dir)?;
-            let partial = dir.join(format!("{}.ms.partial", contract.node_id));
-            let final_path = dir.join(format!("{}.ms", contract.node_id));
+            let partial = dir.join(format!("{stem}.ms.partial"));
+            let final_path = dir.join(format!("{stem}.ms"));
             let ms = Ms::open(&args.python, args.io_timeout(), &partial, &saved.manifest)?;
             files.push(json!({"format":"ms","schema":"Measurement Set v2","state":"PARTIAL","path":partial}));
             ms_paths = Some((partial, final_path));
@@ -97,7 +99,7 @@ impl Capture {
         let hdf5 = if saved.format.hdf5() {
             let mut file = Writer::create(&root, contract.clone())?;
             files.push(json!({"format":"hdf5","schema":"xengine.node-observation.v2","state":"PARTIAL",
-                "path":root.join(&contract.observation_id).join(format!("{}.h5.partial", contract.node_id))}));
+                "path":root.join(&contract.observation_id).join(format!("{stem}.h5.partial"))}));
             file.event(
                 &json!({"type":"approval","approvals":contract.science["approval_constraints"]}),
             )?;

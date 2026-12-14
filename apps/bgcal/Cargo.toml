@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 hex.workspace = true
 hdf5.workspace = true
 libc.workspace = true

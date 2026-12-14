@@ -235,6 +235,24 @@ fn validate_row_indexed(c:&Contract,r:&Row,previous:u64,dump_index:u64)->Result<
     }
     Ok(())
 }
+/// The stem is part of the hashed visibility manifest. Never accept a directory
+/// or allow user text to replace the recording UUID or science node identity.
+pub fn product_stem(c: &Contract) -> Result<&str> {
+    let Some(value) = c.science["metadata"].get("file_name") else {
+        return Ok(&c.node_id);
+    };
+    let stem = value.as_str().context("file_name must be a string")?;
+    ensure!(
+        !stem.is_empty() && stem.len() <= 160
+            && stem == stem.trim()
+            && !stem.starts_with('.') && !stem.ends_with('.')
+            && stem.chars().all(|ch| ch.is_alphanumeric() || " ._-".contains(ch))
+            && ![".h5", ".hdf5", ".ms", ".partial"].iter().any(|s| stem.to_ascii_lowercase().ends_with(s)),
+        "file_name must be a safe UTF-8 stem without a path or product suffix (1–160 bytes)"
+    );
+    Ok(stem)
+}
+
 impl Writer {
     pub fn create(root: &Path, c: Contract) -> Result<Self> {
         c.validate()?;
@@ -242,10 +260,11 @@ impl Writer {
         ensure!(c.integration_spectra.is_some() || commit_ms>=u64::from(c.dump_ms) && commit_ms<=1000 && commit_ms%u64::from(c.dump_ms)==0,
             "archive commit interval must be a dump multiple up to 1000 ms");
         let commit_rows=if c.integration_spectra.is_some() {usize::MAX} else {(commit_ms/u64::from(c.dump_ms)) as usize};
+        let stem = product_stem(&c)?;
         let dir = root.join(&c.observation_id);
         fs::create_dir_all(&dir)?;
-        let final_path = dir.join(format!("{}.h5", c.node_id));
-        let partial = dir.join(format!("{}.h5.partial", c.node_id));
+        let final_path = dir.join(format!("{stem}.h5"));
+        let partial = dir.join(format!("{stem}.h5.partial"));
         ensure!(
             !final_path.exists() && !partial.exists(),
             "refuse to overwrite observation"

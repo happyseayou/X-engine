@@ -15,6 +15,7 @@ use axum::{
 };
 use clap::Parser;
 use engine::{Engine, Reference};
+const QUEUE_CAPACITY: usize = 4;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -54,6 +55,7 @@ struct Session {
     engine: Arc<Mutex<Engine>>,
     socket: Option<UdpSocket>,
     stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 struct App {
     args: Args,
@@ -201,6 +203,7 @@ impl App {
                 engine: Arc::new(Mutex::new(engine)),
                 socket: Some(socket),
                 stop: Arc::new(AtomicBool::new(false)),
+                worker: None,
             });
             return Ok(guard.as_ref().unwrap().engine.lock().status());
         }
@@ -234,7 +237,7 @@ impl App {
                 let stream = manifest.stream_id.clone();
                 let stop = s.stop.clone();
                 s.engine.lock().state = "RECEIVING".into();
-                std::thread::Builder::new()
+                let worker = std::thread::Builder::new()
                     .name("bgcal-rx".into())
                     .spawn(move || {
                         let run = || -> Result<()> {
@@ -259,7 +262,7 @@ impl App {
                             }
                             // Drain UDP independently while template serialization
                             // or status projection uses the compute mutex.
-                            let (tx,rx)=std::sync::mpsc::sync_channel(4);
+                            let (tx,rx)=crossbeam_channel::bounded(QUEUE_CAPACITY);
                             let transport_error=Arc::new(Mutex::new(None::<String>));
                             let rx_error=transport_error.clone();let rx_stop=stop.clone();let rx_manifest=manifest.clone();
                             let transport=std::thread::Builder::new().name("bgcal-udp".into()).spawn(move|| {
@@ -271,10 +274,10 @@ impl App {
                                             // They carry no work and must not occupy the bounded
                                             // science queue during a model/reference boundary.
                                             if matches!(message.kind, Kind::Heartbeat) { continue; }
-                                            match tx.try_send(message) {
+                                            match tx.try_send((message,std::time::Instant::now())) {
                                                 Ok(())=>{},
-                                                Err(std::sync::mpsc::TrySendError::Full(message))=>bail!("bounded bgcal compute queue full: capacity=4, kind={:?}, bytes={}",message.kind,message.bytes.len()),
-                                                Err(std::sync::mpsc::TrySendError::Disconnected(_))=>bail!("bgcal compute consumer disconnected"),
+                                                Err(crossbeam_channel::TrySendError::Full((message,_)))=>bail!("bounded bgcal compute queue full: capacity={QUEUE_CAPACITY}, kind={:?}, bytes={}",message.kind,message.bytes.len()),
+                                                Err(crossbeam_channel::TrySendError::Disconnected(_))=>bail!("bgcal compute consumer disconnected"),
                                             }
                                         }
                                     }
@@ -288,17 +291,20 @@ impl App {
                                 if stop.load(Ordering::Acquire) {
                                     return Ok(());
                                 }
-                                let m=match rx.recv_timeout(Duration::from_millis(50)) {
+                                let (m,queued_at)=match rx.recv_timeout(Duration::from_millis(50)) {
                                     Ok(message)=>message,
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout)=>continue,
                                     Err(_) if stop.load(Ordering::Acquire)=>return Ok(()),
                                     Err(_)=>bail!("visibility transport stopped: {:?}",transport_error.lock()),
                                 };
                                 match m.kind {
                                     Kind::Row => {
-                                        let row =
-                                            visibility::decode_row(&m.bytes, manifest.cells())?;
-                                        shared.lock().row(row)?;
+                                        let started=std::time::Instant::now();
+                                        let row=visibility::decode_row(&m.bytes, manifest.cells())?;
+                                        let mut engine=shared.lock();
+                                        if engine.stop { return Ok(()); }
+                                        engine.row(row)?;
+                                        engine.timing.record(started.duration_since(queued_at),started.elapsed(),rx.len());
                                     }
                                     Kind::Event => {
                                         let event: Value = serde_json::from_slice(&m.bytes)?;
@@ -337,25 +343,46 @@ impl App {
                         }
                         if let Err(error)=atomic_json(&root.join("outcomes").join(format!("{stream}.json")),&e.status()) {eprintln!("bgcal terminal evidence write failed: {error:#}");}
                     })?;
+                s.worker = Some(worker);
             }
             "reference" => {
                 let r: Reference = serde_json::from_value(body["reference"].clone())?;
-                return s.engine.lock().reference(r);
+                let mut e = s.engine.lock();
+                ensure!(!e.stop, "background stream has ended");
+                return e.reference(r);
             }
-            "activate" => return s.engine.lock().activate(field(body, "template_id")?),
-            "invalidate" => s.engine.lock().invalidate(field(body, "reason")?),
-            "models" => s.engine.lock().bank.ingest(&body["models"])?,
+            "invalidate" => {
+                let mut e = s.engine.lock();
+                // A late invalidation is already satisfied after shutdown. Keep
+                // the terminal state and its original failure evidence intact.
+                let reason = field(body, "reason")?;
+                if !e.stop {
+                    e.invalidate(reason);
+                }
+            }
+            "activate" => {
+                let mut e = s.engine.lock();
+                ensure!(!e.stop, "background stream has ended");
+                return e.activate(field(body, "template_id")?);
+            }
+            "models" => {
+                let mut e = s.engine.lock();
+                ensure!(!e.stop, "background stream has ended");
+                e.bank.ingest(&body["models"])?;
+            }
             "stop" => {
                 s.stop.store(true, Ordering::Release);
                 let mut e = s.engine.lock();
-                let terminal = matches!(e.state.as_str(), "STOPPED" | "FAILED");
-                e.invalidate("explicit stop");
-                e.stop = true;
-                if s.socket.take().is_some() || terminal {
-                    e.state = "STOPPED".into();
-                } else {
-                    e.state = "STOPPING".into();
+                // STOPPING requires a live worker that can publish the final
+                // state. A consumed socket alone cannot prove that.
+                let drained = matches!(e.state.as_str(), "STOPPED" | "FAILED")
+                    || s.worker.as_ref().is_none_or(std::thread::JoinHandle::is_finished);
+                s.socket.take();
+                if !e.stop {
+                    e.invalidate("explicit stop");
                 }
+                e.stop = true;
+                e.state = if drained { "STOPPED" } else { "STOPPING" }.into();
                 atomic_json(&self.args.root.join("session.json"), &Option::<Saved>::None)?;
             }
             _ => bail!("unknown bgcal action"),
@@ -540,8 +567,7 @@ mod managed_tests {
         pending["evidence"]["model_transaction_complete"] = json!(false);
         assert!(model_payload(&pending).is_err());
     }
-    #[test]
-    fn managed_udp_stream_preserves_raw_and_fails_closed_without_model_evidence() {
+    fn managed_fixture() -> (App, Manifest, UdpSocket, Value) {
         let base = engine::tests::setup();
         let mut manifest = base.manifest.clone();
         let root = base.root.clone();
@@ -569,9 +595,60 @@ mod managed_tests {
             unconfirmed: Mutex::new(None),
         };
         let body = json!({"manifest":manifest,"manifest_sha256":manifest.sha256().unwrap(),"stream_id":manifest.stream_id,"recording_id":manifest.contract.observation_id,"owner_id":manifest.owner_id,"owner_generation":manifest.contract.owner_generation,"observation_id":manifest.observation_id,"receiver_session_id":manifest.receiver_session_id,"selected_pairs":[[0,1]],"models":[]});
+        (app, manifest, source, body)
+    }
+    #[test]
+    fn timeout_then_invalidate_and_stop_releases_for_fresh_stream() {
+        let (app, mut manifest, source, mut body) = managed_fixture();
         app.action("prepare", &body).unwrap();
         app.action("start", &body).unwrap();
-        let sender = udp::Publisher::start(source, &manifest, 100, vec![]).unwrap();
+        let sender = udp::Publisher::start(source, &manifest, vec![]).unwrap();
+        sender.row(Arc::new(engine::tests::row(0, 100000, 0)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.status()["rows_received"] != "1" {
+            assert!(std::time::Instant::now() < deadline, "{:?}", app.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Simulate a failed outlet, with no terminal message or heartbeat.
+        drop(sender);
+        while app.status()["state"] != "FAILED" {
+            assert!(std::time::Instant::now() < deadline, "{:?}", app.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original = app.status();
+        assert!(original["error"].as_str().unwrap().contains("visibility source timed out"));
+        body["reason"] = json!("operator invalidation");
+        let invalidated = app.action("invalidate", &body).unwrap();
+        assert_eq!(invalidated["state"], "FAILED");
+        assert_eq!(invalidated["error"], original["error"]);
+        assert!(app.action("models", &body).is_err());
+        for _ in 0..2 {
+            let stopped = app.action("stop", &body).unwrap();
+            assert_eq!(stopped["state"], "STOPPED");
+            assert_eq!(stopped["receiving"], false);
+            assert_eq!(stopped["error"], original["error"]);
+        }
+        assert_eq!(app.action("invalidate", &body).unwrap()["state"], "STOPPED");
+        assert_eq!(read_json::<Value>(&app.args.root.join("session.json")).unwrap(), Some(Value::Null));
+        let stale = body.clone();
+        assert!(app.action("prepare", &stale).is_err());
+        manifest.stream_id = "e5100000-0000-4000-8000-000000000019".into();
+        body["stream_id"] = json!(manifest.stream_id);
+        body["manifest_sha256"] = json!(manifest.sha256().unwrap());
+        body["manifest"] = json!(manifest);
+        assert_eq!(app.action("prepare", &body).unwrap()["state"], "PREPARED");
+        assert!(app.action("stop", &stale).is_err());
+        assert_eq!(app.status()["state"], "PREPARED");
+        assert_eq!(app.action("stop", &body).unwrap()["state"], "STOPPED");
+        fs::remove_dir_all(&app.args.root).unwrap();
+    }
+    #[test]
+    fn managed_udp_stream_preserves_raw_and_fails_closed_without_model_evidence() {
+        let (app, manifest, source, body) = managed_fixture();
+        let root = app.args.root.clone();
+        app.action("prepare", &body).unwrap();
+        app.action("start", &body).unwrap();
+        let sender = udp::Publisher::start(source, &manifest, vec![]).unwrap();
         sender.row(Arc::new(engine::tests::row(0, 100000, 0)));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while app.status()["rows_received"] != "1" {

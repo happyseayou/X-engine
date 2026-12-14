@@ -54,7 +54,7 @@ const base='http://127.0.0.1:18977';
     assert.equal(history.rows.at(-1).gpu_mean,6);
     assert.equal(history.rows.at(-1).gbps,undefined);
     assert.equal(await page.locator('[data-resource=write] b').innerText(),'—');
-    let broken=false;
+    let broken=false, unreported=false;
     await page.route('**/api/monitor/v1/performance?*', async route=>{
       if (broken) return route.fulfill({status:503,body:'{}'});
       const url=new URL(route.request().url());
@@ -71,11 +71,33 @@ const base='http://127.0.0.1:18977';
       const latest={...history.latest,ports:['enP2p1s0f1np1','enp1s0f0np0'],gpu:{name:'Offline GPU',temperature:64,power:24},
         disk_free:1290,disk_gib:3700,mem_available:82,mem_gib:122,gpu_max:14.5,release_max:63.6,
         incident_count:0,missed:'0',prepared:0,prepared_limit:8,freeze:'0',high_water:6700,roles:{5:'rx-0',6:'rx-1',17:'prepare',18:'compute'},
-        cores:Object.fromEntries(Array.from({length:20},(_,i)=>[i,(i*13)%84]))};
+        cores:Object.fromEntries(Array.from({length:20},(_,i)=>[i,(i*13)%84])),
+        cpu_topology:Object.fromEntries(Array.from({length:20},(_,i)=>[i,i%10<5?
+          {kind:'little',model:'Cortex-A725'}:{kind:'big',model:'Cortex-X925'}])),
+        softirq_pct:{12:20.6},
+        affinity:{masks:{
+          5:{'rx-0':1},6:{'rx-1':1},7:{'rx-2':1},8:{'rx-3':1},9:{'rx-4':1},
+          12:{bgcal:3},15:{'rx-5':1},16:{'rx-6':1},17:{prepare:1},18:{compute:1,cuda:2,'visibility-tx':2},
+          '0-4,10-14':{display:1,'xengine-monitor':8},'0-19':{diagnostics:1,mswriter:21,'processor-agent':22,xengine:21}
+        },unavailable:[]}};
+      if(unreported) {
+        latest.cpu_topology={};
+        latest.affinity={masks:{},unavailable:['xengine','processor-agent']};
+      }
       await route.fulfill({json:{...history,rows,latest,age_ms:50}});
     });
     await page.click('[data-duration="300"]');
-    await page.waitForFunction(()=>document.querySelector('#perfCores').children.length===20);
+    await page.waitForSelector('[data-kind=little] [data-cpu="12"] .core-pin');
+    for(const kind of ['little','big']) assert.equal(await page.locator('[data-kind='+kind+'] [data-cpu]').count(),10);
+    assert.match(await page.locator('[data-kind=little] header').innerText(),/Cortex-A725/);
+    assert.match(await page.locator('[data-kind=big] header').innerText(),/Cortex-X925/);
+    assert.match(await page.locator('[data-cpu="12"]').innerText(),/bgcal/);
+    assert.match(await page.locator('[data-cpu="18"]').innerText(),/GPU 调度.*数据发送/);
+    assert.doesNotMatch(await page.locator('#perfCores').innerText(),/mswriter/);
+    assert.match(await page.locator('#perfDynamic').innerText(),/0-19.*mswriter/);
+    assert.match(await page.locator('#perfDynamic').innerText(),/0-4,10-14.*Web 监控/);
+    await page.click('[data-cpu="12"]');
+    assert.match(await page.locator('#perfCoreDetail').innerText(),/软中断 20.6%.*bgcal × 3/);
     await page.locator('[data-plot=ring] canvas').hover();
     await page.mouse.move(2,2);
     await page.screenshot({path:out+'/desktop.png',fullPage:true});
@@ -93,9 +115,17 @@ const base='http://127.0.0.1:18977';
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'overflow at '+width);
     }
     await page.screenshot({path:out+'/mobile.png',fullPage:true});
+    unreported=true;
+    await page.waitForSelector('[data-kind=unknown]');
+    assert.match(await page.locator('[data-cpu="5"]').innerText(),/RX 0/);
+    assert.doesNotMatch(await page.locator('#perfCores').innerText(),/bgcal|Cortex/);
+    assert.ok(await page.locator('#perfDynamic').isHidden());
+    assert.ok(await page.locator('#perfAffinityNote').isVisible());
     broken=true;
     await page.waitForFunction(()=>document.querySelector('#perfTime').textContent.includes('不可用'));
     assert.equal(await page.locator(selector).innerText(),'—');
+    assert.equal(await page.locator('[data-cpu]').count(),0);
+    assert.ok(await page.locator('#perfCoreDetail').isHidden());
     assert.deepEqual(errors,[]);assert.deepEqual(writes,[]);
     console.log('PASS node telemetry, synchronized plots, CSV, pause, responsive layouts and unavailable fields');
   } catch(e) {
