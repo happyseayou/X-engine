@@ -123,7 +123,7 @@ pub(crate) fn verify_template(
     let hash = manifest.sha256()?;
     let r = &t["reference"];
     ensure!(
-        t["schema"] == "bgcal.template.v2"
+        (t["schema"] == "bgcal.template.v2" || (t["schema"] == "bgcal.template.v3" && t["reference_frame"] == "PRE_COMPENSATION"))
             && t["training_only"] == true
             && r["template_id"] == tid
             && r["source_off"] == true

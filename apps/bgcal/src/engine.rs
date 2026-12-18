@@ -57,8 +57,15 @@ impl ValidationPolicy {
     fn evaluate(self, ch: &Check) -> (Option<f64>, Option<f64>, bool) {
         let power = ch.power / ch.raw.weight;
         let coherent = |f: &Fit| {
-            let e = f.coefficients(self.min_rows)?;
-            let value = (e.q.norm() + e.k.norm()) / power;
+            // Holdout must constrain B even when the window nearly cancels it.
+            let upstream = f.upstream(self.min_rows)?.k.norm();
+            let bound = match f.coefficients(self.min_rows) {
+                Some(e) => e.q.norm() + e.k.norm(),
+                // Slow tracking cannot separate two terms. Check both the
+                // de-rotated and fixed projections without refitting the template.
+                None => (f.y / f.weight).norm(),
+            };
+            let value = bound.max(upstream) / power;
             (power > 0. && value.is_finite()).then_some(value)
         };
         let raw = coherent(&ch.raw);
@@ -252,7 +259,7 @@ pub(crate) mod tests {
         assert!(e
             .cells
             .iter()
-            .all(|(_,_,c)| (c.coefficients.q.re - 100000.).abs() < 1e-8));
+            .all(|(_,_,c)| (c.coefficients.k.re - 100000.).abs() < 1e-8));
         finish_evidence(&mut e);
         e.activate(TEMPLATE).unwrap();
         e.row(row(16, 102000, 0)).unwrap();
@@ -340,9 +347,91 @@ pub(crate) mod tests {
         }
         assert_eq!(e.state, "VALIDATION_FAILED");
         assert!(e.activate(TEMPLATE).is_err());
-        assert!(e.cells.iter().all(|(_,_,c)| c.coefficients.q.re == 100000.));
+        assert!(e.cells.iter().all(|(_,_,c)| c.coefficients.k.re == 100000.));
         finish_evidence(&mut e);
         std::fs::remove_dir_all(&e.root).unwrap();
+    }
+
+    #[test]
+    fn changed_compensation_transfers_live_and_replay_but_not_legacy() {
+        let mut live = setup();
+        arm(&mut live);
+        for n in 0..16 { live.row(row(n, 100000, 0)).unwrap(); }
+        finish_evidence(&mut live);
+        live.activate(TEMPLATE).unwrap();
+        let read = |dir: &str| -> Value {
+            let path = live.root.join(dir).join(format!("{TEMPLATE}.json"));
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let mut artifact = read("templates")["template"].clone();
+        let report = read("validation");
+        let mut replay = setup();
+        replay.restore_cells(&artifact, &report, false).unwrap();
+        let mut legacy = setup();
+        artifact["schema"] = json!("bgcal.template.v2");
+        artifact.as_object_mut().unwrap().remove("reference_frame");
+        for cell in artifact["cells"].as_array_mut().unwrap() {
+            let e = &mut cell["estimate"];
+            e["q"] = e["k"].clone();
+            e["k"] = json!([0.,0.]);
+            e["static_u"] = json!([1.,0.]);
+        }
+        legacy.restore_cells(&artifact, &report, false).unwrap();
+        let mut next = fixture_models();
+        let seg = &mut next["segments"][0];
+        seg["segment_id"] = json!("2");
+        seg["channels"][1]["delay_q48"] = json!((5u64 << 46).to_string());
+        seg["channels"][1]["phase_u64"] = json!((1u64 << 62).to_string());
+        for e in [&mut live, &mut replay, &mut legacy] {
+            e.bank.ingest(&next).unwrap();
+            let mut r = row(16, 100000, 0);
+            r.provenance["valid_runs"][0]["contexts"][0]["correction_id"] = json!(2);
+            e.row(r).unwrap();
+            if e.upstream {
+                assert_eq!(e.applied_cells, Some(256));
+                for (i, &bin) in e.bins.iter().enumerate() {
+                    let turns = (bin as f64 - 4096.) * 1.25 / 4096. - 0.25;
+                    let expected = C::from_polar(100000., std::f64::consts::TAU * turns);
+                    assert!((e.prediction[i*3+1].unwrap() - expected).norm() < 1e-7);
+                }
+            } else {
+                assert_eq!(e.applied_cells, Some(0));
+                assert_eq!(e.quality[1], "STATE_UNCOVERED");
+                assert!(e.prediction[1].is_none());
+            }
+        }
+        std::fs::remove_dir_all(live.root).unwrap();
+    }
+
+    #[test]
+    fn integration_straddling_delay_step_matches_per_spectrum_sum() {
+        let mut e = setup();
+        arm(&mut e);
+        for n in 0..16 { e.row(row(n, 100000, 0)).unwrap(); }
+        finish_evidence(&mut e);
+        e.activate(TEMPLATE).unwrap();
+        let mut next = fixture_models();
+        let seg = &mut next["segments"][0];
+        seg["segment_id"] = json!("2");
+        seg["channels"][0]["delay_rate_q48"] = json!((1i64 << 22).to_string());
+        seg["channels"][0]["phase_rate_i64"] = json!((1i64 << 37).to_string());
+        let mut r = row(16, 100000, 0);
+        // The integration starts at delay 15.625. Shift back to 15.0
+        // so the coarse step splits it into 8192 and 7808 spectra.
+        seg["channels"][0]["delay_q48"] = json!((-(5i64 << 45)).to_string());
+        e.bank.ingest(&next).unwrap();
+        r.provenance["valid_runs"][0]["contexts"][0]["correction_id"] = json!(2);
+        e.row(r).unwrap();
+        let bin = 3164;
+        let slot = e.bins.iter().position(|&b| b == bin).unwrap() * 3 + 1;
+        assert!(e.coarse[slot].is_none());
+        let expected = (256000..272000).map(|k| {
+            let delay = k as f64 / 16384. - 0.625;
+            let turns = k as f64 / 32768. - (bin as f64 - 4096.) * delay / 4096.;
+            C::from_polar(100000., turns * std::f64::consts::TAU)
+        }).sum::<C>() / 16000.;
+        assert!((e.prediction[slot].unwrap() - expected).norm() < 1e-5);
+        std::fs::remove_dir_all(e.root).unwrap();
     }
 
     #[test]
@@ -570,6 +659,8 @@ pub struct Engine {
     validation_result: Option<Value>,
     actual_epoch: Option<Value>,
     selected: BTreeSet<[usize; 2]>,
+    applied_cells: Option<usize>,
+    upstream: bool,
     frozen: bool,
     active: bool,
     frozen_at: Option<Instant>,
@@ -638,6 +729,8 @@ impl Engine {
             validation_result: None,
             actual_epoch: None,
             selected,
+            applied_cells: None,
+            upstream: true,
             frozen: false,
             active: false,
             frozen_at: None,
@@ -702,6 +795,8 @@ impl Engine {
         self.prediction.fill(None);
         self.quality.fill("NO_REFERENCE");
         self.actual_epoch = None;
+        self.applied_cells = None;
+        self.upstream = true;
         self.frozen = false;
         self.active = false;
         self.frozen_at = None;
@@ -785,6 +880,11 @@ impl Engine {
     /// Replay uses exactly the same hardware epoch and model support checks
     /// as live preview. It never starts a trainer or writes a new reference.
     pub(crate) fn restore_cells(&mut self, artifact: &Value, report: &Value, candidate: bool) -> Result<()> {
+        self.upstream = match artifact["schema"].as_str() {
+            Some("bgcal.template.v3") => true,
+            Some("bgcal.template.v2") => false,
+            _ => anyhow::bail!("unsupported template model"),
+        };
         let epoch = &artifact["actual_epoch"];
         ensure!(epoch.is_object(), "missing training epoch");
         let list = artifact["cells"].as_array().context("template cells missing")?;
@@ -794,6 +894,10 @@ impl Engine {
         let channels: BTreeMap<_,_>=self.bins.iter().enumerate().map(|(i,&b)|(b,i)).collect();
         for (i, row) in list.iter().enumerate() {
             let cell: Cell = serde_json::from_value(row.clone())?;
+            if self.upstream {
+                ensure!(cell.state == compute::ORIGIN && cell.estimate.static_u.is_none()
+                    && cell.estimate.q == C::default(), "invalid upstream reference");
+            }
             let pair = self.pairs.binary_search(&cell.pair).ok().context("unselected template pair")?;
             let ix = channels.get(&cell.bin).context("template bin outside contract")? * self.pairs.len() + pair;
             ensure!(self.cells.get(ix,cell.state).is_none(),"duplicate cell");
@@ -815,7 +919,7 @@ impl Engine {
         self.cells.allocate(self.bins.len()*width);
         self.ordered.reserve(self.fits.len());
         for (ix,state,fit) in self.fits.iter(){
-            if let Some(coefficients)=fit.coefficients(min_rows){
+            if let Some(coefficients)=fit.upstream(min_rows){
                 self.cells.get_or_insert(ix,state,||Frozen { coefficients,passed:false })?;
                 self.ordered.push((key(self.pairs[ix%width],self.bins[ix/width],&state),ix));
             }
@@ -847,8 +951,8 @@ impl Engine {
                     Ok(Cell{pair:[k.0,k.1],bin:k.2,state,estimate})
                 }).collect::<Result<Vec<_>>>()?;
                 drop(fits);
-                let artifact = json!({"schema":"bgcal.template.v2","manifest":manifest,"reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,
-                    "model_arithmetic":"RTL Q48/Q16 rounding; within-state linear phasor sum; fine quantization phase error <= 4.8e-5 rad per pair; finite CORDIC/IQ rounding qualified by holdout"});
+                let artifact = json!({"schema":"bgcal.template.v3","reference_frame":"PRE_COMPENSATION","manifest":manifest,"reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,
+                    "model_arithmetic":"V=gB; g=mean(u exp(-2pi i bin (di-dj)/4096)); RTL Q48/Q16 rounding; within-state linear phasor sum; fine quantization phase error <= 4.8e-5 rad per pair; finite CORDIC/IQ rounding qualified by holdout"});
                 let sha = digest(&artifact)?;
                 super::atomic_json(&path, &json!({"sha256":sha,"template":artifact}))?;
                 Ok(sha)
@@ -1006,7 +1110,8 @@ impl Engine {
             "error":self.error,"receiving":!self.stop && self.rows>0,"rows_received":self.rows.to_string(),
             "stream_id":self.manifest.stream_id,"observation_id":self.manifest.observation_id,"receiver_session_id":self.manifest.receiver_session_id,"owner_id":self.manifest.owner_id,"owner_generation":self.manifest.contract.owner_generation,
             "manifest_sha256":self.manifest.sha256().ok(),"template_id":self.reference.as_ref().map(|r|&r.template_id),"reference":self.reference,"inspection_only":self.reference.as_ref().is_some_and(|r|r.inspection_only),
-            "template_cells":self.cells.len(),"template_evidence":match &self.template_written {Some(Ok(_))=>"DURABLE",Some(Err(_))=>"FAILED",None if self.template_writer.is_some()=>"PENDING",None=>"NOT_FROZEN"},"selected_pairs":self.selected,"active":self.active,"frozen":self.frozen,"age_seconds":self.latest.as_ref().zip(self.reference.as_ref()).map(|(row,r)|row.end.saturating_sub(decimal(&r.train_end_sample0).unwrap()) as f64/320e6),
+            "last_applied_cells":self.applied_cells.filter(|_|self.active),"cross_cells":self.bins.len()*self.pairs.len(),
+            "reference_frame":if self.upstream {"PRE_COMPENSATION"} else {"STATE_LOCAL"},"template_cells":self.cells.len(),"template_evidence":match &self.template_written {Some(Ok(_))=>"DURABLE",Some(Err(_))=>"FAILED",None if self.template_writer.is_some()=>"PENDING",None=>"NOT_FROZEN"},"selected_pairs":self.selected,"active":self.active,"frozen":self.frozen,"age_seconds":self.latest.as_ref().zip(self.reference.as_ref()).map(|(row,r)|row.end.saturating_sub(decimal(&r.train_end_sample0).unwrap()) as f64/320e6),
             "latest_start_sample0":self.latest.as_ref().map(|r|r.start.to_string()),"latest_end_sample0":self.latest.as_ref().map(|r|r.end.to_string()),"last_row_ms":self.last_row_ms,"max_row_ms":self.max_row_ms,
             "compute_queue":self.timing.status(),"model_rejected_rows":self.model_rejected_rows.to_string(),"partial_reference_rows":self.partial_reference_rows.to_string(),"validation":self.validation_result})
     }

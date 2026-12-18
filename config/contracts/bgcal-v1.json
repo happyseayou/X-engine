@@ -8,10 +8,10 @@
   "template_evidence": "One bounded low-priority persistence worker; durable template and independent holdout are required before activation",
   "orientation": "Xi*conj(Xj)",
   "raw_product": "Exact integer sums, joint counts, flags and valid runs are unchanged; mswriter subscribes independently",
-  "formula": "Vcorr = S/N - sum_r N_r * (u_r*K[coarse_i,coarse_j,bin] + Q[coarse_i,coarse_j,bin])/N",
+  "formula": "v3: Vcorr = S/N - B[pair,bin] * sum_r N_r * u_r * exp(-2pi i bin (di_r-dj_r)/4096)/N",
   "u_r": "Mean of ai*conj(aj) on actual jointly valid spectrum times, evaluated from confirmed received model identities",
-  "reference": "Source-off epoch, immutable bgcal.template.v2 fit and separate holdout with cell mask. Activation affects live preview only.",
-  "static_reference": "If phase diversity cannot identify K and Q, a constant reference is usable only at its measured complex rotation",
+  "reference": "Source-off epoch, immutable bgcal.template.v3 PRE_COMPENSATION fit and independent per-pair/bin holdout mask. Activation affects live preview only.",
+  "static_reference": "v3 stores upstream B as k at origin with q=0. Legacy v2 replay retains state-local K,Q and static rotation constraints.",
   "preview_cells": [
     "bin",
     "count (decimal string)",
@@ -21,7 +21,7 @@
     "quality",
     "raw_flags"
   ],
-  "unavailable": "Missing models, transitional support, unmeasured coarse states and initialization, source or scale mismatches exclude affected corrections",
+  "unavailable": "Missing models, invalid support, failed validation cells and initialization, source or scale mismatches exclude affected corrections",
   "restart": "RECONCILE_REQUIRED; no automatic template reuse",
   "operation_journal": "UUID + canonical request SHA256, durable intent before write, original receipt on retry; crash-pending becomes UNKNOWN",
   "data_retention": "Science evidence and templates remain on receiver node; Hub receives metadata and receipts only",

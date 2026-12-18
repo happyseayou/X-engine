@@ -66,8 +66,20 @@ impl Fit {
         };
         Some(Coefficients { k, q, static_u })
     }
+    /// Weighted least squares for V = g B. Never invert a smeared window.
+    pub fn upstream(&self, min_rows: u64) -> Option<Coefficients> {
+        if self.rows < min_rows || self.weight <= 0. || self.uu < 0.05 * self.weight {
+            return None;
+        }
+        Some(Coefficients {
+            k: self.uy / self.uu,
+            q: C::default(),
+            static_u: None,
+        })
+    }
+
     pub fn estimate(&self, min_rows: u64) -> Option<Estimate> {
-        let Coefficients { k, q, static_u } = self.coefficients(min_rows)?;
+        let Coefficients { k, q, static_u } = self.upstream(min_rows)?;
         let d = (self.uu / self.weight - (self.u / self.weight).norm_sqr()).max(0.);
         let rss = self.yy - 2. * (k.conj() * self.uy + q.conj() * self.y).re
             + k.norm_sqr() * self.uu
@@ -93,10 +105,7 @@ impl Estimate {
             static_u: self.static_u,
         }
     }
-    #[cfg(test)]
-    fn predict(&self, u: C) -> Option<C> {
-        self.coefficients().predict(u)
-    }
+
 }
 impl Coefficients {
     pub fn predict(&self, u: C) -> Option<C> {
@@ -131,7 +140,7 @@ mod tests {
             let u = C::from_polar(0.97, j as f64 * 0.327);
             f.add(u, k * u + q, 3 + j);
         }
-        let e = f.estimate(8).unwrap();
+        let e = f.coefficients(8).unwrap();
         assert!((e.k - k).norm() < 1e-12 && (e.q - q).norm() < 1e-12);
         assert!((e.predict(C::new(0., 1.)).unwrap() - (k * C::new(0., 1.) + q)).norm() < 1e-12);
     }
@@ -141,9 +150,23 @@ mod tests {
         for _ in 0..8 {
             f.add(C::new(1., 0.), C::new(3., 2.), 16000);
         }
-        let e = f.estimate(8).unwrap();
+        let e = f.coefficients(8).unwrap();
         assert!(e.predict(C::new(0., 1.)).is_none());
     }
+    #[test]
+    fn upstream_fit_handles_tracking_and_rejects_cancelled_support() {
+        let b = C::new(3., -2.);
+        let mut f = Fit::default();
+        let mut cancelled = Fit::default();
+        for n in 1..=16 {
+            let g = C::from_polar(0.8, 0.04 * n as f64);
+            f.add(g, g * b, n);
+            cancelled.add(C::default(), b, n);
+        }
+        assert!((f.estimate(8).unwrap().k - b).norm() < 1e-12);
+        assert!(cancelled.estimate(8).is_none());
+    }
+
     #[test]
     fn integrated_rotation_matches_arbitrary_angles_and_near_zero_rate() {
         for step in [0., 1e-14, 0.00037, -0.061, 7.1] {

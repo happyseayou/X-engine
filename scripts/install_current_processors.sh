@@ -29,10 +29,16 @@ if json.loads(pathlib.Path('/var/lib/xengine/bgcal/session.json').read_text()) i
     sys.exit("unreconciled bgcal session")
 manifest=json.loads((p/'release.json').read_text())
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
-for name in ('bin/xengine','bin/xengine-monitor','bin/bgcal','bin/mswriter','config/contracts/visibility-v1.json'):
+for name in ('bin/xengine','bin/xengine-monitor','bin/bgcal','bin/mswriter','config/contracts/visibility-v1.json','config/contracts/bgcal-v1.json'):
     if sha(p/name)!=manifest['files'][name]:sys.exit('current binary/contract mismatch: '+name)
 if sha(pathlib.Path('/opt/mswriter/current/bin/mswriter'))!=manifest['files']['bin/mswriter']:
     sys.exit('independent writer differs')
+contract=pathlib.Path('bgcal-v1.json')
+if contract.exists():
+    if not contract.is_file() or contract.is_symlink() or json.loads(contract.read_bytes())['schema']!='bgcal.v1':
+        sys.exit('invalid bgcal contract')
+    if sha(contract)+'  bgcal-v1.json' not in pathlib.Path('binary.sha256').read_text().splitlines():
+        sys.exit('unverified bgcal contract')
 for item in sys.argv[2:]:
     if not pathlib.Path(item).is_file() or pathlib.Path(item).is_symlink():sys.exit('missing candidate')
     if sha(pathlib.Path(item))+'  '+item not in pathlib.Path('binary.sha256').read_text().splitlines():sys.exit('unverified candidate: '+item)
@@ -43,6 +49,12 @@ for binary in "${binaries[@]}"; do
   sudo -n mv -T "$current/bin/.$binary.install" "$current/bin/$binary"
   cmp "$binary" "$current/bin/$binary"
 done
+if [[ -f bgcal-v1.json ]]; then
+  contract="$current/config/contracts/bgcal-v1.json"
+  sudo -n install -o root -g root -m 644 bgcal-v1.json "$contract.install"
+  sudo -n mv -T "$contract.install" "$contract"
+  cmp bgcal-v1.json "$contract"
+fi
 sudo -n python3 - "$current" "$expected" "${binaries[@]}" <<'PUBLISH'
 import hashlib,json,os,pathlib,sys
 p=pathlib.Path(sys.argv[1])
@@ -52,6 +64,9 @@ if hashlib.sha256(raw).hexdigest()!=sys.argv[2]:sys.exit('concurrent release cha
 r=json.loads(raw)
 for item in sys.argv[3:]:
     r['files']['bin/'+item]=hashlib.sha256((p/'bin'/item).read_bytes()).hexdigest()
+if pathlib.Path('bgcal-v1.json').exists():
+    name='config/contracts/bgcal-v1.json'
+    r['files'][name]=hashlib.sha256((p/name).read_bytes()).hexdigest()
 r['processor_update']={'scope':', '.join(sys.argv[3:]),'previous_manifest_sha256':sys.argv[2],'hardware_science_qualification':'not_assessed'}
 temp=p/'.release.processors'
 with temp.open('x') as f:

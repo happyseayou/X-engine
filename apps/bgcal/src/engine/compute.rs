@@ -4,6 +4,18 @@
 use super::*;
 use std::ops::Range;
 
+pub(super) const ORIGIN: State = State { coarse_i: 0, coarse_j: 0 };
+
+/// Xi conj(Xj). Raw and signed FFT bins are equivalent for integer delays.
+fn coarse_phase(bin: u32, state: State) -> C {
+    static LUT: std::sync::OnceLock<Vec<C>> = std::sync::OnceLock::new();
+    let delta = i64::from(state.coarse_j) - i64::from(state.coarse_i);
+    let index = (delta * i64::from(bin)).rem_euclid(4096) as usize;
+    LUT.get_or_init(|| {
+        (0..4096).map(|k| C::from_polar(1., std::f64::consts::TAU * k as f64 / 4096.)).collect()
+    })[index]
+}
+
 struct Plan {
     baseline: usize,
     autos: [usize; 2],
@@ -41,6 +53,7 @@ impl Engine {
         if validate {
             self.checks.allocate(width * self.bins.len())
         }
+        let mut applied = 0;
         let mut rejected = false;
         let mut plan = Vec::with_capacity(width);
         let mut support = Vec::with_capacity(width);
@@ -110,10 +123,15 @@ impl Engine {
                     let count = row.count[ix];
                     let weight = count as f64;
                     let mut rotation = C::default();
+                    let mut transfer = C::default();
                     let mut prediction = self.frozen.then(C::default);
                     for part in &support[p.parts.clone()] {
                         let u = part.rotation(bin);
                         rotation += u * part.spectra as f64;
+                        if self.upstream {
+                            transfer += u * coarse_phase(bin, part.state) * part.spectra as f64;
+                            continue;
+                        }
                         prediction = prediction.and_then(|prev| {
                             let cell = self.cells.get(slot, part.state)?;
                             if self.active && !cell.passed {
@@ -124,11 +142,24 @@ impl Engine {
                     }
                     let u = rotation / weight;
                     self.rotation[ix] = Some(u);
+                    // Keep snapshot rotation and coarse fields in instrument coordinates.
+                    let (state, u) = if self.upstream {
+                        prediction = prediction.and_then(|_| {
+                            let cell = self.cells.get(slot, ORIGIN)?;
+                            if self.active && !cell.passed {
+                                return None;
+                            }
+                            Some(cell.coefficients.k * transfer)
+                        });
+                        (Some(ORIGIN), transfer / weight)
+                    } else {
+                        (p.single, u)
+                    };
                     self.coarse[ix] = p.single;
                     let mean =
                         || C::new(row.sum[ix * 2] as f64, row.sum[ix * 2 + 1] as f64) / weight;
                     if train {
-                        if let Some(state) = p.single {
+                        if let Some(state) = state {
                             self.fits.get_or_insert(slot, state, Fit::default)?.add(
                                 u,
                                 mean(),
@@ -148,9 +179,10 @@ impl Engine {
                     self.quality[ix] = if self.active { "APPLIED" } else { "CANDIDATE" };
                     if self.state != "INVALIDATED" {
                         self.prediction[ix] = Some(bg);
+                        applied += usize::from(self.active);
                     }
                     if validate {
-                        let Some(state) = p.single else { continue };
+                        let Some(state) = state else { continue };
                         let [a, b] = p.autos.map(|v| base + v);
                         if row.count[a] == count
                             && row.count[b] == count
@@ -171,6 +203,7 @@ impl Engine {
                 }
             }
         }
+        self.applied_cells = self.active.then_some(applied);
         Ok(rejected)
     }
 }
