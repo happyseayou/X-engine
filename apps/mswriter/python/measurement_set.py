@@ -8,6 +8,13 @@ from pathlib import Path
 import struct
 import sys
 
+import hashlib
+import importlib.metadata
+import astropy.units as u
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
+from astropy.utils import iers
+from astropy_iers_data import IERS_A_FILE, IERS_LEAP_SECOND_FILE
 import erfa
 import numpy as np
 from casacore import tables
@@ -18,7 +25,22 @@ DAY = 86_400
 UNIX_JD = 2_440_587.5
 MJD_JD = 2_400_000.5
 CORR_CODE = {("X", "X"): 9, ("X", "Y"): 10, ("Y", "X"): 11, ("Y", "Y"): 12}
-UVW_MODEL = "ERFA c2t06a IAU 2006/2000A, UT1=UTC, xp=yp=0"
+UVW_MODEL = "Astropy ICRS/AltAz vacuum, pinned IERS-A, ENU north +/-1 arcmin, ANTENNA2-ANTENNA1"
+PINS = {"astropy": "7.2.0", "pyerfa": "2.0.1.5", "astropy-iers-data": "0.2026.11.2.0.34.55", "numpy": "2.3.5"}
+
+
+def earth_orientation():
+    versions = {k: importlib.metadata.version(k) for k in PINS}
+    require(versions == PINS, f"UVW dependency mismatch: {versions}, expected {PINS}")
+    iers.conf.auto_download = False
+    iers.conf.auto_max_age = None
+    iers.conf.iers_degraded_accuracy = "error"
+    table = iers.IERS_A.open(IERS_A_FILE)
+    iers.earth_orientation_table.set(table)
+    iers.LeapSeconds.open(IERS_LEAP_SECOND_FILE).update_erfa_leap_seconds()
+    return table, dict(model=UVW_MODEL, packages=versions,
+        iers_sha256=hashlib.sha256(Path(IERS_A_FILE).read_bytes()).hexdigest(),
+        leap_sha256=hashlib.sha256(Path(IERS_LEAP_SECOND_FILE).read_bytes()).hexdigest())
 
 
 def require(condition, message):
@@ -113,13 +135,14 @@ def phase_center(phase):
 
 
 class Geometry:
-    def __init__(self, contract):
+    def __init__(self, contract, write_ms=True):
         self.contract = contract
+        self.eop, self.info = earth_orientation()
         science = contract["science"]
         self.anchor_sample, self.anchor_tai, self.utc_origin = time_anchor(contract)
         self.start = unsigned(contract["start_sample0"])
         self.phase = phase_center(science.get("visibility_phase_center"))
-        self.options = (science.get("metadata") or {}).get("ms") or {}
+        self.options = ((science.get("metadata") or {}).get("ms") or {}) if write_ms else {}
         require(isinstance(self.options, dict) and not set(self.options) - {"project", "observer", "telescope_name", "field_name"}, "unknown MS settings")
         require(all(isinstance(v, str) and len(v) <= 128 and all(ord(c) >= 32 and ord(c) != 127 for c in v)
                     for v in self.options.values()), "MS settings must be printable strings of at most 128 characters")
@@ -128,7 +151,7 @@ class Geometry:
         site = array["origin"]
         lon, lat = [math.radians(float(site[k])) for k in ("longitude_deg", "latitude_deg")]
         height = float(site["height_m"])
-        self.site = (lon, lat, height)
+        self.site = EarthLocation.from_geodetic(lon*u.rad, lat*u.rad, height*u.m)
         require(abs(lon) <= math.pi and abs(lat) <= math.pi / 2 and math.isfinite(height),
                 "non-finite or invalid WGS84 site")
         sl, cl, sp, cp = math.sin(lon), math.cos(lon), math.sin(lat), math.cos(lat)
@@ -140,12 +163,14 @@ class Geometry:
         catalog = {row["id"]: row for row in array["antennas"]}
         require(len(catalog) == len(array["antennas"]), "ambiguous antenna geometry")
         self.positions = []
+        offsets = []
         self.diameter = []
         self.mount = []
         for name in self.names:
             row = catalog[name]
             enu = np.asarray(row["enu_m"], dtype=np.float64)
             require(enu.shape == (3,) and np.all(np.isfinite(enu)), f"invalid ENU for {name}")
+            offsets.append(enu)
             self.positions.append(xyz + enu_to_xyz @ enu)
             diameter = float(row.get("dish_diameter_m", 0))
             require(math.isfinite(diameter) and diameter >= 0, f"invalid diameter for {name}")
@@ -153,7 +178,7 @@ class Geometry:
             self.mount.append(row.get("mount", ""))
         self.positions = np.array(self.positions)
         self.receptors = sorted({row["polarization"] for row in contract["inputs"]})
-        require(set(self.receptors) <= {"X", "Y"}, "MS v1 accepts linear X/Y receptor labels")
+        require(not write_ms or set(self.receptors) <= {"X", "Y"}, "MS v1 accepts linear X/Y receptor labels")
         self.correlations = [(a, b) for a in self.receptors for b in self.receptors]
         inputs = {(row["antenna"], row["polarization"]): row["id"] for row in contract["inputs"]}
         ninput = len(inputs)
@@ -162,7 +187,7 @@ class Geometry:
         self.ant_pairs = [(i, j) for i in range(len(self.names)) for j in range(i, len(self.names))]
         self.nbl = len(self.ant_pairs)
         self.ant1, self.ant2 = np.array(self.ant_pairs, dtype=np.int32).T
-        self.baselines = self.positions[self.ant2] - self.positions[self.ant1]
+        self.baselines = np.subtract(np.array(offsets)[self.ant2], np.array(offsets)[self.ant1])
         self.indices = np.zeros((self.nbl, len(self.correlations)), dtype=np.intp)
         self.conjugate = np.ones_like(self.indices, dtype=np.int64)
         self.available = np.zeros_like(self.indices, dtype=bool)
@@ -182,8 +207,10 @@ class Geometry:
         self.blocks = sorted(assignment["blocks"], key=lambda b: b if b < 8 else b - 16)
         self.width = contract["sample_rate_hz"] / contract["fft_length"]
         self.stride = 4096 if contract["sample_rate_hz"] == RAW_HZ else 8192
-        for key in ("start_sample0", "end_sample0"):
-            self.utc_day(unsigned(contract[key]), 0)
+        _, predicted = self.epoch(self.start, [0, unsigned(contract["end_sample0"]) - self.start])
+        self.info.update(antennas=self.names, blocks=self.blocks, utc_origin=self.utc_origin,
+                         pairs="upper triangle including diagonal", units="m",
+                         iers_prediction_at_bounds=predicted)
 
     def tai(self, start_sample0, offset):
         days, ticks = divmod(start_sample0 - self.anchor_sample, RAW_HZ * DAY)
@@ -193,28 +220,66 @@ class Geometry:
         utc1, utc2 = erfa.taiutc(*self.tai(start_sample0, offset))
         return (utc1 - MJD_JD) + utc2
 
+    def epoch(self, first, offsets):
+        t = Time(*self.tai(first, offsets), format="jd", scale="tai").utc
+        _, ut = self.eop.ut1_utc(t, return_status=True)
+        _, _, pm = self.eop.pm_xy(t, return_status=True)
+        require(np.all(ut >= 0) and np.all(pm >= 0), "outside pinned IERS coverage")
+        return t, bool(np.any((ut == iers.FROM_IERS_A_PREDICTION) | (pm == iers.FROM_IERS_A_PREDICTION)))
+
+    def frame(self, times):
+        return AltAz(obstime=times, location=self.site, pressure=0*u.hPa)
+
     def icrs(self, direction, start_sample0, offset):
         if len(direction) == 2:
             return direction
         _, az, el = direction
-        utc = erfa.taiutc(*self.tai(start_sample0, offset))
-        # Vacuum apparent horizon direction -> ICRS. Preserve the original
-        # horizon declaration in the manifest and per-product provenance.
-        return erfa.atoc13("A", az, math.pi / 2 - el, *utc, 0.0, *self.site,
-                          0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        t, _ = self.epoch(start_sample0, offset)
+        sky = SkyCoord(az=az*u.rad, alt=el*u.rad, frame=self.frame(t)).icrs
+        return sky.ra.rad, sky.dec.rad
 
-    def uvw(self, start_sample0, offsets, direction):
-        coo = self.tai(start_sample0, offsets)
-        utc = erfa.taiutc(*coo)
-        tt = erfa.taitt(*coo)
-        ut1 = erfa.utcut1(*utc, 0.0)
-        rotation = erfa.c2t06a(*tt, *ut1, 0.0, 0.0)
-        ra, dec = self.icrs(direction, start_sample0, offsets)
-        ca, sa, cd, sd = np.cos(ra), np.sin(ra), np.cos(dec), np.sin(dec)
-        basis = np.stack([np.stack([-sa, -ca * sd, ca * cd], axis=-1),
-                          np.stack([ca, -sa * sd, sa * cd], axis=-1),
-                          np.stack([np.zeros_like(cd), cd, sd], axis=-1)], axis=-2)
-        return np.einsum("ai,aij->aj", self.baselines, rotation @ basis)
+    def basis(self, first, offsets, direction):
+        times, predicted = self.epoch(first, offsets)
+        if len(direction) == 2:
+            ra, dec = direction
+        else:
+            _, az, el = direction
+            sky = SkyCoord(az=az*u.rad, alt=el*u.rad, frame=self.frame(times)).icrs
+            ra, dec = sky.ra.rad, sky.dec.rad
+        # Follow the same meridian across either pole. At the pole itself
+        # the declared RA defines the north tangent.
+        d = np.asarray(dec) + np.array([[0], [1], [-1]]) * np.deg2rad(1/60)
+        crossed = np.abs(d) > math.pi/2
+        sky = SkyCoord(ra=(ra + math.pi*crossed)*u.rad,
+                       dec=np.where(crossed, np.sign(d)*math.pi - d, d)*u.rad, frame="icrs")
+        horizon = sky.transform_to(self.frame(times))
+        a, e = horizon.az.rad, horizon.alt.rad
+        w, north, south = np.stack([np.cos(e)*np.sin(a), np.cos(e)*np.cos(a), np.sin(e)], axis=-1)
+        if len(direction) == 3:
+            w[:] = [math.cos(el)*math.sin(az), math.cos(el)*math.cos(az), math.sin(el)]
+        east = np.cross(north - south, w)
+        norm = np.linalg.norm(east, axis=-1, keepdims=True)
+        require(np.all(norm > 1e-8), "degenerate UVW tangent")
+        east /= norm
+        return np.stack([east, np.cross(w, east), w], axis=1), predicted
+
+    def project(self, first, last, detail):
+        phase = phase_center(detail.get("visibility_phase_center"))
+        runs = detail["valid_runs"]
+        tags = set()
+        for run in runs:
+            for board, context in zip(self.contract["boards"], run["contexts"], strict=True):
+                if context is not None and any(valid and self.contract["inputs"][i]["board_id"] == board["board_id"]
+                                               for i, valid in enumerate(run["valid_inputs"])):
+                    tags.add(int(context["model_tag"]))
+        require(not tags or (phase[1] is not None and tags == {unsigned(phase[1])}),
+                "contributing SPEC model revisions differ from the scheduled phase center")
+        centroid, exposure = map(np.array, zip(*(self.coverage(runs, b, first, last-first)
+                                                  for b in self.blocks)))
+        unique, index = np.unique(centroid.ravel(), return_inverse=True)
+        basis, predicted = self.basis(first, unique, phase[0])
+        uvw = np.einsum("bnij,nj->bni", basis[index.reshape(centroid.shape)], self.baselines)
+        return phase, centroid, exposure, uvw, predicted
 
     def coverage(self, runs, block, first, span):
         samples = np.zeros_like(self.indices, dtype=np.int64)
@@ -242,13 +307,14 @@ def write_columns(table, first, columns):
 
 
 class MeasurementSet:
-    def __init__(self, path, manifest):
+    def __init__(self, path, manifest, geometry=None):
         self.path = Path(path)
         require(not os.path.lexists(self.path), "Measurement Set already exists")
-        self.geometry = Geometry(manifest["contract"])
+        self.geometry = geometry or Geometry(manifest["contract"])
         self.options = self.geometry.options
         self.fields = {}
         self.products = 0
+        self.prediction_used = False
         self.ms = tables.default_ms(str(self.path), tables.maketabdesc([
             tables.makearrcoldesc("DATA", 0j, ndim=2, valuetype="complex"),
             tables.makearrcoldesc("WEIGHT_SPECTRUM", 0., ndim=2, valuetype="float"),
@@ -261,6 +327,7 @@ class MeasurementSet:
         self.ms.putcolkeyword("FLAG_CATEGORY", "CATEGORY", ["XENGINE_INPUT_QUALITY"])
         self.ms.putkeyword("XENGINE_MANIFEST", json.dumps(manifest, separators=(",", ":")))
         self.ms.putkeyword("XENGINE_UVW_MODEL", UVW_MODEL)
+        self.ms.putkeyword("XENGINE_UVW_INFO", json.dumps(self.geometry.info))
         self.ms.putkeyword("XENGINE_UTC_ORIGIN", self.geometry.utc_origin)
         self.ms.putkeyword("XENGINE_TIME_REFERENCE",
                            "TIME is interval midpoint. TIME_CENTROID weights spectrum centers by joint per-correlation counts.")
@@ -351,7 +418,7 @@ class MeasurementSet:
         self.fields[key] = index
         return index
 
-    def row(self, payload):
+    def row(self, payload, rejected=None):
         g = self.geometry
         first, last, dump, metadata_size = struct.unpack_from("<QQQI", payload)
         cells = 256 * len(g.blocks) * g.npair
@@ -361,16 +428,8 @@ class MeasurementSet:
         metadata = payload[28 + cells * 28:]
         require(len(metadata) == metadata_size, "invalid MS row provenance size")
         detail = json.loads(metadata)
-        phase = phase_center(detail.get("visibility_phase_center"))
-        runs = detail["valid_runs"]
-        tags = set()
-        for run in runs:
-            for board, context in zip(g.contract["boards"], run["contexts"], strict=True):
-                if context is not None and any(valid and g.contract["inputs"][i]["board_id"] == board["board_id"]
-                                               for i, valid in enumerate(run["valid_inputs"])):
-                    tags.add(int(context["model_tag"]))
-        require(not tags or (phase[1] is not None and tags == {unsigned(phase[1])}),
-                "contributing SPEC model revisions differ from the scheduled phase center")
+        phase, centers, exposures, uvw, predicted = g.project(first, last, detail)
+        self.prediction_used |= predicted
         span = last - first
         field = self.field(phase, first, span / 2)
         time_mid = float(g.utc_day(first, span / 2) * DAY)
@@ -381,16 +440,23 @@ class MeasurementSet:
             im = np.where(g.available[:, None, :], selected[..., 1] * g.conjugate[:, None, :], 0)
             count = np.where(g.available[:, None, :], counts[sl][:, g.indices].transpose(1, 0, 2), 0).astype(np.int64)
             original_flags = np.where(g.available[:, None, :], flags[sl][:, g.indices].transpose(1, 0, 2), 1).astype(np.int64)
-            bad = (original_flags != 0) | (count == 0)
+            # Rust validates counts and classifies the original per-input
+            # runs. A raw flag remains evidence even for a usable mean.
+            if rejected is None or detail.get("schema") != "xengine.valid-runs.v1":
+                bad = (original_flags != 0) | (count == 0)
+            else:
+                mask = np.zeros(g.npair, dtype=bool)
+                mask[rejected.get(str(block), [])] = True
+                bad = (count == 0) | mask[g.indices][:, None, :]
             mean = np.divide(re + 1j * im, count, out=np.zeros(count.shape, dtype=np.complex128), where=count > 0)
             weights = np.where(bad, 0, count).astype(np.float32)
             weight = weights.mean(axis=1)
             sigma = np.divide(1., np.sqrt(weight), out=np.zeros_like(weight), where=weight > 0)
-            centroid, exposure = g.coverage(runs, block, first, span)
+            centroid, exposure = centers[spw], exposures[spw]
             def constant(item):
                 return [item] * g.nbl
             write_columns(self.ms, self.ms.nrows(), {
-                "UVW": g.uvw(first, centroid, phase[0]), "TIME": constant(time_mid),
+                "UVW": uvw[spw], "TIME": constant(time_mid),
                 "TIME_CENTROID": g.utc_day(first, centroid) * DAY, "INTERVAL": constant(span / RAW_HZ),
                 "EXPOSURE": exposure, "ANTENNA1": g.ant1, "ANTENNA2": g.ant2,
                 "DATA": mean.astype(np.complex64), "FLAG": bad, "FLAG_ROW": bad.all(axis=(1, 2)),
@@ -407,6 +473,7 @@ class MeasurementSet:
         self.products += 1
         self.ms.putkeyword("XENGINE_COMMITTED_PRODUCTS", str(self.products))
         self.ms.flush()
+        return uvw, predicted
 
     def event(self, payload):
         self.putrow(self.provenance, {"KIND": "event", "DUMP_INDEX": "", "JSON": payload.decode()})
@@ -420,6 +487,7 @@ class MeasurementSet:
         g = self.geometry
         with self.subtable("OBSERVATION") as t:
             t.putcell("TIME_RANGE", 0, [float(g.utc_day(s, 0) * DAY) for s in (g.start, unsigned(end))])
+        self.ms.putkeyword("XENGINE_IERS_PREDICTION_USED", self.prediction_used)
         self.ms.putkeyword("XENGINE_RECORDING_RESULT", json.dumps(result, separators=(",", ":")))
         self.flush()
         self.provenance.close()
@@ -433,9 +501,10 @@ class MeasurementSet:
                     os.close(fd)
 
 
-def reply(**value):
+def reply(binary=b"", **value):
     response = json.dumps(value).encode()
     sys.stdout.buffer.write(struct.pack("<I", len(response)) + response)
+    sys.stdout.buffer.write(binary)
     sys.stdout.buffer.flush()
 
 
@@ -448,21 +517,28 @@ def main():
             command = json.loads(reader.read(header_len))
             payload = reader.read(data_len)
             require(len(payload) == data_len, "incomplete worker frame")
+            result = {}
             match command["command"]:
-                case "check":
-                    Geometry(command["contract"])
                 case "open":
-                    writer = MeasurementSet(command["path"], command["manifest"])
+                    writer = MeasurementSet(command["path"], command["manifest"], geometry)
+                case "geometry":
+                    geometry = Geometry(command["contract"], command["write_ms"])
+                    result["info"] = geometry.info
+                case "project":
+                    _, _, _, uvw, predicted = geometry.project(command["first"], command["last"], json.loads(payload))
+                    result.update(binary=uvw.astype("<f8", copy=False).tobytes(), predicted=predicted)
                 case "row":
-                    writer.row(payload)
+                    uvw, predicted = writer.row(payload, command["rejected"])
+                    if command["export"]:
+                        result.update(binary=uvw.astype("<f8", copy=False).tobytes(), predicted=predicted)
                 case "event":
                     writer.event(payload)
                 case "seal":
                     writer.seal(command["end_sample0"], command["result"])
                 case _:
                     raise ValueError("unknown MS worker command")
-            reply(ok=True)
-            if command["command"] in ("check", "seal"):
+            reply(ok=True, **result)
+            if command["command"] == "seal":
                 return
         except Exception as error:
             reply(ok=False, error=str(error)[:800])

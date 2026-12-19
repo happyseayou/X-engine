@@ -266,7 +266,7 @@ fn ms_python() -> Option<String> {
         .ok()
         .unwrap_or_else(|| "python3".into());
     if Command::new(&python)
-        .args(["-B", "-c", "import casacore, erfa"])
+        .args(["-B", "-c", "import casacore, erfa, astropy"])
         .status()
         .is_ok_and(|r| r.success())
     {
@@ -324,6 +324,19 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
                 assert_eq!(reviewed["rows"], 2);
                 assert_eq!(reviewed["complete"], true);
                 let file = hdf5::File::open(&path).unwrap();
+                let uvw = file.dataset("visibility/uvw_m").unwrap();
+                assert_eq!(uvw.shape(), [2, 2, 3, 3]);
+                let coords = uvw.read_raw::<f64>().unwrap();
+                assert_eq!(&coords[0..3], &[0.;3]);
+                assert!((coords[3..6].iter().map(|x|x*x).sum::<f64>().sqrt()-100.).abs()<1e-10);
+                assert_ne!(&coords[21..24], &coords[30..33]);
+                if *mode == "both" {
+                    let output = Command::new(ms.as_ref().unwrap())
+                        .args(["-B","-c", "from casacore.tables import table; import sys; t=table(sys.argv[1],ack=False); sys.stdout.buffer.write(t.getcol('UVW').astype('<f8').tobytes())"])
+                        .arg(path.with_extension("ms")).output().unwrap();
+                    assert!(output.status.success());
+                    assert_eq!(output.stdout, coords.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+                }
                 let offsets=file.dataset("events/index").unwrap().read_raw::<u64>().unwrap();
                 let events=file.dataset("events/bytes").unwrap().read_raw::<u8>().unwrap();
                 let change=offsets.chunks_exact(2).map(|ix|{
@@ -368,6 +381,13 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
                         .unwrap(),
                     flags
                 );
+                drop(uvw);
+                drop(file);
+                // Corrupt a disposable fixture after checking its intact seal.
+                let writable = hdf5::File::open_rw(&path).unwrap();
+                writable.dataset("visibility/uvw_m").unwrap().write_raw(&vec![0.;coords.len()]).unwrap();
+                drop(writable);
+                assert!(review(&path).unwrap_err().to_string().contains("UVW checksum"));
             } else {
                 let output = Command::new(ms.as_ref().unwrap())
                     .args(["-B", "-c", include_str!("verify_ms.py")])
@@ -433,7 +453,7 @@ fn ms_prepare_requires_utc_and_phase_center() {
         return;
     }
     let mut writer = WriterProcess::launch();
-    let (_socket, mut m) = manifest(&writer, 20);
+    let (socket, mut m) = manifest(&writer, 20);
     for bad in ["time", "phase"] {
         let mut invalid = m.clone();
         if bad == "time" {
@@ -460,6 +480,14 @@ fn ms_prepare_requires_utc_and_phase_center() {
     }
     m.contract.time_kind = "relative".into();
     writer.arm(&m, "hdf5");
+    let publisher = Publisher::start(socket, &m, vec![]).unwrap();
+    publisher.row(product(&m, 0, 4, 1, false));
+    publisher.finish(EndReason::Stopped);
+    let status = writer.wait_for(&["SEALED"]);
+    let file = hdf5::File::open(status["files"][0]["path"].as_str().unwrap()).unwrap();
+    assert!(!file.link_exists("visibility/uvw_m"));
+    let events = file.dataset("events/bytes").unwrap().read_raw::<u8>().unwrap();
+    assert!(String::from_utf8(events).unwrap().contains("uvw_unavailable"));
 }
 
 #[test]
@@ -590,7 +618,7 @@ fn stalled_storage_preserves_ms_partial_without_blocking_the_publisher() {
             fs::write(&path, format!(r#"#!/usr/bin/env python3
 import os
 import sys
-backend = sys.argv[-1].replace("writer.row(payload)", "__import__('time').sleep(4); writer.row(payload)")
+backend = sys.argv[-1].replace("uvw, predicted = writer.row(", "__import__('time').sleep(4); uvw, predicted = writer.row(")
 interpreter = {interpreter}
 os.execvp(interpreter, [interpreter, *sys.argv[1:-1], backend])
 "#)).unwrap();
@@ -669,4 +697,114 @@ fn output_stem_is_bound_to_manifest_and_cannot_redirect_products() {
     m.contract.science["metadata"]["file_name"] = json!("长测 01");
     assert_eq!(product_stem(&m.contract).unwrap(), "长测 01");
     assert_ne!(m.sha256().unwrap(), old_hash);
+}
+
+// A complete 8000-spectrum window. The integer delay increases at spectrum
+// 107, so PFB windows labelled 100 through 107 must be excluded.
+fn guard_fixture(m: &mut Manifest) -> Row {
+    let end = ORIGIN + 8000 * STEP;
+    let c = &mut m.contract;
+    c.end_sample0 = end.to_string();
+    c.integration_spectra = Some("8000".into());
+    let rate = 1i64 << 22;
+    let delay = (1i64 << 47) - rate * 107 * STEP as i64;
+    let channels: Vec<_> = (0..8).map(|adc| json!({"adc":adc,
+        "delay_q48":delay.to_string(),"delay_rate_q48":rate.to_string()})).collect();
+    c.science["metadata"]["receiver_models"] = json!([{"board_id":1,"session_id":"91",
+        "configuration_crc32":99,"time_mapping_id":"42","segments":[{"segment_id":"11",
+        "revision_id":"1","reference_sample0":ORIGIN.to_string(),"valid_until_sample0":end.to_string(),
+        "channels":channels}]}]);
+    let mut row = Arc::unwrap_or_clone(product(m, 0, 1, 1, false));
+    row.end = end;
+    row.count.fill(7992);
+    row.flags.fill(2);
+    for x in &mut row.sum { *x *= 7992; }
+    let mut runs = vec![];
+    for block in [15, 0] {
+        for (at,n,ok) in [(0,100,true),(100,8,false),(108,7892,true)] {
+            runs.push(json!({"first_sample0":(ORIGIN+at*STEP).to_string(),"spectra":n,"block":block,
+                "valid_inputs":vec![u8::from(ok);4],"flags":vec![if ok {0}else{2};4],
+                "packet_correction_flags":[if ok {1}else{2}],
+                "contexts":[{"correction_id":11,"model_tag":1,"effective_sample0":ORIGIN,
+                "configuration_crc32":99,"model_reference_sample0":ORIGIN,"model_valid_until_sample0":end,
+                "independent":{"receive_session_id":91,"time_mapping_id":42,"independent_quality":17179869184u64,
+                "time_anchor_sample0":0,"time_anchor_tai_seconds":0,"time_anchor_tai_fraction_ns":0,
+                "source_reference_sample0":0,"source_valid_until_sample0":0}}]}));
+        }
+    }
+    row.provenance["integration_spectra"] = json!("8000");
+    row.provenance["expected_spectra"] = json!(8000);
+    row.provenance["valid_runs"] = json!(runs);
+    row
+}
+
+#[test]
+fn quality_requires_actual_matching_guard_and_applies_threshold_per_block() {
+    use xengine_output::quality::Quality;
+    let writer = WriterProcess::launch();
+    let (_socket, mut m) = manifest(&writer, 81);
+    let row = guard_fixture(&mut m);
+    let assess = |r: &Row| {
+        let mut q = Quality::new(&m.contract).unwrap();
+        let reject = q.observe(&m.contract, r).unwrap();
+        (q.grade(),reject)
+    };
+    assert_eq!(assess(&row).0,"PASS");
+    for flag in [0,1,4,32,64,66] {
+        let mut bad = row.clone();
+        bad.provenance["valid_runs"][1]["packet_correction_flags"] = json!([flag]);
+        let (grade,reject) = assess(&bad);
+        assert_eq!(grade,"FAIL");
+        assert_eq!(reject.len(),1);
+        assert_eq!(reject[&15].len(),10);
+    }
+    let mut bad = row.clone();
+    bad.provenance["valid_runs"][1]["contexts"][0]["model_tag"] = json!(2);
+    assert_eq!(assess(&bad).0,"FAIL");
+    let mut bad = row.clone();
+    bad.provenance["valid_runs"][1]["first_sample0"] = json!((ORIGIN+101*STEP).to_string());
+    assert_eq!(assess(&bad).0,"FAIL");
+    let mut missing = row.clone();
+    missing.provenance["valid_runs"][1]["flags"] = json!([1,1,1,1]);
+    missing.provenance["valid_runs"][1]["contexts"] = json!([null]);
+    missing.provenance["valid_runs"][1]["packet_correction_flags"] = json!([null]);
+    missing.flags[..2560].fill(1);
+    assert_eq!(assess(&missing).0,"WARN");
+    for (count,grade) in [(7600,"WARN"),(7599,"DEGRADED"),(0,"DEGRADED")] {
+        missing.count[..2560].fill(count);
+        assert_eq!(assess(&missing).0,grade);
+    }
+    m.contract.science["metadata"]["receiver_models"]=json!([]);
+    let mut q=Quality::new(&m.contract).unwrap();
+    q.observe(&m.contract,&row).unwrap();
+    assert_eq!(q.grade(),"FAIL");
+}
+
+#[test]
+fn protected_delay_step_keeps_raw_flags_and_weights_in_both_products() {
+    let Some(python)=ms_python() else {return};
+    let mut writer=WriterProcess::launch();
+    let (socket,mut m)=manifest(&writer,82);
+    let row=guard_fixture(&mut m);
+    writer.arm(&m,"both");
+    let publisher=Publisher::start(socket,&m,vec![]).unwrap();
+    publisher.row(Arc::new(row));
+    publisher.finish(EndReason::Completed);
+    let status=writer.wait_for(&["SEALED"]);
+    assert_eq!(status["acquisition_result"],"PASS");
+    assert_eq!(status["quality"]["expected_guard_loss"],"160");
+    let files=status["files"].as_array().unwrap();
+    let path=|fmt|files.iter().find(|f|f["format"]==fmt).unwrap()["path"].as_str().unwrap();
+    let review=review(std::path::Path::new(path("hdf5"))).unwrap();
+    assert_eq!(review["quality"],status["quality"]);
+    assert!(Command::new(python).args(["-B","-c",r#"
+import sys,json
+from casacore.tables import table
+with table(sys.argv[1],ack=False) as t:
+    assert not t.getcol('FLAG').any() and not t.getcol('FLAG_ROW').any()
+    assert (t.getcol('XENGINE_FLAGS') == 2).all()
+    for name in ('WEIGHT','WEIGHT_SPECTRUM','XENGINE_VALID_COUNT'):
+        assert (t.getcol(name) == 7992).all()
+    assert json.loads(t.getkeyword('XENGINE_RECORDING_RESULT'))['quality']['grade']=='PASS'
+"#,path("ms")]).status().unwrap().success());
 }

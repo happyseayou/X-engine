@@ -32,6 +32,38 @@ def fixture():
 
 
 class Configuration(unittest.TestCase):
+    def test_right_handed_basis_and_hub_geometric_advance(self):
+        from astropy.coordinates import SkyCoord
+        from astropy.time import Time
+        import astropy.units as u
+        g = ms.Geometry(fixture())
+        offsets = np.array([0., 1e8, 600*ms.RAW_HZ])
+        # Follow independent_model.py with a nonzero reference antenna.
+        times = Time(1700000037, format="unix_tai") + (offsets/ms.RAW_HZ)*u.s
+        antennas = np.array([[11., -6., 1.], [5., 9., 13.], [88., 20., 4.]])
+        for dec in [30., -55., 89.9999, -89.9999, 90., -90.]:
+            sky = SkyCoord(ra=123*u.deg, dec=dec*u.deg, frame="icrs")
+            basis, _ = g.basis(0, offsets, np.deg2rad([123, dec]))
+            np.testing.assert_allclose(basis @ basis.transpose(0, 2, 1),
+                                       np.broadcast_to(np.eye(3), basis.shape), atol=2e-14)
+            np.testing.assert_allclose(np.linalg.det(basis), 1., atol=2e-14)
+            coords = sky.transform_to(g.frame(times))
+            a, e = coords.az.rad, coords.alt.rad
+            directions = np.stack([np.cos(e)*np.sin(a), np.cos(e)*np.cos(a), np.sin(e)], axis=-1)
+            delays = directions @ (antennas-antennas[0]).T / 299792458.
+            np.testing.assert_allclose(basis[:, 2] @ (antennas[2]-antennas[1]),
+                                       (delays[:, 2]-delays[:, 1])*299792458., atol=1e-9, rtol=0)
+            if abs(dec) < 89:
+                east = sky.directional_offset_by(90*u.deg, 1*u.arcmin).transform_to(g.frame(times))
+                self.assertTrue(np.all(np.sum(east.cartesian.xyz.value[[1,0,2]].T*basis[:,0], axis=1)>0))
+
+    def test_fixed_horizon_and_eop_bounds(self):
+        g = ms.Geometry(fixture())
+        basis, _ = g.basis(0, [0, 3600*ms.RAW_HZ], g.phase[0])
+        np.testing.assert_allclose(basis[:, 2], [[0, -2**-.5, 2**-.5]]*2, atol=1e-15)
+        with self.assertRaisesRegex(ValueError, 'IERS coverage'):
+            g.epoch(0, 4*365*86400*ms.RAW_HZ)
+
     def test_metadata_and_horizon_phase_center_are_written_to_real_ms(self):
         contract = fixture()
         geometry = ms.Geometry(contract)

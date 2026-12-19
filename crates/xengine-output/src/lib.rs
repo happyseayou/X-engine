@@ -1,3 +1,4 @@
+pub mod quality;
 pub mod node_pipeline;
 pub mod observation;
 pub mod visibility;

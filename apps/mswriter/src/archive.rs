@@ -24,7 +24,7 @@ pub struct Capture {
     rows: u64,
     last_dump: Option<u64>,
     revision: Option<u64>,
-    flagged: bool,
+    quality: xengine_output::quality::Quality,
     files: Vec<Value>,
 }
 
@@ -77,27 +77,24 @@ impl Capture {
         Ok(())
     }
 
-    pub fn open(args: Args, saved: Saved) -> Result<Self> {
+    pub fn open(args: Args, saved: Saved, mut ms: Option<Ms>) -> Result<Self> {
         Self::validate_paths(&args, &saved)?;
         let contract = &saved.manifest.contract;
         let stem = observation::product_stem(contract)?;
         let root = args.root.join("observations");
         let mut files = Vec::new();
         let mut ms_paths = None;
-        let ms = if saved.format.ms() {
+        if saved.format.ms() {
             let dir = root.join(&contract.observation_id);
             fs::create_dir_all(&dir)?;
             let partial = dir.join(format!("{stem}.ms.partial"));
             let final_path = dir.join(format!("{stem}.ms"));
-            let ms = Ms::open(&args.python, args.io_timeout(), &partial, &saved.manifest)?;
+            ms.as_mut().context("missing prepared MS worker")?.open(&partial, &saved.manifest)?;
             files.push(json!({"format":"ms","schema":"Measurement Set v2","state":"PARTIAL","path":partial}));
             ms_paths = Some((partial, final_path));
-            Some(ms)
-        } else {
-            None
-        };
+        }
         let hdf5 = if saved.format.hdf5() {
-            let mut file = Writer::create(&root, contract.clone())?;
+            let mut file = Writer::create_with_uvw(&root, contract.clone(), ms.is_some())?;
             files.push(json!({"format":"hdf5","schema":"xengine.node-observation.v2","state":"PARTIAL",
                 "path":root.join(&contract.observation_id).join(format!("{stem}.h5.partial"))}));
             file.event(
@@ -114,6 +111,11 @@ impl Capture {
                 "start_sample0":contract.start_sample0,"end_sample0":contract.end_sample0,
                 "receiver_observation_id":contract.science["receiver_observation_id"]}),
             )?;
+            if let Some(worker) = &ms {
+                file.event(&json!({"type":"uvw_model","info":worker.info}))?;
+            } else {
+                file.event(&json!({"type":"uvw_unavailable","reason":Ms::unavailable(&saved.manifest)}))?;
+            }
             Some(file)
         } else {
             None
@@ -121,6 +123,7 @@ impl Capture {
         let next_sample0 = saved.manifest.window()?.0;
         Ok(Self {
             args,
+            quality: xengine_output::quality::Quality::new(contract)?,
             saved,
             hdf5,
             ms,
@@ -129,7 +132,7 @@ impl Capture {
             rows: 0,
             last_dump: None,
             revision: None,
-            flagged: false,
+
             files,
         })
     }
@@ -185,7 +188,7 @@ impl Capture {
                             }
                         }
                         json!({"state":"FAILED","recording_integrity":"FAIL",
-                            "acquisition_result":if self.flagged {json!("FAIL")}else{Value::Null},
+                            "acquisition_result":if self.quality.grade()!="PASS" {json!("FAIL")}else{Value::Null},
                             "error":outcome.err().map(|e|format!("{e:#}")).unwrap_or_else(||"UDP receiver worker panicked".into())})
                     }
                 };
@@ -224,6 +227,7 @@ impl Capture {
                     }
                     Kind::Event => {
                         let event: Value = serde_json::from_slice(&message.bytes)?;
+                        self.quality.event(&event);
                         ensure!(event.is_object(), "visibility event must be an object");
                         if let Some(hdf5) = &mut self.hdf5 {
                             // Locate loaded-model evidence in the ordered stream. Offline
@@ -232,7 +236,7 @@ impl Capture {
                             event["before_row"] = json!(self.rows.to_string());
                             hdf5.event(&event)?;
                         }
-                        if let Some(ms) = &mut self.ms {
+                        if let Some(ms) = self.ms.as_mut().filter(|_| self.saved.format.ms()) {
                             ms.event(&message.bytes)?;
                         }
                     }
@@ -272,7 +276,7 @@ impl Capture {
     }
 
     fn row(&mut self, bytes: &[u8]) -> Result<()> {
-        let row = decode_row(bytes, self.saved.manifest.cells())?;
+        let mut row = decode_row(bytes, self.saved.manifest.cells())?;
         ensure!(
             self.last_dump
                 .is_none_or(|prior| prior.checked_add(1) == Some(row.dump_index)),
@@ -291,18 +295,23 @@ impl Capture {
             row.start == self.next_sample0,
             "missing or overlapping visibility window"
         );
-        if let Some(hdf5) = &mut self.hdf5 {
-            hdf5.append_reindexed(&row)?;
-        } else {
+        if self.hdf5.is_none() || row.flags.iter().any(|&v| v != 0) {
             observation::validate_row(&self.saved.manifest.contract, &row, self.next_sample0)?;
         }
+        let rejected = self.quality.observe(&self.saved.manifest.contract, &row)?;
         if let Some(ms) = &mut self.ms {
-            ms.row(bytes)?;
+            let values = ms.row(bytes, &rejected, &mut row, self.saved.format.ms(), self.hdf5.is_some())?;
+            if let Some(file) = &mut self.hdf5 {
+                file.append_uvw(&mut row, &values)?;
+            }
+        }
+        if let Some(hdf5) = &mut self.hdf5 {
+            hdf5.append_reindexed(&row)?;
         }
         self.next_sample0 = row.end;
         self.last_dump = Some(row.dump_index);
         self.revision = Some(revision);
-        self.flagged |= row.flags.iter().any(|flag| *flag != 0);
+
         self.rows += 1;
         Ok(())
     }
@@ -325,9 +334,9 @@ impl Capture {
         );
         let reason = terminal.reason.as_str();
         let result = json!({"state":"SEALED","reason":reason,"coverage":if complete {"COMPLETE"}else{"PARTIAL"},
-            "recording_integrity":"PASS","acquisition_result":if self.flagged {"FAIL"}else if complete {"PASS"}else{"ABORTED"},
+            "recording_integrity":"PASS","acquisition_result":self.quality.result(complete),"quality":self.quality.report(),
             "science_qualification":"not_assessed"});
-        if let Some(mut ms) = self.ms.take() {
+        if let Some(mut ms) = self.ms.take().filter(|_| self.saved.format.ms()) {
             ms.seal(&terminal.next_sample0, &result)?;
             drop(ms);
             let (partial, path) = self.ms_paths.as_ref().unwrap();

@@ -44,6 +44,9 @@ for item in sys.argv[2:]:
     if sha(pathlib.Path(item))+'  '+item not in pathlib.Path('binary.sha256').read_text().splitlines():sys.exit('unverified candidate: '+item)
     subprocess.run(['./'+item,'--help'],stdout=subprocess.DEVNULL,check=True)
 CHECK
+if [[ ${#binaries[@]} -gt 1 ]]; then
+  bash "$script_dir/install_current_writer.sh" --check-python
+fi
 for binary in "${binaries[@]}"; do
   sudo -n install -o root -g root -m 755 "$binary" "$current/bin/.$binary.install"
   sudo -n mv -T "$current/bin/.$binary.install" "$current/bin/$binary"

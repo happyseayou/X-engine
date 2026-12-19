@@ -30,7 +30,7 @@ pub struct Writer {
     rows: usize,
     end: u64,
     root: Sha256,
-    acquisition_failed: bool,
+    quality: crate::quality::Quality,
     commit_rows: usize,
     pending_commits: Vec<u64>,
     profiling: bool,
@@ -98,6 +98,17 @@ fn durable(file: &hdf5::File, path: &Path) -> Result<()> {
     file.flush()?;
     fs::File::open(path)?.sync_all()?;
     Ok(())
+}
+fn uvw_shape(c: &Contract) -> [usize; 3] {
+    let n = c.inputs.iter().map(|i| &i.antenna)
+        .collect::<std::collections::BTreeSet<_>>().len();
+    [c.bins().len() / 256, n * (n + 1) / 2, 3]
+}
+
+fn uvw_digest(values: &[f64]) -> String {
+    let mut hash = Sha256::new();
+    for v in values { hash.update(v.to_le_bytes()); }
+    hex::encode(hash.finalize())
 }
 fn hash_row(row: &Row) -> Result<[u8; 32]> {
     hash_row_indexed(row,row.dump_index)
@@ -255,7 +266,12 @@ pub fn product_stem(c: &Contract) -> Result<&str> {
 
 impl Writer {
     pub fn create(root: &Path, c: Contract) -> Result<Self> {
+        Self::create_with_uvw(root, c, false)
+    }
+
+    pub fn create_with_uvw(root: &Path, c: Contract, uvw: bool) -> Result<Self> {
         c.validate()?;
+        let quality = crate::quality::Quality::new(&c)?;
         let commit_ms=c.science.get("archive_commit_ms").map(|v|v.as_u64().context("archive_commit_ms must be integer")).transpose()?.unwrap_or(u64::from(c.dump_ms));
         ensure!(c.integration_spectra.is_some() || commit_ms>=u64::from(c.dump_ms) && commit_ms<=1000 && commit_ms%u64::from(c.dump_ms)==0,
             "archive commit interval must be a dump multiple up to 1000 ms");
@@ -328,6 +344,9 @@ impl Writer {
         dataset::<u64>(&file, "integrity/commits", &[3])?;
         dataset::<u8>(&file, "integrity/block_sha256", &[32])?;
         dataset::<u8>(&file, "integrity/seal", &[])?;
+        if uvw {
+            dataset::<f64>(&file, "visibility/uvw_m", &uvw_shape(&c))?;
+        }
         file.start_swmr()?;
         durable(&file, &partial)?;
         fs::File::open(&dir)?.sync_all()?;
@@ -338,11 +357,12 @@ impl Writer {
             file,
             partial,
             final_path,
+            quality,
             contract: c,
             rows: 0,
             end,
             root: root_hash,
-            acquisition_failed: false,
+
             commit_rows,
             pending_commits: Vec::new(),
             last_commit: std::time::Instant::now(),
@@ -351,6 +371,13 @@ impl Writer {
             timing_ns: [0;4],
         })
     }
+    pub fn append_uvw(&mut self, row: &mut Row, values: &[f64]) -> Result<()> {
+        ensure!(values.iter().all(|x| x.is_finite()), "nonfinite UVW");
+        ensure!(append(&self.file, "visibility/uvw_m", values, 1)? == self.rows, "UVW index mismatch");
+        row.provenance["uvw_sha256"] = json!(uvw_digest(values));
+        Ok(())
+    }
+
     pub fn append(&mut self, r: &Row) -> Result<()> {
         self.append_indexed(r,r.dump_index)
     }
@@ -364,7 +391,7 @@ impl Writer {
         validate_row_indexed(&self.contract, r, self.end,dump_index)?;
         if let Some(t)=began {self.timing_ns[0]+=t.elapsed().as_nanos();}
         let began=self.profiling.then(std::time::Instant::now);
-        self.acquisition_failed |= r.flags.iter().any(|f| *f != 0);
+        self.quality.observe(&self.contract,r)?;
         let hash = hash_row_indexed(r,dump_index)?;
         if let Some(t)=began {self.timing_ns[1]+=t.elapsed().as_nanos();}
         let began=self.profiling.then(std::time::Instant::now);
@@ -429,6 +456,13 @@ impl Writer {
     }
     pub fn event(&mut self, event: &Value) -> Result<()> {
         ensure!(event.is_object(), "event must be an object");
+        let mut positioned;
+        let event = if event["type"] == "model_loaded" {
+            positioned = event.clone();
+            positioned["before_row"] = json!(self.rows.to_string());
+            &positioned
+        } else {event};
+        self.quality.event(event);
         let bytes = serde_json::to_vec(event)?;
         let offset = append(&self.file, "events/bytes", &bytes, bytes.len())?;
         append(
@@ -450,7 +484,7 @@ impl Writer {
             && self.end == decimal(&self.contract.end_sample0)?
             && reason == "completed";
 
-        let result = json!({"scope":"node","complete":complete,"reason":reason,"rows":self.rows,"end_sample0":self.end.to_string(),"cluster_complete":null,"acquisition_result":if self.acquisition_failed {"FAIL"} else if complete {"PASS"}else{"ABORTED"},"science_qualification":"not_assessed"});
+        let result = json!({"scope":"node","complete":complete,"reason":reason,"rows":self.rows,"end_sample0":self.end.to_string(),"cluster_complete":null,"acquisition_result":self.quality.result(complete),"quality":self.quality.report(),"science_qualification":"not_assessed"});
         let bytes = serde_json::to_vec(&result)?;
         append(&self.file, "observation/result", &bytes, bytes.len())?;
         let mut h = self.root;
@@ -585,6 +619,17 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
     h.update(&bytes);
     let rows = f.dataset("integrity/commits")?.shape()[0];
     let mut end = decimal(&c.start_sample0)?;
+    let has_uvw = f.link_exists("visibility/uvw_m");
+    if has_uvw {
+        let shape = f.dataset("visibility/uvw_m")?.shape();
+        ensure!(shape.get(1..) == Some(uvw_shape(&c).as_slice()) && shape[0] >= rows,
+                "UVW shape mismatch");
+    }
+    let mut quality = crate::quality::Quality::new(&c)?;
+    let event_index = f.dataset("events/index")?.read_raw::<u64>()?;
+    let events = f.dataset("events/bytes")?;
+    let mut pending = event_index.chunks_exact(2);
+    let mut next_event = None;
     let mut provenance_end = 0u64;
     for i in 0..rows {
         let idx = read::<u64>(&f, "provenance/index", i, 1)?;
@@ -604,6 +649,11 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
                 ensure!(read::<u64>(&f,&format!("time/{name}"),i,1)?==[value],"v2 metadata mismatch: {name}");
             }
         }
+        ensure!(has_uvw == r.provenance.get("uvw_sha256").is_some(), "missing UVW data or digest");
+        if has_uvw {
+            let uvw = read::<f64>(&f, "visibility/uvw_m", i, 1)?;
+            ensure!(r.provenance["uvw_sha256"] == uvw_digest(&uvw), "UVW checksum mismatch");
+        }
         let hash = hash_row(&r)?;
         ensure!(
             read::<u8>(&f, "integrity/block_sha256", i, 1)? == hash,
@@ -613,6 +663,23 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
             read::<u64>(&f, "integrity/commits", i, 1)? == [i as u64, r.start, r.end],
             "commit identity mismatch"
         );
+        // Apply only evidence delivered before this integration. Historical
+        // events without a row position cannot authorize a guard exemption.
+        loop {
+            if next_event.is_none() {
+                let Some(ix) = pending.next() else { break };
+                let end = ix[0].checked_add(ix[1]).context("event index overflow")?;
+                if allow_partial && end > events.size() as u64 {break}
+                let bytes = events.read_slice_1d::<u8,_>(usize::try_from(ix[0])?..usize::try_from(end)?)?;
+                let e: Value = serde_json::from_slice(bytes.as_slice().context("event layout")?)?;
+                if e["type"] != "model_loaded" {continue}
+                let Some(at) = e["before_row"].as_str().and_then(|v|v.parse::<usize>().ok()) else {continue};
+                next_event = Some((at,e));
+            }
+            if next_event.as_ref().unwrap().0 > i {break}
+            quality.event(&next_event.take().unwrap().1);
+        }
+        quality.observe(&c,&r)?;
         visit(&c,&r)?;
         end = r.end;
         h.update(hash);
@@ -623,6 +690,9 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
             json!({"status":"UNSEALED","observation_id":c.observation_id,"node_id":c.node_id,"complete":false,"committed_rows":rows,
             "committed_end_sample0":end.to_string(),"uncommitted_tail_ignored":true,"science_qualification":"not_assessed"}),
         );
+    }
+    if has_uvw {
+        ensure!(f.dataset("visibility/uvw_m")?.shape()[0] == rows, "uncommitted UVW tail");
     }
     ensure!(
         !result.is_empty(),
@@ -642,8 +712,7 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
         f.dataset("provenance/bytes")?.size() as u64 == provenance_end,
         "uncommitted provenance tail"
     );
-    let event_index = f.dataset("events/index")?.read_raw::<u64>()?;
-    let events=f.dataset("events/bytes")?;
+
     for value in &event_index {h.update(value.to_le_bytes());}
     let mut event_end = 0usize;
     for index in event_index.chunks_exact(2) {
@@ -687,8 +756,13 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
             == c.pairs().iter().flatten().copied().collect::<Vec<_>>(),
         "baseline map mismatch"
     );
+    let report = quality.report();
+    if value.get("quality").is_some() {
+        ensure!(value["quality"] == serde_json::from_slice::<Value>(&serde_json::to_vec(&report)?)?
+            && value["acquisition_result"] == quality.result(value["complete"] == true), "quality summary mismatch");
+    }
     Ok(
-        json!({"status":"PASS","observation_id":c.observation_id,"node_id":c.node_id,"complete":value["complete"],"rows":rows,"bins":c.bins().len(),"pairs":c.pairs().len(),"scope":"node","cluster_complete":null,"acquisition_result":value["acquisition_result"]}),
+        json!({"status":"PASS","observation_id":c.observation_id,"node_id":c.node_id,"complete":value["complete"],"rows":rows,"bins":c.bins().len(),"pairs":c.pairs().len(),"scope":"node","cluster_complete":null,"acquisition_result":value["acquisition_result"],"quality":report,"reassessed_acquisition_result":quality.result(value["complete"]==true)}),
     )
 }
 

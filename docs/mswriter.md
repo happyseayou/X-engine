@@ -21,7 +21,7 @@ target/debug/mswriter --data-bind 127.0.0.1:51000 --root /tmp/mswriter-example \
   --python /tmp/mswriter-python/bin/python
 ```
 
-The Python dependencies are used by `ms` and `both`. HDF5 uses the Rust archive library.
+Install the pinned Python requirements for all formats with UVW. The writer prepares one Python worker per recording and reuses it at start. Rust writes HDF5 directly. In HDF5-only mode the worker receives metadata only. Dual output uses the same UVW array for both products.
 
 Use `--cpu N` or `MSWRITER_CPU=N` to pin the writer before it creates the
 Tokio runtime. The command line takes precedence. The writer checks the
@@ -36,7 +36,7 @@ alone does not configure the independent writer.
 Check the executable in the Hub process type before publication. The Spark installation runs `/opt/mswriter/current/bin/mswriter` as a Processor Agent child. Updating `/opt/xengine/current` alone leaves that child on its previous binary. Build with `scripts/build_bgcal.sh` and retain the SHA256 of the resulting `build/current/release.json` from the build log.
 
 1. Seal any active recording, stop the observation through Hub and check that ownership, pending writes, publishers and the independent writer have drained.
-2. Publish X through the usual current-only procedure. Once Hub has started the X service in IDLE, run `bash scripts/install_current_writer.sh "$EXPECTED_RELEASE_SHA256"` on Spark. This updates the independent executable and visibility contract in place and keeps the existing Python environment.
+2. Publish X through the usual current-only procedure. Once Hub has started the X service in IDLE, run `bash scripts/install_current_writer.sh "$EXPECTED_RELEASE_SHA256"` on Spark. First provision the pinned requirements in the build test interpreter and in `/opt/mswriter/current/python`. Run `bash scripts/install_current_writer.sh --check-python` before publishing. The installer checks the existing environment and leaves it in place.
 3. Start a new observation through Hub. Compare `sudo sha256sum /proc/$(pgrep -x mswriter)/exe /opt/xengine/current/bin/mswriter` on this single-writer host. Check a sealed HDF5 file for ordered `before_row` positions and verify offline replay before accepting the installation. Preserve older files as recorded. Do not synthesize missing positions from request times.
 
 A topology edge connects `spark-01.vis_out` to `writer-01.vis_in`. For a two-host example, allocate `192.0.2.10:51001` on the X data interface and `192.0.2.20:51000` on the writer interface. Use the installed data addresses at run time. The writer binds its destination before X begins publishing. With 1500-byte MTU, set `fragment_bytes` to 1200. The default of 8192 requires a path MTU of at least 8324 for these IPv4 datagrams.
@@ -94,15 +94,38 @@ suffixes are allowed. A conflicting existing product or partial blocks preparati
 
 HDF5 uses the existing integer-spectrum v2 writer and seal. `xengine --review-node FILE` checks a completed file. `--review-node-committed` reads a partial file's verified prefix. MS uses a sibling `<stem>.ms` directory. An interrupted recording leaves `.partial` paths and reports the status of each product independently. A request for both formats completes when both products seal. Acquisition flags, transfer and archive integrity, offline review, and scientific qualification retain their own status.
 
-The Measurement Set groups input pairs by physical antenna, then by linear X/Y products. Its spectral windows each represent one contiguous F block. The complex mean uses actual per-cell counts. Flags remain conservative and weights are count-based relative weights for unflagged cells. The `XENGINE_*` columns and provenance subtable retain exact integer sums, joint counts, flags, sample ranges and validity runs. `TIME_CENTROID` is the weighted center of contributing spectrum intervals for the antenna pair and spectral window. `EXPOSURE` is the mean joint effective time across physically present correlator products.
+The Measurement Set groups input pairs by physical antenna, then by linear X/Y products. Its spectral windows each represent one contiguous F block. The complex mean uses actual per-cell counts. The quality policy below selects usable cells and assigns count-based relative weights. The `XENGINE_*` columns and provenance subtable retain exact integer sums, joint counts, flags, sample ranges and validity runs. `TIME_CENTROID` is the weighted center of contributing spectrum intervals for the antenna pair and spectral window. `EXPOSURE` is the mean joint effective time across physically present correlator products.
 
-UVW uses WGS84 and the frozen ENU antenna offsets, the row's ICRS phase center, and the computed time centroid. ERFA uses IAU 2006/2000A with `UT1−UTC=0` and zero polar motion. The file records these assumptions and the UTC source. The writer accepts the Hub's frozen, consistent system PPS mapping or a stated absolute model time anchor such as simulated UTC. It checks the contributing SPEC model tags when selecting FIELD. Relative-only time, a missing phase center, incompatible model identities and unsupported polarization labels require HDF5 or corrected observation metadata.
+### Acquisition quality
+
+The HDF5 result and MS recording result share `quality` (schema `xengine.acquisition-quality.v1`). The ordered model history starts with `science.metadata.receiver_models`. Only completed receiver loads for this observation can extend it. Archive review applies those events at `before_row`, verifies the saved summary and returns the original `acquisition_result` alongside `reassessed_acquisition_result`. Historical products keep their original flags and verdicts.
+
+A protected interval requires packet correction flags exactly 2, matching board, session, time mapping, CRC, model revision, segment and validity bounds. The firmware rounds Q48 to Q16 and then to integer samples, with ties away from zero. A single-sample step must explain the eight PFB spectra ending at that step. Short intervals qualify only when clipped by the integration boundary. Missing or ambiguous evidence for INVALID stays a hard failure. A transition requiring extrapolation beyond the identified segment is conservatively rejected.
+
+The denominator is the actual time span of each integration, including a shortened final window. `science.metadata.min_valid_percent` is an optional integer from 1 through 100, default 95. The writer checks the threshold for each block and input pair. MS keeps the raw flags and counts. An accepted cell gets its actual joint count as WEIGHT_SPECTRUM, with WEIGHT averaged over channels. Rejected cells receive zero weight and FLAG. FLAG_ROW requires all cells in the row to be rejected.
+
+| quality.grade | Condition, highest severity first |
+| --- | --- |
+| FAIL | Unexplained invalidity or unclassified flags |
+| DEGRADED | At least one block and input pair below threshold |
+| WARN | Missing samples, all pairs still above or at threshold |
+| PASS | Full support or only confirmed protection within tolerance |
+
+The legacy acquisition field stays strict for missing data and returns FAIL for WARN, DEGRADED and FAIL. A complete PASS returns PASS. Clean early stops retain ABORTED. File integrity and scientific qualification remain separate. Counts in the summary use one spectrum per block and input pair, including autocorrelations. Each loss contributes once, in priority order of unexpected invalidity, missing support, then guard loss. A missing count alone does not identify the transport fault or the number of dropped datagrams.
+
+### UVW coordinates
+
+For each distinct joint time centroid the worker transforms the ICRS target and the two meridian points one arcminute north and south to vacuum AltAz at the WGS84 site. The target ENU vector defines W. U is the normalized cross product of the north-minus-south difference with W. V is W cross U. Each vector projects the ENU baseline ANTENNA2 minus ANTENNA1 in metres. For fixed Az/El the declared horizon vector defines W exactly. The inverse ICRS transform supplies the tangent at the centroid and FIELD at the interval midpoint. At a celestial pole the declared RA defines the tangent. An empty baseline uses the interval midpoint and retains its invalid visibility flags.
+
+Astropy uses the packaged IERS-A and leap-second files offline. UT1 or polar motion outside table coverage fails the request. The MS keyword `XENGINE_UVW_INFO` and HDF5 event `uvw_model` record model, file hashes, versions, clock source, ordered antenna names and block IDs. The MS keyword `XENGINE_IERS_PREDICTION_USED` summarizes the projected rows at seal. HDF5 records `uvw_iers_prediction` per integration. The geometric check is W = c times (advance2 minus advance1) at the same evaluation time, before instrumental and manual adjustments.
+
+HDF5 `/visibility/uvw_m` is float64, indexed by integration, block in MS spectral-window order, physical antenna pair in upper triangular order including the diagonal, then U, V, W. Use the event's antenna and block lists. The visibility input-pair axis can have a different order and multiplicity. The per-row `uvw_sha256` covers the little-endian UVW bytes in C order and participates in the existing provenance checksum. Review accepts older archives without this extension. Relative time without an absolute anchor, missing geometry or an absent phase center leaves HDF5 with a `uvw_unavailable` event and no UVW dataset. MS requires all three. Invalid declared mappings or inconsistent contributing model tags fail recording with UVW.
 
 Hardware SPEC counters use `time_kind=relative` even when UTC is available. For a `system_pps` observation X validates the frozen `science.sky_time` mapping and its per-board offsets before receiving. The signed common sample anchor is `anchor_raw_sample0 - raw_sample0_offsets[board_id] - local_anchor_sample0 + common_anchor_sample0`. The writer checks that all boards describe the same UTC timeline within 1 ms. A synchronized system clock labels the external PPS seconds. Independent GPS traceability remains unassessed.
 
 The node reports `sky_time_mapping_id` and the latest received `visibility_phase_center` to Hub. MS and dual-format recording require confirmed time and a phase center even with compensation off. The live monitor uses the observation's clock and array. It reports missing evidence and keeps offline examples separate. Changing the clock requires a new observation.
 
-[Machine contract](../config/contracts/visibility-v1.json) · [Measurement Set v2](https://casa.nrao.edu/Memos/229.html) · [ERFA celestial-to-terrestrial transform](https://github.com/liberfa/erfa/blob/master/src/c2t06a.c)
+[Machine contract](../config/contracts/visibility-v1.json) · [Measurement Set v2](https://casa.nrao.edu/Memos/229.html) · [Astropy Earth orientation](https://docs.astropy.org/en/stable/utils/iers.html)
 
 ## Offline verification
 

@@ -113,6 +113,7 @@ impl Saved {
 }
 
 struct Session {
+    worker: Option<ms::Ms>,
     saved: Saved,
     socket: Option<UdpSocket>,
     progress: Option<Arc<Mutex<Progress>>>,
@@ -230,6 +231,7 @@ impl App {
                 );
                 let terminal = read_json(&outcome_path(&args, &saved))?;
                 Ok::<_, anyhow::Error>(Session {
+                    worker: None,
                     saved,
                     socket: None,
                     progress: None,
@@ -316,13 +318,15 @@ impl App {
                 "recording stream UUID was already used"
             );
             Capture::validate_paths(&self.args, &saved)?;
-            if saved.format.ms() {
-                ms::Ms::check(&self.args.python, self.args.io_timeout(), &saved.manifest)
-                    .context("MS metadata or python-casacore preflight")?;
-            }
+            xengine_output::quality::Quality::minimum(&saved.manifest.contract)?;
+            let worker = if saved.format.ms() || ms::Ms::unavailable(&saved.manifest).is_none() {
+                Some(ms::Ms::prepare(&self.args.python, self.args.io_timeout(), &saved.manifest, saved.format.ms())
+                    .context("UVW metadata or Python preflight")?)
+            } else { None };
             let socket = udp::bind(self.args.data_bind)?;
             let checkpoint = atomic_json(&self.args.root.join("recording.json"), &saved);
             let session = Session {
+                worker,
                 saved,
                 socket: checkpoint.is_ok().then_some(socket),
                 progress: None,
@@ -345,10 +349,11 @@ impl App {
             "record/start" => {
                 let socket = s.socket.take().context("writer is not prepared")?;
                 let saved = s.saved.clone();
+                let worker = s.worker.take();
                 s.opening = true;
                 // Release the status lock while casacore/HDF5 create files.
                 drop(guard);
-                let result = Capture::open(self.args.clone(), saved.clone())
+                let result = Capture::open(self.args.clone(), saved.clone(), worker)
                     .and_then(|capture| capture.start(socket));
                 let mut guard = self.session.lock();
                 let s = guard.as_mut().unwrap();
@@ -429,6 +434,7 @@ impl App {
                         "files":s.saved.files_at_failure(&self.args.root), "science_qualification":"not_assessed"});
                     atomic_json(&outcome_path(&self.args, &s.saved), &outcome)?;
                     s.socket.take();
+                    s.worker.take();
                     s.terminal = Some(outcome);
                 }
                 Ok(s.status())

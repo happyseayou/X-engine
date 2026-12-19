@@ -11,7 +11,7 @@ with tables.table(path, ack=False) as ms:
     assert ms.getkeyword("MS_VERSION") == 2.0
     assert ms.getkeyword("XENGINE_UTC_ORIGIN") == sys.argv[2]
     assert ms.getkeyword("XENGINE_COMMITTED_PRODUCTS") == "2"
-    assert "UT1=UTC" in ms.getkeyword("XENGINE_UVW_MODEL")
+    assert "pinned IERS-A" in ms.getkeyword("XENGINE_UVW_MODEL")
     assert json.loads(ms.getkeyword("XENGINE_RECORDING_RESULT"))["acquisition_result"] == "FAIL"
     direction = ms.getcolkeywords("UVW")["MEASINFO"]
     assert direction["Ref"] == "ICRS"
