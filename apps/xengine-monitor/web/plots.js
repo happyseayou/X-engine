@@ -702,6 +702,7 @@ void main() {
   }
 
   effectiveLevels() {
+    if (this.sharedLevels) return this.sharedLevels;
     if (this.rangeOverride && finite(this.rangeOverride[0]) && finite(this.rangeOverride[1])) {
       return this.rangeOverride;
     }
@@ -716,6 +717,7 @@ void main() {
   }
 
   clear() {
+    this.sharedLevels = null;
     this.sequence = null;
     this.count = this.pendingRows = 0;
     this.gaps.clear();

@@ -13,9 +13,26 @@ use xengine_protocol::{CorrectionIdentity, T510SpecHeader};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputScale {
+    #[serde(default, skip_serializing_if = "is_iq16")]
+    pub payload_format: u16,
     pub scale_id: u32,
     pub scale_mode: u16,
     pub fft_shift: u16,
+}
+
+impl From<&T510SpecHeader> for OutputScale {
+    fn from(h: &T510SpecHeader) -> Self {
+        Self {
+            payload_format: h.payload_format,
+            scale_id: h.scale_id,
+            scale_mode: h.scale_mode,
+            fft_shift: h.fft_shift,
+        }
+    }
+}
+
+fn is_iq16(format: &u16) -> bool {
+    *format == xengine_protocol::PAYLOAD_FORMAT_IQ16
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,24 +346,14 @@ impl Recorder {
                 for (combined, flags) in input_flags.iter_mut().zip(&block.flags) {
                     *combined |= flags;
                 }
-                let headers = block
-                    .contexts
-                    .iter()
-                    .map(|h| h.as_ref().map(|h| T510SpecHeader::decode(h)).transpose())
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let headers = &block.contexts;
                 let contexts: Vec<_> = headers
                     .iter()
                     .map(|h| h.as_ref().map(T510SpecHeader::correction_identity))
                     .collect();
                 let output_scales: Vec<_> = headers
                     .iter()
-                    .map(|h| {
-                        h.as_ref().map(|h| OutputScale {
-                            scale_id: h.scale_id,
-                            scale_mode: h.scale_mode,
-                            fft_shift: h.fft_shift,
-                        })
-                    })
+                    .map(|h| h.as_ref().map(OutputScale::from))
                     .collect();
                 let runs = self.runs.entry(block.block).or_default();
                 let packet_correction_flags: Vec<_> = headers
@@ -565,6 +572,11 @@ pub fn validate_coverage(c: &Contract, row: &Row) -> Result<()> {
                         .all(|(scale, context)| scale.is_some() == context.is_some())),
             "actual output scale dimensions/presence differ from board contexts"
         );
+        for (scale, board) in run.output_scales.iter().zip(&c.boards) {
+            if let Some(s) = scale {
+                xengine_protocol::spec_payload_size(board.protocol_version, s.payload_format, s.scale_mode)?;
+            }
+        }
         ensure!(
             ends.get(&run.block)
                 .is_none_or(|&previous| start >= previous),

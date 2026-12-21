@@ -76,12 +76,183 @@ const fallIdentity = { science: null, fast: null };
 function checkFallAxis(kind, bins, key) {
   const prev = waterfallBins[kind];
   if (fallIdentity[kind] !== key || prev.length !== bins.length || bins.some((bin, i) => prev[i] !== bin)) {
-    if (kind === 'fast') falls.fastWaterfall.clear();
-    else { falls.amplitudeWaterfall.clear(); falls.phaseWaterfall.clear(); }
+    clearFall(kind);
     fallIdentity[kind] = key;
     waterfallBins[kind] = bins;
   }
 }
+// Page at the subscription boundary so a large target list does not multiply
+// full-spectrum traffic. Keep the F reference on every page for comparison.
+const fallPanels = {};
+function makeGrid(kind, main, phaseMap, overlay) {
+  const stage = main.canvas.parentElement;
+  const grid = document.createElement('div');
+  grid.className = 'fall-grid';
+  grid.id = kind + 'Grid';
+  const bar = document.createElement('div');
+  bar.className = 'fall-nav';
+  bar.innerHTML = '<button type="button" aria-pressed="true">多路</button><button type="button" aria-pressed="false">单路</button><span></span><button type="button" aria-label="上一组">‹</button><button type="button" aria-label="下一组">›</button>';
+  const [multi, single, status, prev, next] = bar.children;
+  stage.before(bar, grid);
+  const state = fallPanels[kind] = { grid, bar, tiles: [], page: 0, multi: true, status, prev, next };
+  function add(power, phase, axes) {
+    const box = document.createElement('section');
+    const label = document.createElement('div');
+    label.className = 'fall-label';
+    box.append(label, power.canvas.parentElement);
+    grid.append(box);
+    const index = state.tiles.length;
+    state.tiles.push({ box, label, power, phase, axes });
+    for (const wf of [power, phase].filter(Boolean)) bindWaterfallInteraction(wf.canvas, kind, index);
+  }
+  add(main, phaseMap, overlay);
+  state.grow = () => {
+    const box = document.createElement('div');
+    box.className = 'waterfall-stage';
+    function layer(mode) {
+      const canvas = document.createElement('canvas');
+      box.append(canvas);
+      const wf = new Waterfall(canvas, main.capacity, mode);
+      falls[kind + mode + state.tiles.length] = wf;
+      return wf;
+    }
+    const power = layer('power'), phase = phaseMap ? layer('phase') : null;
+    const axes = document.createElement('canvas');
+    axes.className = 'waterfall-overlay';
+    axes.setAttribute('aria-hidden', 'true');
+    box.append(axes);
+    add(power, phase, axes);
+  };
+  function change(multiple, page) {
+    if (paused || (multiple === state.multi && page === state.page)) return;
+    state.page = multiple ? page : 0;
+    state.multi = multiple;
+    multi.setAttribute('aria-pressed', String(multiple));
+    single.setAttribute('aria-pressed', String(!multiple));
+    clearFall(kind);
+    hideTooltip();
+    if (kind === 'science') scienceSequence = '';
+    else fastSequence = '';
+    layoutFalls(kind);
+    updateSubscription(true);
+    dirty = true;
+  }
+  multi.onclick = () => change(true, 0);
+  single.onclick = () => change(false, 0);
+  prev.onclick = () => change(true, state.page - 1);
+  next.onclick = () => change(true, state.page + 1);
+}
+function fallSelection(kind) {
+  const state = fallPanels[kind], fast = kind === 'fast';
+  const ids = fast ? targetIds().filter(id => id !== selected.reference) : baselines;
+  const size = fast ? 3 : 4;
+  const pages = Math.max(1, Math.ceil(ids.length / size));
+  state.page = Math.min(pages - 1, Math.max(0, state.page));
+  const visible = state.multi ? ids.slice(state.page * size, (state.page + 1) * size) : [fast ? selected.spectrum_target : focusKey()];
+  return { pages, ids: fast ? [selected.reference, ...(state.multi ? visible : [])] : visible };
+}
+function plotSelection() {
+  const kind = tab === 'science' && choices.science === 'waterfall' ? 'science' :
+    tab === 'fengine' && choices.fengine === 'fastWaterfall' ? 'fast' : null;
+  if (!kind) return selected;
+  const {ids} = fallSelection(kind);
+  if (kind === 'science') return {...selected, baselines:ids.map(endpoints)};
+  const targets = kind === 'fast' && ids.length > 1 ? ids.slice(1) : ids;
+  return {...selected, targets:targets.join(','), spectrum_target:targets.includes(selected.spectrum_target) ? selected.spectrum_target : targets[0]};
+}
+function layoutFalls(kind) {
+  const state = fallPanels[kind], {ids, pages} = fallSelection(kind);
+  while (state.tiles.length < ids.length) state.grow();
+  const fast = kind === 'fast', phase = !fast && $('fallMode').value === 'phase';
+  state.grid.dataset.count = ids.length;
+  state.prev.hidden = state.next.hidden = !state.multi || pages === 1;
+  state.prev.disabled = paused || !state.page;
+  state.next.disabled = paused || state.page + 1 >= pages;
+  const page = !state.prev.hidden ? ' · 第 ' + (state.page+1) + '/' + pages + ' 组' : '';
+  const text = ids.length + (fast ? ' 路输入' : ' 条基线') + page + (ids.length > 1 ? ' · 共用色阶' : (fast ? ' · 顶部可多选目标' : ' · 顶部可多选基线'));
+  if (state.status.textContent !== text) state.status.textContent = text;
+  state.tiles.forEach((tile,i) => {
+    tile.box.hidden = i >= ids.length;
+    if (tile.box.hidden) return;
+    tile.id = ids[i];
+    const input = fast ? catalog?.inputs?.[tile.id] : null;
+    const name = fast ? '输入 ' + tile.id + (i === 0 ? ' · 参考' : '') : pairLabel(...endpoints(tile.id));
+    const title = name + (input ? '　' + input.antenna + '/' + input.polarization : '');
+    if (tile.label.textContent !== title) tile.label.textContent = title;
+    tile.power.canvas.hidden = phase;
+    if (tile.phase) tile.phase.canvas.hidden = !phase;
+    tile.wf = phase ? tile.phase : tile.power;
+    tile.wf.canvas.setAttribute('aria-label', name + (phase ? ' 相位' : fast ? ' 功率' : ' 幅度') + '瀑布');
+  });
+  return state.tiles.slice(0,ids.length);
+}
+function clearFall(kind) {
+  for (const t of fallPanels[kind].tiles) {
+    t.power.clear(); t.phase?.clear();
+    t.axes.getContext('2d').clearRect(0,0,t.axes.width,t.axes.height);
+  }
+  waterfallBins[kind] = [];
+}
+function feedFalls(kind, product, key) {
+  const tiles = layoutFalls(kind), bins = product.bins || [];
+  checkFallAxis(kind, bins, key + '|' + tiles.map(t => t.id).join(','));
+  if (!bins.length) return;
+  for (const tile of tiles) {
+    const [r,t] = kind==='science' ? endpoints(tile.id) : [];
+    const trace = product.traces?.find(x => (x.reference ?? product.reference)===r && x.target===t);
+    const power = product.power?.find(p => p.input === tile.id)?.db;
+    if (kind === 'fast') {
+      tile.power.push(product.sequence, power?.length === bins.length ? power : bins.map(() => null), product);
+    } else {
+      const values = bins.map((_,k) => {
+        const x = trace?.real?.[k], y = trace?.imag?.[k];
+        if (!finite(x) || !finite(y)) return null;
+        const amp = Math.hypot(x,y);
+        return fallDb ? (amp > 0 ? 10 * Math.log10(amp) : null) : amp;
+      });
+      tile.power.push(product.sequence, values, product);
+      tile.phase.push(product.sequence, bins.map((_,k) => phase(trace?.real?.[k], trace?.imag?.[k])), product);
+    }
+  }
+}
+function drawFalls(kind, science) {
+  const fast = kind === 'fast', prefix = fast ? 'fastFall' : 'fall';
+  const tiles = layoutFalls(kind), bins = waterfallBins[kind];
+  const phaseMode = !fast && $('fallMode').value === 'phase';
+  const map = $(prefix+'Colormap').value;
+  const active = tiles.map(t => t.wf).filter(w => w.initialized);
+  const first = tiles[0].wf;
+  let levels = phaseMode ? [-180,180] : first.rangeOverride || (active.length ?
+    [Math.min(...active.map(w=>w.low)), Math.max(...active.map(w=>w.high))] : [0,1]);
+  // Avoid recoloring the full history on every small drift with Canvas2D.
+  if (!phaseMode && !first.rangeOverride && first.sharedLevels && tiles.some(t => !t.wf.gl)) {
+    const tolerance = (levels[1]-levels[0])*0.025;
+    if (levels.every((v,i) => Math.abs(v-first.sharedLevels[i]) < tolerance)) levels = first.sharedLevels;
+  }
+  const groups = !fast && scienceBinGrouping(science).groups;
+  const focusIndex = bins.findIndex(b => {
+    const bounds = groups && groups.get(b);
+    return b === selected.bin || (bounds && selected.bin >= bounds.start && selected.bin <= bounds.end);
+  });
+  for (const tile of tiles) {
+    const wf = tile.wf;
+    const limit = Number($(prefix+'Depth').value);
+    if (wf.limit !== limit) { wf.limit = limit; wf.changed = true; }
+    if (!phaseMode) wf.setColormap(map);
+    wf.sharedLevels = levels;
+    wf.draw();
+    drawWaterfallOverlay(tile.axes, { bins, focusIndex, waterfall:wf, hoverNorm:waterfallHover[kind],
+      formatX:b=>formatXTick(freqValue(b),b), xUnit:freqUnit() });
+  }
+  updateFallInfo(prefix, first);
+  if (!phaseMode) $(prefix+'Lock').disabled = !active.length && !first.rangeOverride;
+  fallTooltip(kind);
+  const label = v => phaseMode ? phaseText(v) : active.length ? formatCompact(v,3) + (fast || fallDb ? ' dB' : '') : '—';
+  put(prefix+'ScaleMin',label(levels[0]));
+  put(prefix+'ScaleMax',label(levels[1]));
+  syncColorbar(prefix+'Colorbar', phaseMode ? '' : map);
+}
+
 const waterfallHover = { science: null, fast: null };
 const hiddenSeries = { trend: new Set(), fastSpectrum: new Set(), fastTrend: new Set(), autos: new Set() };
 const highlightSeries = { trend: null, fastSpectrum: null, fastTrend: null, autos: null };
@@ -98,7 +269,128 @@ const refinedPeaks = new Map();
 let refineState = null;
 let autoZoomRange = null;
 let zoomSyncTimer = null;
-let matrixLockedRef = null;
+// Pair keys use matrix row:column. Display phase is column minus row.
+const pairKey = (r,t) => r + ':' + t;
+const endpoints = key => key.split(':').map(Number);
+const focusKey = () => pairKey(selected.reference, selected.spectrum_target);
+let baselines = [], fastSelection, scienceFocus;
+function pairType(r,t) {
+  const a=catalog?.inputs[r]?.board_id, b=catalog?.inputs[t]?.board_id;
+  if (r===t) return '自相关';
+  if (a==null || b==null || a==='' || b==='') return '板卡未知';
+  return String(a)===String(b) ? '板内' : '跨板';
+}
+function pairLabel(r,t) {
+  const type = pairType(r,t);
+  const board = type === '板内' ? ' · B' + catalog.inputs[r].board_id : '';
+  return t + ' − ' + r + ' · ' + type + board;
+}
+function pairDetail(r,t) {
+  return [t,r].map(inputLabel).join(' − ');
+}
+function setEndpoints(r,ids,t) {
+  $('reference').value=r;
+  $('targets').value=ids.join(',');
+  populateTargets(ids,t);
+}
+function applyPairs(keys,focus) {
+  if (!catalog || paused || !keys.length) return;
+  const key=keys.includes(focus)?focus:keys[0], [r,t]=endpoints(key);
+  setEndpoints(r,[t],t);
+  choose({pairs:keys});
+}
+function renderPairs(wrap) {
+  const focus=focusKey();
+  if (!baselines.includes(focus)) baselines=[focus];
+  $('pairFocus').replaceChildren(...baselines.map(key=>new Option(pairLabel(...endpoints(key)),key)));
+  $('pairFocus').value=focus;
+  $('pairFocus').title=pairDetail(...endpoints(focus));
+  put('pickPairs','选择基线 · '+baselines.length);
+  wrap.hidden=baselines.length<2;
+  wrap.replaceChildren(...baselines.map((key,i)=>{
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='target-chip'+(key===focus?' active':'');
+    btn.textContent=pairLabel(...endpoints(key));
+    btn.title=pairDetail(...endpoints(key));
+    btn.style.borderLeft='3px solid '+colors[i%colors.length];
+    btn.onclick=()=>applyPairs(baselines,key);
+    return btn;
+  }));
+}
+$('pairFocus').onchange=e=>applyPairs(baselines,e.target.value);
+$('pickPairs').onclick=()=>{
+  if (!catalog || paused) return;
+  const draft=new Set(baselines), grid=$('pairGrid');
+  const n=catalog.inputs.length;
+  const hint='点击格子多选 · 新选基线的相位为列减行';
+  const refresh=()=>{
+    put('pairCount','已选 '+draft.size+' 条');
+    $('pairApply').disabled=!draft.size;
+    $('pairAll').disabled=!grid.querySelector('button');
+    for (const b of grid.querySelectorAll('button')) b.setAttribute('aria-pressed',draft.has(b.value));
+  };
+  const draw=()=>{
+    const mode=$('pairFilter').value;
+    grid.replaceChildren();
+    grid.style.setProperty('--axis',n);
+    put('pairHint',hint);
+    function place(el,row,col) {
+      el.style.gridArea=(row+2)+' / '+(col+2);
+      grid.append(el);
+      return el;
+    }
+    function axis(label,row,col,cls) {
+      const el=place(document.createElement('span'),row,col);
+      el.textContent=label;
+      el.className=cls;
+      return el;
+    }
+    const rows=[], cols=[];
+    axis('板卡 / 输入',-1,-1,'corner');
+    for (let i=0;i<n;i++) {
+      const board=catalog.inputs[i].board_id;
+      const row=axis(i,i,-1,'pair-row');
+      row.dataset.board=board==null || board==='' ? '?' : 'B'+board;
+      const col=axis(i,-1,i,'pair-col');
+      row.title=col.title=inputLabel(i);
+      rows.push(row);
+      cols.push(col);
+    }
+    for(let i=0;i<n;i++) for(let j=i;j<n;j++){
+      const [r,t]=draft.has(pairKey(j,i))?[j,i]:[i,j];
+      const key=pairKey(r,t), type=pairType(r,t);
+      if (mode==='已选' ? !draft.has(key) : mode ? type!==mode : i===j) continue;
+      const b=place(document.createElement('button'),i,j);
+      b.value=key;
+      b.dataset.type=type;
+      b.title=pairDetail(r,t);
+      b.setAttribute('aria-label',pairLabel(r,t));
+      const highlight=on=>{
+        rows[i].classList.toggle('lit',on);
+        cols[j].classList.toggle('lit',on);
+        put('pairHint',on ? pairLabel(r,t)+'　'+b.title : hint);
+      };
+      b.onpointerenter=b.onfocus=()=>highlight(true);
+      b.onpointerleave=b.onblur=()=>highlight(false);
+      b.onclick=()=>{
+        if(!draft.delete(key)) draft.add(key);
+        if(mode==='已选') draw();
+        else refresh();
+      };
+    }
+    refresh();
+  };
+  $('pairFilter').onchange=draw;
+  $('pairFilter').value='';
+  $('pairClear').onclick=()=>{draft.clear();draw();};
+  $('pairAll').onclick=()=>{for(const b of grid.querySelectorAll('button')) draft.add(b.value);refresh();};
+  $('pairCancel').onclick=()=>$('pairsDialog').close();
+  $('pairApply').onclick=()=>{$('pairsDialog').close();applyPairs([...draft],focusKey());};
+  draw();
+  $('pairsDialog').showModal();
+};
+
 
 let liveGeometry = null;
 let sourceModelContext = null;
@@ -437,7 +729,7 @@ function updateFrequency() {
 function clearHistory(keepFalls) {
   Object.values(histories).forEach(h => h.clear());
   if (!keepFalls) {
-    Object.values(falls).forEach(f => f.clear());
+    for (const kind of Object.keys(fallPanels)) clearFall(kind);
     waterfallBins.science = []; waterfallBins.fast = [];
     for (const name of ['fall', 'fastFall']) updateFallInfo(name, name === 'fall' ? falls.amplitudeWaterfall : falls.fastWaterfall);
   }
@@ -492,7 +784,7 @@ function send() {
   if (socket?.readyState !== WebSocket.OPEN) return;
   const picking = catalog && selected.bin !== null;
   socket.send(JSON.stringify({
-    ...(picking ? selected : { reference: 0, targets: '0' }),
+    ...(picking ? plotSelection() : { reference: 0, targets: '0' }),
     view: tab,
     chart: choices[tab] === 'comparison' ? 'trend' : choices[tab],
     revision,
@@ -532,6 +824,7 @@ function renderTargetChips() {
     wrap.hidden = true;
     return;
   }
+  if (tab==='science') return renderPairs(wrap);
   const ids = targetIds();
   wrap.hidden = ids.length <= 1 || !['science','fengine'].includes(tab);
   wrap.replaceChildren(...ids.map(t => {
@@ -683,69 +976,13 @@ function matrixAxes(n) {
     el.replaceChildren(...Array.from({ length: n }, (_, index) => {
       const label = document.createElement('span');
       if (index % stride === 0) label.textContent = String(index);
-      if (id === 'matrixRows') {
-        label.title = `点击锁定/解锁参考输入 ${index}`;
-        label.classList.toggle('locked', matrixLockedRef === index);
-        label.onclick = () => {
-          if (!catalog || paused) return;
-          if (matrixLockedRef === index) {
-            setMatrixLockedRef(null);
-          } else {
-            setMatrixLockedRef(index);
-            if (selected.reference !== index) {
-              $('reference').value = String(index);
-              choose();
-            }
-          }
-        };
-      }
       return label;
     }));
   }
 }
 
 function defaultMatrixLegend() {
-  return matrixLockedRef !== null
-    ? `参考 ${matrixLockedRef} 已锁定 · 点击任一输入切换目标 / 双击或点徽章解锁`
-    : '双击锁定参考 · 锁定时单击任选另一目标 · Shift+点击多选';
-}
-
-function updateMatrixLockVisuals() {
-  const n = catalog?.inputs?.length || 0;
-  const badge = $('matrixLockBadge');
-  const rowLock = $('matrixRowLock');
-  if (badge) {
-    if (matrixLockedRef !== null && matrixLockedRef < n) {
-      const ant = catalog?.inputs?.[matrixLockedRef]?.antenna;
-      badge.hidden = false;
-      badge.textContent = `锁定参考 ${matrixLockedRef}${ant ? '·' + ant : ''} ×`;
-    } else {
-      badge.hidden = true;
-    }
-  }
-  if (rowLock) {
-    if (matrixLockedRef !== null && n > 0 && matrixLockedRef < n) {
-      rowLock.hidden = false;
-      rowLock.style.cssText = `top:${100 * matrixLockedRef / n}%;height:${100 / n}%`;
-    } else {
-      rowLock.hidden = true;
-    }
-  }
-  const rowsWrap = $('matrixRows');
-  if (rowsWrap) {
-    [...rowsWrap.children].forEach((el, idx) => el.classList.toggle('locked', idx === matrixLockedRef));
-  }
-  put('matrixLegend', defaultMatrixLegend());
-}
-
-function setMatrixLockedRef(refIndex) {
-  const n = catalog?.inputs?.length || 0;
-  matrixLockedRef = (refIndex !== null && Number.isInteger(refIndex) && refIndex >= 0 && refIndex < n) ? refIndex : null;
-  updateMatrixLockVisuals();
-}
-
-if ($('matrixLockBadge')) {
-  $('matrixLockBadge').onclick = () => setMatrixLockedRef(null);
+  return '点击选择基线 · Shift+点击增减 · 相位为列减行';
 }
 
 function mergeObservationGeometry(incoming) {
@@ -789,7 +1026,9 @@ function configure(c) {
   if (key === identity) return;
   identity = key; catalogGeneration++; invalidated = false; localCoalesced = 0;
   autoZoomRange = null;
-  if (matrixLockedRef !== null && matrixLockedRef >= c.inputs.length) matrixLockedRef = null;
+  $('pairsDialog').close();
+  baselines=baselines.filter(k=>endpoints(k).every(i=>i<c.inputs.length));
+  fastSelection=null; scienceFocus=null;
   clearData();
   ownedBins = new Set(c.raw_bins);
   $('reference').replaceChildren(...c.inputs.map((input, index) => new Option(`${index} · ${input.antenna}/${input.polarization} · B${input.board_id}/ADC${input.board_input}`, index)));
@@ -822,7 +1061,7 @@ function configure(c) {
   populateInputs(c.inputs);
   syncObsBaselineSelectors(c.inputs);
   matrixAxes(c.inputs.length);
-  updateMatrixLockVisuals();
+
   renderTargetChips();
   updateFrequency();
   put('skyTime', c.sky_time?.mapping_id ? `UTC · 系统授时 + PPS · ${c.sky_time.mapping_id}` : c.time_kind === 'relative' ? '仅相对采样时间 · 无 UTC 映射' : '无实测 UTC 映射');
@@ -861,7 +1100,7 @@ function accept(value) {
     const incoming = s.data_source === 'bgcal' ? (s.calibration_preview ? 'bgcal_candidate' : 'bgcal') : 'raw';
     if (incoming !== $('scienceSource').value) return;
   }
-  if (s && (s.reference !== selected.reference || s.focus_bin !== selected.bin || (s.targets && s.targets.join(',') !== selected.targets))) return;
+  if (s && (s.reference !== selected.reference || s.focus_bin !== selected.bin || (s.targets && s.targets.join(',') !== plotSelection().targets))) return;
   if (f && (f.reference !== selected.reference || f.focus_bin !== selected.bin)) return;
   const scienceFresh = s && (!finite(value.science_age_ms) || value.science_age_ms < scienceBudget(s));
   const fastFresh = f && (!finite(value.fast_age_ms) || value.fast_age_ms < 1700);
@@ -918,7 +1157,7 @@ function accept(value) {
   if (fastFresh) lastFast = now - (value.fast_age_ms ?? 0);
   frame = { ...value, science: scienceFresh ? s : null, fast: fastFresh ? f : null };
   latestByView.set(tab, {frame, lastScience, lastFast});
-  const productIdentity = [catalogGeneration, selected.reference, selected.targets, selected.spectrum_target,
+  const productIdentity = [catalogGeneration, baselines.join(), selected.reference, selected.targets, selected.spectrum_target,
     selected.from, selected.to, s?.data_source || 'raw', s?.template_id || '', s?.duration_ms].join('|');
   const key = productIdentity + '|' + selected.bin;
 
@@ -972,22 +1211,10 @@ function accept(value) {
       }
     }
     if (tab === 'science') {
-      const targets = new Set(targetIds());
-      const cells = s.matrix.filter(p => (p.i === selected.reference && targets.has(p.j)) ||
-        (p.j === selected.reference && targets.has(p.i)));
+      const cells = baselines.map(k=>{const [r,t]=endpoints(k);return cellFor(t,r);}).filter(Boolean);
       histories.science.push({ start_sample0: s.start_sample0, end_sample0: s.end_sample0,
         model_key: s.model_key, contexts: s.contexts, matrix: cells }, key);
-      const trace = s.traces?.find(t => t.target === selected.spectrum_target);
-      if (choices.science === 'waterfall' && !trace) checkFallAxis('science', [], productIdentity);
-      if (trace && choices.science === 'waterfall') {
-        checkFallAxis('science', s.bins || [], productIdentity);
-        falls.amplitudeWaterfall.push(s.sequence, trace.real.map((x, k) => {
-          if (!finite(x) || !finite(trace.imag[k])) return null;
-          const amp = Math.hypot(x, trace.imag[k]);
-          return fallDb ? (amp > 0 ? 10 * Math.log10(amp) : null) : amp;
-        }), s);
-        falls.phaseWaterfall.push(s.sequence, trace.real.map((x, k) => phase(x, trace.imag[k])), s);
-      }
+      if (choices.science === 'waterfall') feedFalls('science',s,productIdentity);
     }
   }
   if (fastFresh && f.sequence !== fastSequence) {
@@ -995,9 +1222,7 @@ function accept(value) {
     meters.fast++;
     histories.fast.push({ start_sample0: f.start_sample0, end_sample0: f.end_sample0, phases: f.phases }, key);
     if (tab === 'fengine' && choices.fengine === 'fastWaterfall') {
-      const power = f.power?.find(p => p.input === selected.reference)?.db;
-      checkFallAxis('fast', power ? f.bins || [] : [], catalogGeneration + '|' + selected.reference);
-      if (power) falls.fastWaterfall.push(f.sequence, power, f);
+      feedFalls('fast',f,catalogGeneration + '|' + selected.reference);
     }
   }
   const profile = value.profile || $('profile').value;
@@ -1269,8 +1494,8 @@ function readout(science) {
   put('window', `[${science.start_sample0}, ${science.end_sample0})${stamp}`);
   put('integration', `${science.duration_ms?.toFixed(6) ?? '—'} ms · ${science.integration_spectra ?? science.expected_spectra ?? '—'} 谱`);
   put('integrationTime', finite(science.duration_ms) ? ' · 积分 ' + Number(science.duration_ms.toFixed(6)) + ' ms' : '');
-  put('legend', `目标 ${selected.spectrum_target} − 参考 ${selected.reference}`);
-  put('readoutPair', `${selected.spectrum_target} − ${selected.reference}`);
+  put('legend', pairLabel(...endpoints(focusKey())));
+  put('readoutPair', pairLabel(...endpoints(focusKey())));
 
   const dial = $('phaseDial');
   const needle = $('phaseDialNeedle');
@@ -1332,24 +1557,25 @@ function matrixPaint(science) {
   const outline = $('matrixSelection');
   outline.hidden = false;
   outline.style.cssText = `left:${100 * selected.spectrum_target / n}%;top:${100 * selected.reference / n}%;width:${100 / n}%;height:${100 / n}%`;
-  updateMatrixLockVisuals();
+
 
   const marksWrap = $('matrixTargets');
-  const marksKey = [selected.reference, selected.targets, selected.spectrum_target, n].join('|');
+  const marksKey = [baselines.join(), selected.reference, selected.targets, selected.spectrum_target, n].join('|');
   if (marksWrap && marksWrap.dataset.key !== marksKey) {
     marksWrap.dataset.key = marksKey;
-    const others = targetIds().filter(t => t !== selected.spectrum_target && t < n);
-    marksWrap.replaceChildren(...others.map(t => {
+    const others = baselines.filter(k => k!==focusKey());
+    marksWrap.replaceChildren(...others.map(key => {
+      const [r,t]=endpoints(key);
       const m = document.createElement('span');
       m.className = 'matrix-target-mark';
-      m.style.cssText = `left:${100 * t / n}%;top:${100 * selected.reference / n}%;width:${100 / n}%;height:${100 / n}%`;
+      m.style.cssText = `left:${100 * t / n}%;top:${100 * r / n}%;width:${100 / n}%;height:${100 / n}%`;
       return m;
     }));
   }
 
-  const means = targetIds().map(target => {
-    const cell = cellFor(target);
-    return cell?.mean ? { ...cell, target, label: `T${target}`, mean: [cell.mean[0], cell.mean[1] * (target > selected.reference ? -1 : 1)] } : null;
+  const means = baselines.map((key,i) => {
+    const [r,t]=endpoints(key), cell=cellFor(t,r);
+    return cell?.mean ? { ...cell, target:i, label:t+'−'+r, mean:[cell.mean[0],cell.mean[1]*(t>r?-1:1)] } : null;
   });
   if ($('phasor').offsetParent) phasor($('phasor'), means);
 }
@@ -1551,7 +1777,7 @@ function spectrum(science) {
 
 function sciencePlot(science) {
   const key = [$('matrixMode').value, $('phaseUnit').value, $('coherenceUnit').value,
-    $('frequencyUnit').value, $('phasorPanel').open, matrixLockedRef, $('matrix').clientWidth].join('|');
+    $('frequencyUnit').value, $('phasorPanel').open, $('matrix').clientWidth].join('|');
   if (sciencePlot.previous !== science || sciencePlot.key !== key) {
     readout(science);
     matrixPaint(science);
@@ -1565,12 +1791,11 @@ function sciencePlot(science) {
     case 'trend': {
       const factor = timeFactor();
       const unwrapped = $('unwrap').checked;
-      const trendSeries = targetIds().map(t => ({
-        key: String(t),
-        label: `T${t}`,
-        color: colors[t % colors.length],
-        points: trend(histories.science.rows, selected.reference, t, selected.bin, unwrapped).map(p => ({ ...p, x: p.x * factor, y: phaseValue(p.y) }))
-      }));
+      const trendSeries = baselines.map((key,i) => {
+        const [r,t]=endpoints(key);
+        return {key,label:pairLabel(r,t),color:colors[i%colors.length],
+          points:trend(histories.science.rows,r,t,selected.bin,unwrapped).map(p=>({...p,x:p.x*factor,y:phaseValue(p.y)}))};
+      });
       renderedSeries.trend = trendSeries;
       updateSeriesLegend('trendLegend', trendSeries, hiddenSeries.trend, 'trend');
       const geom = line($('trend'), trendSeries, {
@@ -1587,7 +1812,7 @@ function sciencePlot(science) {
         ylabel: phaseUnit()
       });
       plotGeoms.trend = geom;
-      const primary = trendSeries.find(s => s.key === String(selected.spectrum_target)) || trendSeries[0];
+      const primary = trendSeries.find(s => s.key === focusKey()) || trendSeries[0];
       const stats = phaseStats(primary?.points, unwrapped, $('phaseUnit').value === 'rad');
       const statsEl = $('trendStats');
       if (statsEl) {
@@ -1601,31 +1826,9 @@ function sciencePlot(science) {
       }
       break;
     }
-    case 'waterfall': {
-      const isPhase = $('fallMode').value === 'phase';
-      const id = isPhase ? 'phaseWaterfall' : 'amplitudeWaterfall';
-      const wf = falls[id];
-      wf.draw();
-      updateFallInfo('fall', wf);
-      fallTooltip('science');
-      const [lo, hi] = wf.effectiveLevels();
-      put('fallScaleMin', isPhase ? phaseText(-180) : (wf.width ? formatCompact(lo, 3) + (fallDb ? ' dB' : '') : '—'));
-      put('fallScaleMax', isPhase ? phaseText(180) : (wf.width ? formatCompact(hi, 3) + (fallDb ? ' dB' : '') : '—'));
-      syncColorbar('fallColorbar', isPhase ? '' : $('fallColormap').value);
-      const bins = waterfallBins.science;
-      const group = scienceBinGrouping(science).groups;
-      drawWaterfallOverlay($('scienceFallOverlay'), {
-        bins,
-        formatX: b => formatXTick(freqValue(b), b),
-        xUnit: freqUnit(),
-        focusIndex: bins.findIndex(b => {
-          const bounds = group?.get(b);
-          return b === selected.bin || (bounds && selected.bin >= bounds.start && selected.bin <= bounds.end);
-        }),
-        waterfall: wf, hoverNorm: waterfallHover.science
-      });
+    case 'waterfall':
+      drawFalls('science', science);
       break;
-    }
   }
 }
 
@@ -1709,23 +1912,9 @@ function fPlot(science, fast) {
       plotGeoms.fastSpectrum = geom;
       break;
     }
-    case 'fastWaterfall': {
-      falls.fastWaterfall.draw();
-      updateFallInfo('fastFall', falls.fastWaterfall);
-      fallTooltip('fast');
-      const [lo, hi] = falls.fastWaterfall.effectiveLevels();
-      put('fastFallScaleMin', falls.fastWaterfall.width ? formatCompact(lo, 3) + ' dB' : '—');
-      put('fastFallScaleMax', falls.fastWaterfall.width ? formatCompact(hi, 3) + ' dB' : '—');
-      const bins = waterfallBins.fast;
-      drawWaterfallOverlay($('fastFallOverlay'), {
-        bins,
-        formatX: b => formatXTick(freqValue(b), b),
-        xUnit: freqUnit(),
-        focusIndex: bins.indexOf(selected.bin),
-        waterfall: falls.fastWaterfall, hoverNorm: waterfallHover.fast
-      });
+    case 'fastWaterfall':
+      drawFalls('fast');
       break;
-    }
     case 'fastTrend': {
       const end = histories.fast.rows.at(-1)?.end_sample0, factor = timeFactor();
       const sList = targetIds().map(t => ({
@@ -2345,7 +2534,7 @@ function syncZoomResolution(zoomKey, immediate = false) {
   else zoomSyncTimer = setTimeout(run, 180);
 }
 
-function choose() {
+function choose(options = {}) {
   if (!catalog) return;
   const targets = $('targets').value.split(',').map(v => v.trim()).filter(Boolean);
   if (!targets.length || targets.some(v => !/^\d+$/.test(v) || Number(v) >= catalog.inputs.length) || new Set(targets.map(Number)).size !== targets.length) {
@@ -2372,6 +2561,13 @@ function choose() {
   populateTargets(ids, selected.spectrum_target);
   if ($('obsRefSelect')) $('obsRefSelect').value = String(selected.reference);
   if ($('obsTargetSelect')) $('obsTargetSelect').value = String(selected.spectrum_target);
+  if (options.pairs) {
+    baselines=options.pairs;
+    fallPanels.science.page=Math.floor(baselines.indexOf(focusKey())/4);
+    clearFall('science');
+  } else if (old.targets !== selected.targets || old.reference !== selected.reference) {
+    fallPanels[tab==='fengine' ? 'fast' : 'science'].page=0;
+  }
   renderTargetChips();
   if (!paused) clearData(['reference','targets','spectrum_target','from','to'].every(k => old[k] === selected[k]));
   updateFrequency();
@@ -2573,6 +2769,10 @@ function togglePause() {
   cancelBinRefine();
   paused = !paused;
   nodePerformance.sync(tab === 'overview', paused);
+  for (const state of Object.values(fallPanels)) {
+    for (const button of state.bar.querySelectorAll('button')) button.disabled = paused;
+  }
+  dirty = true;
   $('pause').textContent = paused ? '恢复视图' : '暂停视图';
   $('pause').setAttribute('aria-pressed', String(paused));
   for (const control of document.querySelectorAll('#selection input,#selection select,#selection button,[data-chart]')) {
@@ -2603,7 +2803,15 @@ for (const button of document.querySelectorAll('.expand')) {
 function switchTab(nextTab) {
   if (tab === nextTab) return;
   cancelBinRefine();
+  if (catalog && tab==='fengine') fastSelection={...selected};
+  if (catalog && tab==='science') scienceFocus=focusKey();
   tab = nextTab;
+  if(catalog && (tab==='science' || tab==='fengine')){
+    const [r,t]=endpoints(scienceFocus || baselines[0] || focusKey());
+    const pick=tab==='fengine' && fastSelection ? fastSelection : {reference:r,targets:String(t),spectrum_target:t};
+    selected={...selected, reference:pick.reference,targets:pick.targets,spectrum_target:pick.spectrum_target};
+    setEndpoints(selected.reference,targetIds(),selected.spectrum_target);
+  }
   const saved = latestByView.get(tab);
   frame = saved?.frame ?? null;
   lastScience = saved?.lastScience ?? 0;
@@ -2670,7 +2878,7 @@ for (const button of document.querySelectorAll('[data-chart]')) {
       put('fastCursor', '—');
       put('fastLegend', chart === 'autos' ? 'X 积分 · 输入自功率' : 'F 输出 SPEC · 8 谱抽样');
       $('fastSpectrum').hidden = chart !== 'fastSpectrum';
-      $('fastWaterfallWrap').hidden = chart !== 'fastWaterfall';
+      fallPanels.fast.grid.hidden = fallPanels.fast.bar.hidden = chart !== 'fastWaterfall';
       $('fastFallBar').hidden = chart !== 'fastWaterfall';
       $('fastTrend').hidden = chart !== 'fastTrend';
       $('autos').hidden = chart !== 'autos';
@@ -2779,7 +2987,7 @@ $('fallDb').onclick = () => {
   try { localStorage.setItem('xengine-monitor-fallDb', fallDb ? '1' : '0'); } catch {}
   $('fallDb').setAttribute('aria-pressed', String(fallDb));
   $('fallDb').textContent = fallDb ? 'dB 标度' : '线性标度';
-  falls.amplitudeWaterfall.clear();
+  for (const tile of fallPanels.science.tiles) tile.power.clear();
   scienceSequence = '';
   dirty = true;
 };
@@ -3159,7 +3367,7 @@ for (const prefix of ['fall', 'fastFall']) {
     dirty = true;
   };
   $(prefix + 'Depth').onchange = e => {
-    for (const item of prefix === 'fall' ? [wf, falls.phaseWaterfall] : [wf]) {
+    for (const item of fallPanels[prefix === 'fall' ? 'science' : 'fast'].tiles.flatMap(t=>[t.power,t.phase].filter(Boolean))) {
       item.limit = Number(e.target.value);
       item.changed = true;
     }
@@ -3170,8 +3378,7 @@ for (const prefix of ['fall', 'fastFall']) {
 }
 
 // Waterfall interactions (hover readout + click to focus bin)
-function bindWaterfallInteraction(canvasId, kind) {
-  const el = $(canvasId);
+function bindWaterfallInteraction(el, kind, index) {
   if (!el) return;
   el.onpointermove = e => {
     const bins = waterfallBins[kind];
@@ -3179,7 +3386,7 @@ function bindWaterfallInteraction(canvasId, kind) {
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(0.9999, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    waterfallHover[kind] = { x: nx, y: ny, clientX: e.clientX, clientY: e.clientY };
+    waterfallHover[kind] = { index, x: nx, y: ny, clientX: e.clientX, clientY: e.clientY };
     dirty = true;
   };
   el.onpointerleave = () => {
@@ -3209,7 +3416,10 @@ function fallTooltip(kind) {
   const bin = bins[Math.floor(nx * bins.length)];
   const group = kind === 'science' && scienceBinGrouping(frame?.science).groups?.get(bin);
   const label = group && group.end > group.start ? '合并 bin ' + group.start + '–' + group.end : 'bin ' + bin;
-  const wf = kind === 'fast' ? falls.fastWaterfall : ($('fallMode').value === 'phase' ? falls.phaseWaterfall : falls.amplitudeWaterfall);
+  const tile = fallPanels[kind].tiles[e.index];
+  if (!tile || tile.box.hidden) return;
+  const wf = tile.wf;
+  const route = kind === 'fast' ? '输入 ' + tile.id : pairLabel(...endpoints(tile.id));
   const val = wf.sampleAt(nx, ny);
   const row = wf.infoAt(ny);
   if (!row) return;
@@ -3219,11 +3429,12 @@ function fallTooltip(kind) {
   const unit = kind === 'fast' ? 'dB(SPEC²)' : ($('fallMode').value === 'phase' ? phaseUnit() : (fallDb ? 'dB(SPEC²)' : 'SPEC²'));
   const valText = finite(val) ? (kind === 'science' && $('fallMode').value === 'phase' ? phaseText(val) : `${formatCompact(val, 4)} ${unit}`) : '缺测 / 空帧';
   const fMhz = catalog ? (frequency(bin, catalog, selected.reference) / 1e6).toFixed(4) + ' MHz' : '';
-  showTooltip(e.clientX, e.clientY, `<div class="tt-title">${label}${fMhz ? ' · ' + fMhz : ''}</div><div class="tt-row"><span>瀑布读数</span><b>${valText}</b></div><div class="tt-row"><span>距最新谱</span><b>${when}</b></div><div>序号 ${row.sequence}${skipped}</div>`);
+  showTooltip(e.clientX, e.clientY, `<div class="tt-title">${label}${fMhz ? ' · ' + fMhz : ''}</div><div class="tt-row"><span>${route}</span><b>${valText}</b></div><div class="tt-row"><span>距最新谱</span><b>${when}</b></div><div>序号 ${row.sequence}${skipped}</div>`);
 }
-bindWaterfallInteraction('amplitudeWaterfall', 'science');
-bindWaterfallInteraction('phaseWaterfall', 'science');
-bindWaterfallInteraction('fastWaterfall', 'fast');
+makeGrid('science', falls.amplitudeWaterfall, falls.phaseWaterfall, $('scienceFallOverlay'));
+makeGrid('fast', falls.fastWaterfall, null, $('fastFallOverlay'));
+$('fastWaterfallWrap').hidden = false;
+fallPanels.fast.grid.hidden = fallPanels.fast.bar.hidden = true;
 
 // Matrix interactions
 function matrixPosition(event) {
@@ -3233,17 +3444,10 @@ function matrixPosition(event) {
     Math.min(n - 1, Math.max(0, Math.floor((event.clientX - rect.left) / rect.width * n)))
   ];
 }
-function resolveMatrixPair(row, col) {
-  if (matrixLockedRef !== null) {
-    const tgt = (col === matrixLockedRef && row !== matrixLockedRef) ? row : col;
-    return [matrixLockedRef, tgt];
-  }
-  return [row, col];
-}
 $('matrix').onpointermove = event => {
   if (!catalog || !frame?.science) return;
   const [rawR, rawT] = matrixPosition(event);
-  const [r, t] = resolveMatrixPair(rawR, rawT);
+  const [r, t] = [rawR, rawT];
   const cell = cellFor(t, r), n = catalog.inputs.length;
   const hover = $('matrixHover');
   if (hover) {
@@ -3253,11 +3457,11 @@ $('matrix').onpointermove = event => {
   const ph = phaseText(oriented(cell, r, t));
   const coh = coherenceText(cell?.coherence);
   const cnt = cell ? `${cell.count} / ${frame.science.expected_spectra ?? '—'}` : '—';
-  const lockSuffix = matrixLockedRef !== null ? ' (已锁参考)' : '';
+
   const diagSuffix = r === t ? ' · 自相关(对角已忽略)' : '';
-  put('matrixLegend', `参考 ${r}${lockSuffix} → 目标 ${t}${diagSuffix} · ${ph} · ${cell?.count ?? '—'} 谱`);
+  put('matrixLegend', `基线 ${pairLabel(r,t)}${diagSuffix} · ${ph} · ${cell?.count ?? '—'} 谱`);
   showTooltip(event.clientX, event.clientY, `
-    <div class="tt-title">参考 ${r}${lockSuffix} → 目标 ${t}${diagSuffix}</div>
+    <div class="tt-title">基线 ${pairLabel(r,t)}${diagSuffix}</div>
     <div class="tt-row"><span>输入</span><b>${catalog.inputs[r]?.antenna ?? r} × ${catalog.inputs[t]?.antenna ?? t}</b></div>
     <div class="tt-row"><span>相对相位</span><b>${ph}</b></div>
     <div class="tt-row"><span>相干幅度</span><b>${coh}</b></div>
@@ -3271,38 +3475,11 @@ $('matrix').onpointerleave = () => {
 };
 $('matrix').onclick = event => {
   if (!catalog || paused) return;
-  const [rawR, rawT] = matrixPosition(event);
-  const [r, t] = resolveMatrixPair(rawR, rawT);
-  if (event.shiftKey) {
-    $('reference').value = r;
-    const cur = new Set(targetIds());
-    if (cur.has(t) && cur.size > 1) cur.delete(t);
-    else cur.add(t);
-    const next = [...cur].sort((a, b) => a - b);
-    $('targets').value = next.join(',');
-    populateTargets(next, t);
-    choose();
-    return;
-  }
-  $('reference').value = r;
-  $('targets').value = t;
-  populateTargets([t], t);
-  choose();
-};
-$('matrix').ondblclick = event => {
-  if (!catalog || paused) return;
-  const [rawR, rawT] = matrixPosition(event);
-  if (matrixLockedRef === rawR) {
-    setMatrixLockedRef(null);
-    return;
-  }
-  setMatrixLockedRef(rawR);
-  if (selected.reference !== rawR || selected.spectrum_target !== rawT) {
-    $('reference').value = rawR;
-    $('targets').value = rawT;
-    populateTargets([rawT], rawT);
-    choose();
-  }
+  const [r,t]=matrixPosition(event), key=pairKey(r,t);
+  if (!event.shiftKey) return applyPairs([key],key);
+  const next=baselines.filter(k=>k!==key && k!==pairKey(t,r));
+  if (!baselines.includes(key)) next.push(key);
+  if (next.length) applyPairs(next,key);
 };
 
 $('scale').onclick = () => {
@@ -3325,14 +3502,21 @@ $('fallMode').onchange = () => {
 $('exportPng').onclick = () => {
   const chart = choices.science;
   if (chart === 'waterfall') {
-    const wf = $('fallMode').value === 'phase' ? falls.phaseWaterfall : falls.amplitudeWaterfall;
-    wf.changed = true;
-    wf.draw();
+    for (const tile of fallPanels.science.tiles) if (tile.wf) tile.wf.changed = true;
+    drawFalls('science',frame?.science);
   }
   const srcList = chart === 'comparison' ? [$('backgroundAmplitude'), $('backgroundPhase')] :
     chart === 'spectrum' ? [$('amplitude'), $('spectrumPhase')] :
     chart === 'trend' ? [$('trend')] :
-    [$('fallMode').value === 'phase' ? $('phaseWaterfall') : $('amplitudeWaterfall')];
+    layoutFalls('science').map(tile => {
+      const c = document.createElement('canvas'), image = tile.wf.canvas;
+      c.width=image.width; c.height=image.height+50;
+      const ctx=c.getContext('2d');
+      ctx.fillStyle='#d7eaf5';ctx.font='14px sans-serif';ctx.fillText(tile.label.textContent,8,19);
+      ctx.drawImage(image,0,28);
+      ctx.drawImage(tile.axes,0,28,c.width,c.height-28);
+      return c;
+    });
   const valid = srcList.filter(c => c && c.width > 0 && c.height > 0);
   if (!valid.length) return;
   const totalH = valid.reduce((s, c) => s + c.height, 0);
@@ -3419,6 +3603,7 @@ $('helpDialog').onclick = e => { if (e.target === $('helpDialog')) $('helpDialog
 
 // Keyboard shortcuts
 document.addEventListener('keydown', e => {
+  if ($('pairsDialog').open) return;
   if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if ($('locateDialog').open || ($('helpDialog').open && e.key !== '?')) return;
@@ -3445,9 +3630,6 @@ document.addEventListener('keydown', e => {
     }
     updateZoomButtons();
     dirty = true;
-  }
-  else if (e.key === 'Escape' && matrixLockedRef !== null) {
-    setMatrixLockedRef(null);
   }
   else if (e.key === '1') switchTab('science');
   else if (e.key === '2') switchTab('fengine');

@@ -16,6 +16,7 @@ pub struct Selection {
     pub slot: usize,
     pub reference: usize,
     pub targets: String,
+    pub baselines: Option<String>,
     pub bin: Option<u32>,
     pub from: Option<u32>,
     pub to: Option<u32>,
@@ -28,6 +29,7 @@ impl Default for Selection {
             slot: 0,
             reference: 0,
             targets: "1".into(),
+            baselines: None,
             bin: None,
             from: None,
             to: None,
@@ -37,6 +39,13 @@ impl Default for Selection {
     }
 }
 impl Selection {
+    fn baselines(&self, n: usize) -> Result<Option<Vec<[usize; 2]>>> {
+        let Some(raw) = &self.baselines else { return Ok(None) };
+        let pairs: Vec<[usize; 2]> = serde_json::from_str(raw)?;
+        ensure!((1..=4).contains(&pairs.len()) && pairs.iter().flatten().all(|&i| i < n),
+            "invalid waterfall baselines");
+        Ok(Some(pairs))
+    }
     fn targets(&self, n: usize) -> Result<Vec<usize>> {
         let targets = self
             .targets
@@ -287,14 +296,14 @@ impl Display {
         let first =
             (u128::from(window) * 320_000_000).div_ceil(u128::from(self.stride) * 30) as u64;
         let offset = index.saturating_sub(first) as usize;
-        if offset >= 8 || payload.len() != 8192 {
+        if offset >= 8 || payload.len()*usize::from(h.time_count) != h.payload_bytes as usize {
             return;
         }
         let Ok(mut data) = self.free.try_recv() else {
             self.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        data.copy_from_slice(payload);
+        if h.expand_iq(payload, &mut data).is_err() { return; }
         if let Err(e) = self.samples.try_send(Sample {
             h,
             common,
@@ -388,10 +397,13 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
     }
     let mut bins = Vec::new();
     let mut autos = vec![Vec::<Option<f64>>::new(); n];
-    let spectrum_targets=s.spectrum_target.map(|t|vec![t]).unwrap_or_else(||targets.clone());
+    let spectrum_targets = s.baselines(n)?.unwrap_or_else(|| {
+        s.spectrum_target.map(|t| vec![t]).unwrap_or_else(|| targets.clone())
+            .into_iter().map(|t| [s.reference, t]).collect()
+    });
     let mut traces = spectrum_targets
         .iter()
-        .map(|t| json!({"target":t,"real":[],"imag":[],"count":[],"flags":[]}))
+        .map(|[r,t]| json!({"reference":r,"target":t,"real":[],"imag":[],"count":[],"flags":[]}))
         .collect::<Vec<_>>();
     // Never average across a frequency gap or a SPEC block boundary.
     for chunk in selected.chunk_by(|a, b| *b == *a + 1 && a / 256 == b / 256) {
@@ -413,16 +425,16 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
                     (count > 0 && sum > 0).then(|| 10. * (sum as f64 / count as f64).log10()),
                 );
             }
-            for (trace, &target) in traces.iter_mut().zip(&spectrum_targets) {
+            for (trace, &[reference, target]) in traces.iter_mut().zip(&spectrum_targets) {
                 let (mut re, mut im, mut count, mut flags) = (0i128, 0i128, 0u128, 0u32);
                 for &bi in &indices {
-                    let k = bi * pairs + pair(n, target, s.reference);
+                    let k = bi * pairs + pair(n, target, reference);
                     re += i128::from(row.sum[2 * k]);
                     im += i128::from(row.sum[2 * k + 1]);
                     count += u128::from(row.count[k]);
                     flags |= row.flags[k];
                 }
-                let sign = if target > s.reference { -1. } else { 1. };
+                let sign = if target > reference { -1. } else { 1. };
                 trace["real"]
                     .as_array_mut()
                     .unwrap()
@@ -475,6 +487,7 @@ fn preview(
         let p = packets.get(&(i.board_id, (bin / 256) as u16, t))?;
         let first = packets.get(&(i.board_id, (bin / 256) as u16, 0))?;
         if first.h.correction_identity() != p.h.correction_identity()
+            || first.h.payload_format != p.h.payload_format
             || first.h.scale_id != p.h.scale_id
             || first.h.scale_mode != p.h.scale_mode
             || first.h.fft_shift != p.h.fft_shift
@@ -521,6 +534,7 @@ fn preview(
                         .get(&(p.h.board_id, p.h.block_index, 0))
                         .is_some_and(|first| {
                             first.h.correction_identity() == p.h.correction_identity()
+                                && first.h.payload_format == p.h.payload_format
                                 && first.h.scale_id == p.h.scale_id
                                 && first.h.scale_mode == p.h.scale_mode
                                 && first.h.fft_shift == p.h.fft_shift
@@ -547,7 +561,7 @@ fn preview(
         .checked_add(8 * stride)
         .context("preview time overflow")?;
     Ok(
-        json!({"received_packets":packets.len(),"reference":s.reference,"sequence":window.to_string(),"start_sample0":start.to_string(),"end_sample0":end.to_string(),"focus_bin":focus,"bins":bins,"power":power,"phases":phases,"window_spectra":8,"frequency_decimation":decimation,"scope":"sampled_SPEC_quicklook_not_science_integration","contexts":packets.values().filter(|p|p.offset==0).map(|p|stringify_u64(json!({"board_id":p.h.board_id,"block":p.h.block_index,"identity":p.h.correction_identity(),"scale_id":p.h.scale_id,"scale_mode":p.h.scale_mode,"fft_shift":p.h.fft_shift,"packet_correction_flags":p.h.correction_flags,"spec_status_flags":p.h.spec_status_flags}))).collect::<Vec<_>>()}),
+        json!({"received_packets":packets.len(),"reference":s.reference,"sequence":window.to_string(),"start_sample0":start.to_string(),"end_sample0":end.to_string(),"focus_bin":focus,"bins":bins,"power":power,"phases":phases,"window_spectra":8,"frequency_decimation":decimation,"scope":"sampled_SPEC_quicklook_not_science_integration","contexts":packets.values().filter(|p|p.offset==0).map(|p|stringify_u64(json!({"board_id":p.h.board_id,"block":p.h.block_index,"identity":p.h.correction_identity(),"payload_format":p.h.payload_format,"shift_bits":p.h.shift_bits(),"quant_clip_mask":p.h.quant_clip_mask,"scale_id":p.h.scale_id,"scale_mode":p.h.scale_mode,"fft_shift":p.h.fft_shift,"packet_correction_flags":p.h.correction_flags,"spec_status_flags":p.h.spec_status_flags}))).collect::<Vec<_>>()}),
     )
 }
 
@@ -632,6 +646,8 @@ mod tests {
         .is_ok());
         assert!(Selection {targets:(0..16).map(|i|i.to_string()).collect::<Vec<_>>().join(","),spectrum_target:Some(8),..Selection::default()}.targets(16).is_ok());
         assert!(Selection {targets:"1,1".into(),..Selection::default()}.targets(16).is_err());
+        assert!(Selection {baselines:Some("[[0,8],[9,10]]".into()),..Selection::default()}.baselines(16).is_ok());
+        assert!(Selection {baselines:Some("[[0,16]]".into()),..Selection::default()}.baselines(16).is_err());
         assert!(Selection {targets:"16".into(),..Selection::default()}.targets(16).is_err());
     }
     #[test]
@@ -681,6 +697,16 @@ mod tests {
         assert_eq!(cell["coherence"], 1.0);
         assert_eq!(cell["count"], "10");
         assert_eq!(result["traces"][0]["imag"][0], 1.0);
+        let multi = Selection {
+            baselines: Some("[[0,1],[1,0],[2,1]]".into()),
+            ..selection.clone()
+        };
+        let mixed = science(&c, &row, &multi).unwrap();
+        let traces = &mixed["traces"];
+        assert_eq!(traces[0]["imag"][0], 1.0);
+        assert_eq!(traces[1]["imag"][0], -1.0);
+        assert_eq!(traces[2]["reference"], 2);
+        assert_eq!(traces[2]["imag"][0], 0.0);
         // Same counts alone are insufficient when the accepted times differ.
         row.provenance["valid_runs"][0]["valid_inputs"][1] = json!(0);
         let result = science(&c, &row, &selection).unwrap();

@@ -60,6 +60,13 @@ on behalf of an individual browser.
   **F** expands the chart, **Esc** restores the inspector, and **Space** freezes
   or resumes the local display. The spectrum cursor identifies grouped values.
   The focus inspector reports the single bin.
+- In the science tab, use **选择基线** to select independent pairs by board
+  relationship. **跨板** and **板内** use the catalog board IDs. Missing
+  mappings are marked **板卡未知**. Click a matrix cell to select one pair,
+  or Shift-click to toggle pairs across rows. A label **10 − 9** denotes
+  phase of input 10 minus phase of input 9. The transposed cell reverses it.
+  Phase trends follow the selection. Waterfalls page four pairs at a time
+  from the same integration. F diagnostics retain their own input selection.
 - Waterfalls use one equally spaced row per received product with the newest
   row at the bottom. The elapsed span and hover time use the original sample
   coordinates. Sequence jumps are visible on hover and can reflect display
@@ -136,7 +143,11 @@ cost still requires native throughput/NIC measurement before deployment.
 
 The loopback X endpoint `GET /api/monitor/v1/snapshot` accepts:
 `slot=0..3`, `reference`, comma-separated `targets` (1..4), optional `bin`, and
-inclusive raw-bin `from,to`. It returns `xengine.monitor.frame.v1`, with catalog,
+inclusive raw-bin `from,to`. For science waterfalls, the optional `baselines`
+query value encodes one to four [row, column] pairs as JSON, for example
+`[[0,8],[9,10]]`. The display WebSocket takes the array directly. The
+focused pair still controls the inspector. Each trace identifies both endpoints
+as `reference` (row) and `target` (column). It returns `xengine.monitor.frame.v1`, with catalog,
 science, fast, source ages and separate drop counters. No payload arrays are
 built under the scientific view mutex. Invalid/busy/unavailable selections return
 an error; callers may retry later without affecting the receiver. Old backends

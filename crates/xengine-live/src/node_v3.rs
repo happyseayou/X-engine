@@ -465,6 +465,8 @@ impl Engine {
         let own = self.owner.lock();
         let v = self.view.lock();
         json!({"schema":if c_integer(&own.contract){"xengine.managed.v4"}else{"xengine.managed.v3"},"component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"approval_protocol":approvals::APPROVAL_PROTOCOL,"model_status":v.model_status(own.contract.as_ref()),"observation_geometry":v.observation_geometry,"compute":v.compute,"thread_affinity":{"schema":"xengine.thread-affinity.v1","verification_interval_ms":1000,"evidence":"worker_sched_getaffinity_readback","threads":v.thread_affinity},"reorder_spectra":REORDER,"state":v.state,"control_mode":"managed","observation_id":own.contract.as_ref().map(|c|&c.observation_id),"node_id":own.contract.as_ref().map(|c|&c.node_id),"owner_generation":own.contract.as_ref().map(|c|&c.owner_generation),"running":own.active,"ready":!own.active||v.state!="FAULT","writer_active":false,"recording":null,"visibility_outputs":v.outputs.status(),"origin_sample0":v.origin.map(|x|x.to_string()),"latest_sample0":v.latest.to_string(),"probe_sha256":v.probe["probe_sha256"],"error":v.error,"age_ms":v.last.elapsed().as_millis() as u64,"products":v.rows,"packets":v.packets,"valid_data":v.product.as_ref().is_some_and(|r|r.count.iter().any(|n|*n>0))&&v.state=="RECEIVING","data_origin":own.contract.as_ref().map(|c|&c.data_origin),"time_kind":own.contract.as_ref().map(|c|&c.time_kind),
+            "approved_spec_formats":own.approvals.iter().map(|a|json!({"board_id":a.board_id,"payload_format":a.payload_format,
+                    "scale_mode":a.scale_mode,"scale_id":a.scale_id})).collect::<Vec<_>>(),
             "sky_time_mapping_id":own.contract.as_ref().and_then(Contract::sky_time_mapping_id),
             "visibility_phase_center":v.product.as_ref().map(|r|&r.provenance["visibility_phase_center"]),
             "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
@@ -732,7 +734,7 @@ impl Pipeline {
             .collect();
         ports.sort_unstable();
         ports.dedup();
-        let rings = mapped::allocate(&c, config.ring_slots)?;
+        let rings = mapped::allocate_native(&c, config.ring_slots, &a)?;
         let route_keys = rings
             .iter()
             .map(|r| (r.route.board_id, r.route.block_index))
@@ -901,6 +903,7 @@ impl Pipeline {
                                 view.lock().thread_affinity.insert(role.clone(), evidence);
                                 last_affinity_check = Instant::now();
                             }
+                            let mut selected_packets=0u64;
                             let mut received=0usize;
                             let read_statistics = last_statistics.elapsed() >= KERNEL_STATISTICS_INTERVAL;
                             for (interface, ingress_boards, socket) in &mut sockets {
@@ -911,7 +914,10 @@ impl Pipeline {
                                     }
                                     let parsed = (|| -> Result<()> {
                                         let p = udp_packet(wire)?;
-                                        let (h, payload) = Header::decode_datagram(p.payload)?;
+                                        let (group,payload)=xengine_protocol::SpecGroup::datagram(p.payload)?;
+                                        let headers=group.headers();
+                                        let h=headers[0];
+                                        ensure!(h.version==7,"live receive requires SPEC7");
                                         ensure!(
                                             ingress_boards.contains(&h.board_id),
                                             "board arrived on unapproved ingress {interface}"
@@ -923,7 +929,7 @@ impl Pipeline {
                                             .get(&(h.board_id, h.block_index))
                                             .context("unapproved route or RX ownership mismatch")?;
                                         let r = &rx_rings[i];
-                                        if !science_seen && r.common(h)? >= science_start {science_seen=true;}
+                                        if !science_seen && r.common(*headers.last().unwrap())? >= science_start {science_seen=true;}
                                         ensure!(
                                             r.route.source_ip == p.source_ip
                                                 && r.route.source_port == p.source_port
@@ -934,8 +940,15 @@ impl Pipeline {
                                         let q = reorder.get_mut(&i).unwrap();
                                         let duplicates_before = q.duplicates;
                                         let drops_before=q.overflow_drops;
-                                        q.push(h, payload, &r.ring, stride)?;
-                                        if let Some(display)=&display {if display.wants_raw(i%board_count) {if let Ok(common)=r.common(h) {display.raw(h,payload,common,i%board_count);}}}
+                                        q.push_group(headers, payload, &r.ring, stride)?;
+                                        selected_packets+=1;
+                                        if let Some(display)=&display {
+                                            if display.wants_raw(i%board_count) {
+                                                for (&slot,iq) in headers.iter().zip(payload.chunks_exact(payload.len()/headers.len())) {
+                                                    if let Ok(common)=r.common(slot) {display.raw(slot,iq,common,i%board_count);}
+                                                }
+                                            }
+                                        }
                                         if q.overflow_drops!=drops_before {
                                             view.lock().user_ring_drops+=q.overflow_drops-drops_before;
                                         }
@@ -969,6 +982,7 @@ impl Pipeline {
                                     bail!("{interface}: {e}");
                                 }
                             }
+                            if selected_packets>0 {view.lock().packets+=selected_packets;}
                             if read_statistics { last_statistics = Instant::now(); }
                             if received==0 {
                                 if let [(_, _, socket)] = sockets.as_slice() {
@@ -1563,7 +1577,8 @@ fn accept_packet<F>(
 where
     F: FnMut(&[i16], &[u8], usize) -> Result<(Vec<i64>, Vec<u64>)>,
 {
-    let (h, _) = Header::decode_datagram(&p.bytes)?;
+    let (group, _) = xengine_protocol::SpecGroup::datagram(&p.bytes)?;
+    let h=group.headers()[0];
     if !probe.commissioning.is_empty() {
         let expected = probe.commissioning.iter().find(|e| e.board_id == h.board_id).context("unproven board")?;
         ensure!(h.contract() == expected.contract() && h.independent.receive_session_id == expected.independent.receive_session_id && h.independent.time_mapping_id == expected.independent.time_mapping_id, "common PPS commissioning identity changed");
@@ -1580,11 +1595,11 @@ where
             && r.destination_port == p.destination_port),
         "unapproved packet route"
     );
-    if assembler.is_none() && (approved.validate_packet(&h).is_err() || !h.correction_valid()) {
+    if assembler.is_none() && !group.headers().iter().any(|s| approved.validate_packet(s).is_ok() && s.correction_valid()) {
         view.lock().rejected_probe_packets += 1;
         return Ok(());
     }
-    let t = c.normalize_sample0(h.board_id, h.sample0)?;
+    let t=c.normalize_sample0(h.board_id,group.headers().last().unwrap().sample0)?;
     if assembler.is_some() && t < decimal(&c.start_sample0)? {
         view.lock().late_packets += 1;
         return Ok(());
@@ -1597,7 +1612,11 @@ where
         }
     }
     if assembler.is_some() {
-        approved.validate_packet(&h)?;
+        for slot in group.headers() {
+            if c.normalize_sample0(slot.board_id,slot.sample0)? >= decimal(&c.start_sample0)? {
+                approved.validate_packet(slot)?;
+            }
+        }
     }
     {
         let mut v = view.lock();
@@ -1625,9 +1644,6 @@ where
         }
     }
     if let Some(a) = assembler {
-        if t < decimal(&c.start_sample0)? {
-            return Ok(());
-        }
         a.push_routed(
             &p.bytes,
             p.source_ip,
@@ -1651,8 +1667,10 @@ where
             products(live, view)?;
         }
     } else {
-        if let Some(evidence) = probe.packet(c, h)? {
-            view.lock().probe = evidence;
+        for &slot in group.headers() {
+            if approved.validate_packet(&slot).is_ok() && slot.correction_valid() {
+                if let Some(evidence) = probe.packet(c, slot)? { view.lock().probe = evidence; }
+            }
         }
     }
     Ok(())
@@ -1739,7 +1757,8 @@ async fn capabilities() -> Json<Value> {
         "schema":"xengine.capabilities.v1",
         "managed_api":"/api/managed/v4",
         "contract_version":4,
-        "spec_input":"t510.spec.v6",
+        "spec_input":"t510.spec.v7",
+        "spec_quantization":{"bits":[16,8,4],"time_count_by_bits":{"16":1,"8":2,"4":4},"scope":"per_board","visibility_units":"wire_counts_squared"},
         "visibility_output":"xengine.visibility.v1",
         "recording_processor":"mswriter",
         "recording_api":"/api/mswriter/v1"
@@ -1887,7 +1906,7 @@ pub fn run(path: &Path, validate: bool) -> Result<()> {
     affinity::validate_service_pool(&c)?;
     if validate {
         let mut report =
-            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":6,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
+            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":7,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
         if !c.service_cpus.is_empty() {
             report["requested_affinity"]["service_cpus"] = json!(c.service_cpus);
         }
@@ -2176,7 +2195,7 @@ mod tests {
             boards: (0..boards)
                 .map(|b| Board {
                     board_id: b as u16,
-                    protocol_version: 6,
+                    protocol_version: 7,
                     core_version: "0x0001003a".into(),
                     local_anchor_sample0: (3416 + b as u64 * 4096).to_string(),
                     common_anchor_sample0: "3416".into(),
@@ -2241,6 +2260,7 @@ mod tests {
                 time_anchor_tai_fraction_ns: "0".into(),
                 time_quality: 4,
                 configuration_crc32: 0,
+                payload_format: 0,
                 scale_id: 0,
                 scale_mode: 0,
                 fft_shift: 0,
@@ -2266,7 +2286,7 @@ mod tests {
         let b = c.boards.iter().find(|b| b.board_id == a.board_id).unwrap();
         let local = common + decimal(&b.local_anchor_sample0).unwrap() - 3416;
         let mut h = Header::new_with_sample_rate(a.board_id, block, 0, c.sample_rate_hz).unwrap();
-        h.version = 6;
+        h.version = 7;
         h.sample0 = local;
         h.model_tag = 1;
         h.correction_id = 1;
@@ -2525,7 +2545,7 @@ mod tests {
             let elapsed = began.elapsed().as_secs_f64();
             assert_eq!(view.lock().packets, count as u64);
             assert_eq!(probe.frozen.as_ref().unwrap()["ready"], true);
-            eprintln!("simulated SPEC6 probe, {history} approved segments: {count} packets in {elapsed:.6}s, {:.3} Mpps, {:.3}x 8-input full-band packet rate", count as f64/elapsed/1e6, count as f64/elapsed/1_250_000.);
+            eprintln!("simulated SPEC7 probe, {history} approved segments: {count} packets in {elapsed:.6}s, {:.3} Mpps, {:.3}x 8-input full-band packet rate", count as f64/elapsed/1e6, count as f64/elapsed/1_250_000.);
         }
     }
 
@@ -3098,6 +3118,7 @@ mod tests {
         }
         let caps = client.get(format!("{url}/api/managed/v4/capabilities"))
             .send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(caps["spec_quantization"]["bits"], json!([16,8,4]));
         assert_eq!(caps["visibility_output"], "xengine.visibility.v1");
         for path in [
             "/api/managed/prepare",

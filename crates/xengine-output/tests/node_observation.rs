@@ -147,13 +147,7 @@ fn mapped_integrations_preserve_missing_invalid_and_valid_time_provenance() {
                         .collect(),
                     output_scales: headers
                         .iter()
-                        .map(|h| {
-                            h.map(|h| OutputScale {
-                                scale_id: h.scale_id,
-                                scale_mode: h.scale_mode,
-                                fft_shift: h.fft_shift,
-                            })
-                        })
+                        .map(|h| h.as_ref().map(OutputScale::from))
                         .collect(),
                 });
                 blocks.push(Block {
@@ -161,7 +155,7 @@ fn mapped_integrations_preserve_missing_invalid_and_valid_time_provenance() {
                     iq,
                     valid,
                     flags,
-                    contexts: headers.iter().map(|h| h.map(|h| h.encode())).collect(),
+                    contexts: headers.to_vec(),
                 });
             }
             direct.ingest_mapped_metadata(first, 1, runs).unwrap();
@@ -534,7 +528,7 @@ fn selected_dump_grid_has_no_extra_one_second_copy_at_either_rate() {
                         iq: vec![1; 256 * 2 * 2],
                         valid: vec![1, 1],
                         flags: vec![0, 0],
-                        contexts: vec![Some(h.encode())],
+                        contexts: vec![Some(h)],
                     })
                     .collect();
                 frames.push(Frame { sample0: t, blocks });
@@ -606,7 +600,7 @@ fn actual_output_scales_are_sealed_per_board_and_split_valid_runs() {
                     iq: vec![1; 256 * 2 * 2],
                     valid: vec![1, u8::from(n != 3)],
                     flags: vec![0, if n == 3 { MISSING } else { 0 }],
-                    contexts: vec![Some(left.encode()), (n != 3).then(|| right.encode())],
+                    contexts: vec![Some(left), (n != 3).then_some(right)],
                 }],
             }
         })
@@ -668,7 +662,7 @@ fn all_dump_intervals_preserve_joint_counts_and_a_completely_empty_window() {
         let frames=[[1,0],[0,1],[1,1]].into_iter().enumerate().map(|(t,valid)| {
             Frame {sample0:3416+t as u64*4096,blocks:vec![Block {block:15,
                 iq:(0..256*2).flat_map(|_|[3,4]).collect(),valid:valid.to_vec(),
-                flags:valid.map(|v|if v==0 {MISSING}else{0}).to_vec(),contexts:vec![Some(h.encode())]}]}
+                flags:valid.map(|v|if v==0 {MISSING}else{0}).to_vec(),contexts:vec![Some(h)]}]}
         }).collect();
         let mut recorder=Recorder::new(&root,c.clone(),32).unwrap();
         let mut cpu=|iq:&[i16],v:&[u8],n|correlate_exact(iq,v,n,256,2);
@@ -751,7 +745,7 @@ fn integer_spectrum_windows_preserve_exact_sums_missing_counts_and_v2_archive() 
         let frames=(0..2*n+1).map(|t| {
             let h=xengine_protocol::T510SpecHeader::new_with_sample_rate(0,15,t,320_000_000).unwrap();
             let missing=t==2;let values=[(t+1) as i16,2,3,(t%5) as i16];
-            Frame{sample0:3416+t*4096,blocks:vec![Block{block:15,iq:values.repeat(256),valid:vec![1,u8::from(!missing)],flags:vec![0,if missing{MISSING}else{0}],contexts:vec![Some(h.encode())]}]}
+            Frame{sample0:3416+t*4096,blocks:vec![Block{block:15,iq:values.repeat(256),valid:vec![1,u8::from(!missing)],flags:vec![0,if missing{MISSING}else{0}],contexts:vec![Some(h)]}]}
         }).collect();
         r.ingest(frames,&mut reference).unwrap();
         let file=r.finish(3416+(2*n+1)*4096,"completed",&mut reference).unwrap();

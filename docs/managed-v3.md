@@ -61,7 +61,7 @@ outputs remain enabled on F but never enter this node's assembler. Every input
 maps a unique antenna/polarization to one board ADC. Node IDs are safe file IDs.
 
 `data_origin` is hardware, simulator or replay, independent of `time_kind`
-(relative, simulated, tai). The live service rejects replay, requires SPEC6/core3a,
+(relative, simulated, tai). The live service rejects replay, requires SPEC7/core3a,
 and matches contract origin against its local configured origin. Current real
 multi-board and measured TAI operation are closed until independent common-time
 qualification exists; a caller-supplied boolean cannot qualify hardware. Simulator
@@ -125,7 +125,7 @@ timings, queue occupancy and route high-water marks once per second. Synthetic
 startup warmup is excluded. See [streaming design](streaming-runtime.md).
 
 Each board approval contains receiver session/time mapping/anchor, time quality,
-configuration CRC32, scale ID/mode/FFT shift, receiver segments and optional source
+configuration CRC32, payload format, scale ID/mode/FFT shift, receiver segments and optional source
 epoch/intervals. Every 64-bit identity/time is a decimal string. Segments specify
 revision ID, segment ID and local `[reference_sample0,valid_until_sample0)`.
 Source intervals independently specify model ID and local validity. Approval
@@ -361,3 +361,68 @@ See [current qualification](../reports/stages/x_node_00_status.md).
 Optional lossy `/api/monitor/v1/snapshot` feeds the separate 30 Hz display without
 changing managed control or science products. See [realtime monitor](realtime-monitor.md)
 for per-client selection, common-time F sampling, phase conventions and resource limits.
+
+## SPEC7 quantization
+
+`GET /api/managed/v4/capabilities` advertises `spec_quantization.bits` as
+`[16, 8, 4]`. This is decoder support. Hub must independently check F hardware
+readback and approve each board before starting a compressed stream. All
+blocks on a board share the same format. The X process never configures F.
+
+| I/Q bits per component | Approval payload_format | Product | Spectra | Header bytes | UDP payload with header | scale_mode |
+|---|---|---|---|---|---|---|
+| 16 | 0 (default) | 0xf101 | 1 | 256 | 8448 | original |
+| 8 | 1 | 0xf102 | 2 | 384 | 8576 | 257 |
+| 4 | 2 | 0xf103 | 4 | 640 | 8832 | 257 |
+
+Each packet carries 8192 science bytes in time-major order. The 256-byte
+base header is followed by one 128-byte descriptor per additional spectrum.
+On a given endpoint the frame and sequence counters advance by 16 per packet.
+Packet time advances by N times the spectrum stride (4096 or 8192 raw ticks).
+RX reorders whole packets and publishes all N slots together. A missing packet
+leaves N missing block samples. The integration boundary can fall inside a
+packet. Each slot retains its model, source, validity and clipping state.
+Live admission requires SPEC7. Historical SPEC6 captures remain decodable.
+
+Every initial approval and subsequent delta for a compressed board must carry
+`payload_format`, `scale_mode`, `scale_id` and `fft_shift` from hardware. For
+example, IQ8 with ADC0..7 shifts 0..7 has `payload_format=1`,
+`scale_mode=257`, `scale_id=1985229328`. Changing the format or any shift
+requires a new observation. Status exposes approvals as `approved_spec_formats`.
+The actual received scales travel in the [row provenance](node-output-contract.md).
+
+Each route reserves `ring_slots` physical payload slots of 8192 bytes.
+RX copies the science bytes unchanged into a slot. Out-of-order packets
+may first wait in a bounded reorder buffer. Logical cursors count spectra.
+On a board with N spectra per packet, a logical index k addresses packet
+floor(k/N) and offset (k mod N) × (8192/N) bytes in that packet. This gives
+N times the logical capacity with the same payload allocation. Metadata
+memory grows with the number of spectra. Queue depths use physical packets.
+A partial window release keeps the slot occupied until its final spectrum
+is released after GPU completion.
+
+CUDA reads native counts on both mapped and staged backends. The load into
+shared memory sign-extends each component, with I in the low nibble for IQ4.
+The integer products and sums use the original wire units. CPU decoding
+remains available for sampled previews, startup verification and replay.
+`compute.diagnostics.latest_sample.quant_clip_packets` counts published
+spectrum slots with each ADC clip bit set per board and block, including preroll.
+F hardware separately reports clipped complex sample counts. Clip bits
+do not change correction validity or scale identity.
+
+### Offline native Ring checks
+
+Run the CPU lease test and the local CUDA comparison from the X-engine root.
+The CUDA build needs a supported local GPU and the matching CUDA architecture.
+These tests use synthetic data and do not open a receive interface.
+
+```sh
+cargo test --locked --offline -p xengine-live --no-default-features native_packet_survives_partial_release
+cargo test --locked --offline -p xengine-live --features cuda native_ring_gpu_exact_oracle -- --ignored --test-threads=1
+```
+
+The GPU check exercises mixed IQ16/IQ8/IQ4 routes, a start inside a packet,
+ring wrap, sparse slot maps and segmented windows on mapped and staged memory.
+It compares every complex sum and joint valid count to an integer reference
+for 16 and 64 inputs. Network throughput and CPU utilization require a separate
+hardware run.

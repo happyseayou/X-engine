@@ -26,15 +26,17 @@ await page.fill('#targets','1,8,15');await page.click('#apply');await page.waitF
 // The actual waterfall keeps fixed storage across many wraps and uploads only
 // one new texture row per product. Duplicate products do no work.
 const waterfall=await page.evaluate(async()=>{const {Waterfall}=await import('/plots.js');const canvas=document.createElement('canvas'),w=new Waterfall(canvas,60);let allocations=0,uploads=0;if(w.gl){const a=w.gl.texImage2D.bind(w.gl),b=w.gl.texSubImage2D.bind(w.gl);w.gl.texImage2D=(...v)=>{allocations++;return a(...v);};w.gl.texSubImage2D=(...v)=>{uploads++;return b(...v);};}for(let i=0;i<4000;i++)w.push(String(i),[1,2,3,4]);const bytes=w.data.byteLength,duplicate=w.push('3999',[2,3,4,5]),last=w.sequence.toString();w.dispose();return{bytes,duplicate,last,allocations,uploads,webgl:Boolean(w.gl)};});assert.equal(waterfall.bytes,60*4*4);assert.equal(waterfall.duplicate,false);assert.equal(waterfall.last,'3999');if(waterfall.webgl){assert.equal(waterfall.allocations,1);assert.equal(waterfall.uploads,4000);}
-await page.click('[data-tab="science"]');await page.selectOption('#spectrumTarget','1');
-// Matrix double-click locks reference row; subsequent click picks target while keeping reference locked.
+await page.click('[data-tab="science"]');
 const mBox=await page.locator('#matrix').boundingBox();
-await page.mouse.dblclick(mBox.x+mBox.width*(5.5/16),mBox.y+mBox.height*(3.5/16));
-await page.waitForFunction(()=>!document.querySelector('#matrixLockBadge').hidden&&document.querySelector('#matrixLockBadge').textContent.includes('3')&&document.querySelector('#reference').value==='3');
-await page.mouse.click(mBox.x+mBox.width*(9.5/16),mBox.y+mBox.height*(0.5/16));
-await page.waitForFunction(()=>document.querySelector('#reference').value==='3'&&document.querySelector('#spectrumTarget').value==='9');
-await page.click('#matrixLockBadge');
-await page.waitForFunction(()=>document.querySelector('#matrixLockBadge').hidden);
+const matrixClick=(r,t)=>page.mouse.click(mBox.x+mBox.width*((t+0.5)/16),mBox.y+mBox.height*((r+0.5)/16));
+await matrixClick(3,5);
+await page.keyboard.down('Shift');
+await matrixClick(0,5);
+await matrixClick(0,9);
+await page.keyboard.up('Shift');
+assert.deepEqual(await page.locator('#pairFocus option').allTextContents(),['5 − 3 · 板内 · B7','5 − 0 · 板内 · B7','9 − 0 · 跨板']);
+await page.selectOption('#pairFocus','0:9');
+await page.waitForFunction(()=>document.querySelector('#legend').textContent==='9 − 0 · 跨板');
 // Spectrum drag-box zoom automatically narrows from/to subscription for 1x source resolution.
 const aBox=await page.locator('#amplitude').boundingBox();
 await page.mouse.move(aBox.x+aBox.width*0.60,aBox.y+aBox.height*0.5);
@@ -46,12 +48,12 @@ for(let k=0;k<60&&!calls.some(v=>v.includes('from=0')&&v.includes('to=3'));k++)a
 assert.ok(calls.some(v=>v.includes('from=0')&&v.includes('to=3')));
 await page.click('#resetZoom');
 await page.waitForFunction(()=>document.querySelector('#resetZoom').hidden);
-await page.selectOption('#reference','0');await page.fill('#targets','1');await page.click('#apply');
+await matrixClick(0,1);
 mode='missing';await page.waitForFunction(()=>document.querySelector('#count').textContent==='0 / 7812');assert.equal(await page.locator('#phase').textContent(),'—');assert.equal(await page.locator('#coherence').textContent(),'—');assert.equal(await page.locator('#count').textContent(),'0 / 7812');mode='live';await page.waitForFunction(()=>document.querySelector('#phase').textContent.includes('90.000'));
 await page.click('#pause');const frozen=await page.locator('#window').textContent();await page.waitForTimeout(400);assert.equal(await page.locator('#window').textContent(),frozen);await page.click('#pause');await page.waitForFunction(old=>document.querySelector('#window').textContent!==old,frozen);
 mode='idle';await page.waitForFunction(()=>document.querySelector('#state').textContent==='IDLE');assert.equal(await page.locator('#phase').textContent(),'—');mode='live';epoch='fixture-B';await page.waitForFunction(()=>document.querySelector('#observation').textContent==='fixture-B');
 // Per-client choices stay independent and four-slot limit releases disconnected clients.
-const second=await browser.newPage();await second.goto(url);await second.waitForFunction(()=>document.querySelector('#phase').textContent.includes('90.000'));await second.selectOption('#reference','8');await second.fill('#targets','15');await second.click('#apply');await second.waitForFunction(()=>document.querySelector('#legend').textContent==='目标 15 − 参考 8');assert.equal(await page.locator('#reference').inputValue(),'0');await second.close();
+const second=await browser.newPage();await second.goto(url);await second.waitForFunction(()=>document.querySelector('#phase').textContent.includes('90.000'));await second.click('#pickPairs');await second.click('#pairClear');await second.click('#pairGrid button[value="8:15"]');await second.click('#pairApply');await second.waitForFunction(()=>document.querySelector('#legend').textContent==='15 − 8 · 板内 · B42');assert.equal(await page.locator('#reference').inputValue(),'0');await second.close();
 await page.evaluate(async()=>{window.extraDisplaySockets=[];for(let i=0;i<3;i++){const ws=new WebSocket(`ws://${location.host}/api/monitor/v1/stream`);await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});window.extraDisplaySockets.push(ws);}});
 const capacity=await page.evaluate(()=>new Promise(resolve=>{const ws=new WebSocket(`ws://${location.host}/api/monitor/v1/stream`);ws.onopen=()=>resolve(false);ws.onerror=()=>resolve(true);setTimeout(()=>resolve(false),2000);}));assert.equal(capacity,true);
 await page.evaluate(()=>{for(const ws of window.extraDisplaySockets)ws.close();});

@@ -38,12 +38,13 @@ int xengine_cuda_correlate_persistent(
 
 typedef struct {
     const uint8_t *base;
-    uint64_t first, slots, slot_bytes, payload_offset;
+    // Logical spectrum indices and byte stride. Format 0/1/2 = IQ16/8/4.
+    uint64_t first, slots, slot_bytes, payload_offset, payload_format;
 } xengine_spec_ring;
 typedef struct { uint32_t board, lane; } xengine_ring_input;
 // Rings and validity are in [owned frequency block, board] order. A batch
 // has consecutive spectrum slots unless frame_slots supplies [spectrum, route]
-// physical slot indices (UINT32_MAX means missing/invalid). All referenced
+// logical spectrum indices modulo ring capacity (UINT32_MAX means missing/invalid). All referenced
 // payloads remain leased until this synchronous call returns.
 int xengine_cuda_correlate_node_rings(void *context, const xengine_spec_ring *rings,
     const uint8_t *valid, uint32_t boards, const xengine_ring_input *inputs,

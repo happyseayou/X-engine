@@ -1,6 +1,6 @@
 {
   "schema": "centerhub.component-contracts.v1",
-  "revision": 2,
+  "revision": 3,
   "authority": "Center-HUB/contracts/current.json",
   "control": {
     "hub_api": "/api/v3/interferometer",
@@ -16,7 +16,9 @@
   },
   "data": {
     "core_version": "0x0001003a",
-    "spec_version": 6,
+    "spec_version": 7,
+    "header_bytes_by_bits": {"16":256,"8":384,"4":640},
+    "spectra_per_packet_by_bits": {"16":1,"8":2,"4":4},
     "header_bytes": 256,
     "payload_bytes": 8192,
     "sample_counter_hz": 320000000,

@@ -43,7 +43,7 @@ pub fn run(contract_path: &Path, packets: &Path, output: &Path, cpu: bool) -> Re
         }
         let length = u32::from_le_bytes(prefix[..4].try_into().unwrap()) as usize;
         ensure!(
-            (8320..=8448).contains(&length),
+            matches!(length, 2304 | 4352 | 8320 | 8352 | 8384 | 8448 | 8576 | 8832),
             "capture datagram length outside SPEC bounds"
         );
         let mut packet = vec![0u8; length];

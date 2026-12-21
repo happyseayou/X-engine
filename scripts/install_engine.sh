@@ -37,7 +37,7 @@ elif gate['schema']=='xengine.window-order-gate.v1':
 else:
     assert gate['schema']=='xengine.node-gpu-gate.v1'
 p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
-assert m['control_mode']=='managed' and m['protocol_version']==6 and m['managed_contract_version'] in (3,4)
+assert m['control_mode']=='managed' and m['protocol_version']==7 and m['managed_contract_version'] in (3,4)
 assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
 for name,sha in m['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==sha,name
 PY

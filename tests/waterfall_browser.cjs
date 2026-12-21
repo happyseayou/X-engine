@@ -50,9 +50,10 @@ function frame(q) {
     catalog, science_age_ms:9, fast_age_ms:5,
     science:{reference,targets,focus_bin,sequence:String(x),start_sample0:String(start),end_sample0:String(start+65536000n),
       duration_ms:204.8,expected_spectra:'16000',matrix,bins:scienceBins,contexts,
-      traces:targets.map(target=>({target,real:trace(Math.cos),imag:trace(Math.sin)})),auto_db:[]},
+      traces:(JSON.parse(q.get('baselines')) || targets.filter(t=>!q.has('spectrum_target')||t===Number(q.get('spectrum_target'))).map(t=>[reference,t])).map(([reference,target])=>({
+        reference,target,real:trace(a=>Math.cos(a+target)),imag:trace(a=>Math.sin(a+target))})),auto_db:[]},
     fast:{reference,focus_bin,sequence:String(base+BigInt(f)*2n),start_sample0:String(fastStart),end_sample0:String(fastStart+32768n),
-      bins,window_spectra:8,contexts,power:[reference,...targets].map(input=>({input,db:bins.map((_,k)=>power(k,f)+input/10)})),
+      bins,window_spectra:8,contexts,power:(q.has("view")?[reference]:[reference,...targets]).map(input=>({input,db:bins.map((_,k)=>power(k,f)+input/10)})),
       phases:targets.map(target=>({target,mean:[1,0.35],coherence:0.21,count:8}))}
   };
 }
@@ -139,9 +140,34 @@ async function rasterTest(forceCpu) {
       assert.equal(new Set(raster.dataColors.map(String)).size,4);
       assert.ok(raster.dataColors.every(c => String(c) !== String(raster.nullColor)));
     }
-    await page.selectOption('#reference','9');
-    await page.fill('#targets','10');
-    await page.click('#apply');
+    const pick = async keys=>{
+      await page.click('#pickPairs');
+      await page.click('#pairClear');
+      for(const key of keys) await page.click('#pairGrid button[value="'+key+'"]');
+      await page.click('#pairApply');
+    };
+    await page.click('#pickPairs');
+    const cells = page.locator('#pairGrid button');
+    assert.equal(await cells.count(),120);
+    assert.ok(await page.locator('#pairGrid').evaluate(el=>el.scrollHeight<=el.clientHeight));
+    assert.ok(await cells.evaluateAll(bs=>bs.every(b=>{
+      const [i,j]=b.value.split(':').map(Number);
+      return i<j && +b.style.gridRowStart===i+2 && +b.style.gridColumnStart===j+2;
+    })));
+    await page.hover('#pairGrid button[value="9:10"]');
+    assert.match(await page.textContent('#pairHint'),/10 − 9 · 板内 · B130/);
+    await page.screenshot({path:out+'/picker.png'});
+    await page.selectOption('#pairFilter','跨板');
+    assert.equal(await cells.count(),64);
+    await page.click('#pairClear');
+    await page.click('#pairAll');
+    assert.equal(await page.textContent('#pairCount'),'已选 64 条');
+    await page.selectOption('#pairFilter','板内');
+    assert.equal(await cells.count(),56);
+    await page.selectOption('#pairFilter','自相关');
+    assert.equal(await cells.count(),16);
+    await page.click('#pairCancel');
+    await pick(['9:10']);
     await page.selectOption('#amplitudeUnit','db');
     await page.waitForFunction(()=>document.querySelector('#phase').textContent !== '—');
     await page.keyboard.press('g');
@@ -171,14 +197,49 @@ async function rasterTest(forceCpu) {
     await page.click('#amplitudeWaterfall',{position:{x:200,y:70}});
     await page.waitForFunction(()=>document.querySelector('#phase').textContent !== '—');
     assert.ok(await rows('#fallSpan') >= n, 'focus-only selection must retain rows');
+    await pick(['0:10','9:10','2:11','9:12','9:13']);
+    const waitGrid = async (kind,count) => page.waitForFunction(({kind,count})=>{
+      const cards=[...document.querySelectorAll('#'+kind+'Grid > section:not([hidden])')];
+      return cards.length===count && cards.every(el=>el.querySelector('canvas:not([hidden])').width>300);
+    },{kind,count});
+    await waitGrid('science',4);
+    const labels = kind => page.locator('#'+kind+'Grid > section:visible .fall-label').allTextContents();
+    assert.deepEqual((await labels('science')).map(x=>x.split('　')[0]),['10 − 0 · 跨板','10 − 9 · 板内 · B130','11 − 2 · 跨板','12 − 9 · 板内 · B130']);
     await page.selectOption('#fallMode','phase');
+    await waitGrid('science',4);
+    await page.hover('#scienceGrid section:nth-child(3) canvas:not([hidden])');
+    await page.waitForFunction(()=>document.querySelector('#plotTooltip').textContent.includes('11 − 2 · 跨板'));
+    await page.mouse.move(1,1);
+    await page.screenshot({path:out+'/multi-x.png'});
+    await page.click('#science [aria-label="下一组"]');
+    await waitGrid('science',1);
+    assert.ok((await labels('science'))[0].startsWith('13 − 9 · 板内 · B130'));
+    await page.click('#science [aria-label="上一组"]');
+    await waitGrid('science',4);
     await page.click('#science .expand');
     await page.keyboard.press('Escape');
     assert.ok(await page.locator('#matrix').isVisible());
     await page.click('[data-tab="fengine"]');
+    await page.selectOption('#reference','9');
+    await page.fill('#targets','8,10,11,12,13');
+    await page.click('#apply');
     await page.selectOption('#profile','high');
     await page.click('[data-chart="fastWaterfall"]');
     await page.waitForFunction(()=>parseInt(document.querySelector('#fastFallSpan').textContent.split(' ')[1]) >= 15);
+    await waitGrid('fast',4);
+    assert.deepEqual((await labels('fast')).map(x=>x.split('　')[0]),['输入 9 · 参考','输入 8','输入 10','输入 11']);
+    await page.hover('#fastGrid section:nth-child(4) canvas:not([hidden])');
+    await page.waitForFunction(()=>document.querySelector('#plotTooltip').textContent.includes('输入 11'));
+    await page.mouse.move(1,1);
+    await page.screenshot({path:out+'/multi-f.png'});
+    await page.click('#fengine [aria-label="下一组"]');
+    await waitGrid('fast',3);
+    assert.deepEqual((await labels('fast')).map(x=>x.split('　')[0]),['输入 9 · 参考','输入 12','输入 13']);
+    await page.click('#fengine .fall-nav button:nth-child(2)');
+    await waitGrid('fast',1);
+    await page.click('#fengine .fall-nav button:first-child');
+    await waitGrid('fast',4);
+    await page.waitForFunction(()=>parseInt(document.querySelector('#fastFallSpan').textContent.split(' ')[1]) >= 5);
     await page.selectOption('#fastFallColormap','viridis');
     await page.click('#fastFallLock');
     const scale = await page.textContent('#fastFallScaleMin');

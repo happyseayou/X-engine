@@ -46,6 +46,18 @@
   </div>
 </header>
 
+<dialog id="pairsDialog" aria-label="选择基线">
+  <h2>选择基线</h2>
+
+  <div class="pair-actions">
+    <select id="pairFilter" aria-label="基线类型"><option value="">全部互相关</option><option>跨板</option><option>板内</option><option>自相关</option><option>板卡未知</option><option>已选</option></select>
+    <button id="pairAll">全选当前组</button><button id="pairClear">清空</button>
+  </div>
+  <div class="pair-key"><span data-type="板内">板内</span><span data-type="跨板">跨板</span><span data-type="选中">已选</span></div>
+  <div id="pairGrid" role="group" aria-label="基线上三角矩阵"></div>
+  <div id="pairHint"></div>
+  <div class="pair-actions"><span id="pairCount"></span><button id="pairCancel">取消</button><button id="pairApply">应用基线</button></div>
+</dialog>
 <main>
   <section id="selection" class="selection-bar" aria-label="显示选择">
     <div class="selection">
@@ -57,6 +69,8 @@
           <option value="bgcal_candidate">候选扣除 · 仅查看</option>
         </select>
       </label>
+      <label class="pair-ui"><span>聚焦基线 · 相位按左减右</span><select id="pairFocus"></select></label>
+      <button class="pair-ui" id="pickPairs">选择基线</button>
       <label class="sel-ref">
         <span>参考</span>
         <select id="reference"></select>
@@ -240,7 +254,7 @@
         </div>
 
         <footer>
-          <span id="legend">目标 − 参考</span>
+          <span id="legend">基线</span>
           <output id="cursor">—</output>
           <span>X 更新 <b id="productHz">0 Hz</b></span>
         </footer>
@@ -258,7 +272,7 @@
           <div class="readout-hero">
             <div class="hero-main">
               <div id="frequency" class="frequency">—</div>
-              <div class="hero-sub">目标 − 参考 · <span id="readoutPair">—</span> <span id="integrationTime"></span></div>
+              <div class="hero-sub">基线 · <span id="readoutPair">—</span> <span id="integrationTime"></span></div>
             </div>
             <svg id="phaseDial" class="phase-dial" viewBox="0 0 64 64" width="56" height="56" aria-hidden="true">
               <circle cx="32" cy="32" r="26" class="dial-ring"></circle>
@@ -291,7 +305,6 @@
           <div class="plot-title">
             <div class="matrix-title-group">
               <h2 id="matrixTitle">基线矩阵</h2>
-              <button id="matrixLockBadge" type="button" class="matrix-lock-badge" hidden title="点击解锁参考输入 (Esc)"></button>
             </div>
             <select id="matrixMode" aria-label="矩阵显示量">
               <option value="phase">相位</option>
@@ -302,8 +315,7 @@
           <div id="matrixColumns" class="matrix-columns" aria-hidden="true"></div>
           <div class="matrix-wrap">
             <div id="matrixRows" class="matrix-rows" aria-hidden="true"></div>
-            <canvas id="matrix" aria-label="纵轴参考输入，横轴目标输入"></canvas>
-            <span id="matrixRowLock" hidden></span>
+            <canvas id="matrix" aria-label="基线矩阵，相位为列减行"></canvas>
             <div id="matrixTargets" aria-hidden="true"></div>
             <span id="matrixSelection" hidden></span>
             <span id="matrixHover" hidden></span>
@@ -313,7 +325,7 @@
             <span class="scale-color" id="matrixColor"></span>
             <span id="matrixScaleMax">+180°</span>
           </div>
-          <div class="muted clip" id="matrixLegend">双击锁定参考 · 锁定时单击任选另一目标 · Shift+点击多选</div>
+          <div class="muted clip" id="matrixLegend">点击选择基线 · Shift+点击增减 · 相位为列减行</div>
         </article>
 
         <details id="phasorPanel" class="inspector-detail" open>
@@ -851,8 +863,9 @@
       <dt>频谱 / 趋势图拖拽</dt><dd>左右框选区间缩放（频谱缩至 ≤512 bin 自动切换 1× 源分辨率）；Shift+拖拽平移；滚轮以光标为中心缩放；双击重置</dd>
       <dt>纵坐标轴交互</dt><dd>鼠标悬停在纵轴刻度区域，滚轮缩放纵轴范围（Shift+滚轮或拖拽纵轴上下平移），双击纵轴重置</dd>
       <dt>频谱 / 瀑布图点击</dt><dd>将聚焦 bin 切换至光标所在频点</dd>
-      <dt>基线矩阵</dt><dd>点击切换参考/目标；双击（或点击行号）锁定/解锁参考输入；锁定时点击另一输入快速切换目标；Shift+点击增减多目标</dd>
+      <dt>基线矩阵</dt><dd>点击选择基线，Shift+点击增减，互换行列可反转相位方向</dd>
       <dt>图例标签</dt><dd>点击显示/隐藏曲线；悬停高亮对应通道</dd>
+      <dt>多路瀑布</dt><dd>干涉页点击“选择基线”，可按跨板或板内多选，每组最多四条基线，F 图每组保留参考输入并显示最多三个目标。各图共用色阶。翻组后从新数据开始绘制。</dd>
       <dt>瀑布历史</dt><dd>一行显示一个收到的产品，新谱在下。灰色单元为缺测。悬停查看精确序号，橙色标记表示相邻谱的间隔超过 1.5 秒且超过 3 倍积分时间。</dd>
       <dt>G</dt><dd>按原始 bin 或合同频率定位频点</dd>
       <dt>F / Esc</dt><dd>展开图表 / 还原布局</dd>

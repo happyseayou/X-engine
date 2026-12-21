@@ -55,7 +55,7 @@ pub struct Block {
     pub iq: Vec<i16>,
     pub valid: Vec<u8>,
     pub flags: Vec<u32>,
-    pub contexts: Vec<Option<Vec<u8>>>,
+    pub contexts: Vec<Option<Header>>,
 }
 pub struct Frame {
     pub sample0: u64,
@@ -213,8 +213,9 @@ impl Assembler {
         Ok(())
     }
     pub fn push(&mut self, datagram: &[u8], source_port: u16, destination_port: u16) -> Result<()> {
-        let (h, payload) = Header::validate_datagram(datagram, source_port, destination_port)?;
-        self.push_decoded(h, payload)
+        Header::validate_datagram(datagram, source_port, destination_port)?;
+        let (g,payload)=xengine_protocol::SpecGroup::datagram(datagram)?;
+        self.push_group(g.headers(),payload)
     }
     pub fn new_semantic(
         contract: Contract,
@@ -295,7 +296,8 @@ impl Assembler {
         destination_ip: std::net::Ipv4Addr,
         destination_port: u16,
     ) -> Result<()> {
-        let (h, payload) = Header::decode_datagram(datagram)?;
+        let (g,payload)=xengine_protocol::SpecGroup::datagram(datagram)?;
+        let h=g.headers()[0];
         ensure!(
             self.contract
                 .routes
@@ -309,7 +311,22 @@ impl Assembler {
                     && r.destination_port == destination_port),
             "packet endpoint disagrees with approved route"
         );
-        self.push_decoded(h, payload)
+        self.push_group(g.headers(),payload)
+    }
+    fn push_group(&mut self, headers: &[Header], payload: &[u8]) -> Result<()> {
+        let range = decimal(&self.contract.start_sample0)?..decimal(&self.contract.end_sample0)?;
+        let mut overlaps = false;
+        for (&h, iq) in headers
+            .iter()
+            .zip(payload.chunks_exact(payload.len() / headers.len()))
+        {
+            if range.contains(&self.contract.normalize_sample0(h.board_id, h.sample0)?) {
+                self.push_decoded(h, iq)?;
+                overlaps = true;
+            }
+        }
+        ensure!(overlaps, "packet outside observation window");
+        Ok(())
     }
     fn push_decoded(&mut self, h: Header, payload: &[u8]) -> Result<()> {
         ensure!(
@@ -341,7 +358,7 @@ impl Assembler {
         }
         // Caller must consume ready frames before allowing an unbounded producer.
         ensure!(
-            self.pending.contains_key(&t) || self.pending.len() < self.reorder_frames as usize + 2,
+            self.pending.contains_key(&t) || self.pending.len() < self.reorder_frames as usize + 1 + usize::from(h.time_count),
             "assembler backpressure: drain ready frames"
         );
         let frame = self.pending.entry(t).or_default();
@@ -350,23 +367,24 @@ impl Assembler {
                 .values()
                 .filter(|p| p.header.board_id == h.board_id)
                 .all(
-                    |p| p.header.correction_identity() == h.correction_identity()
+                    |p| h.same_spectrum_group(&p.header) && p.header.correction_identity() == h.correction_identity()
                         && p.header.contract() == h.contract()
                         && p.header.correction_flags == h.correction_flags
                 ),
             "frequency blocks cross board identities/validity"
         );
+        let mut expanded = vec![0; PAYLOAD_BYTES];
+        h.expand_iq(payload, &mut expanded)?;
         let key = (h.board_id, h.block_index);
         if let Some(old) = frame.get_mut(&key) {
             ensure!(
-                old.header == h && old.payload == payload,
+                old.header == h && old.payload == expanded,
                 "conflicting duplicate packet"
             );
             old.duplicate = true;
             self.counters.duplicates += 1;
             return Ok(());
         }
-        ensure!(payload.len() == PAYLOAD_BYTES, "payload length");
         if !h.correction_valid() {
             self.counters.invalid += 1;
         }
@@ -374,7 +392,7 @@ impl Assembler {
             key,
             Packet {
                 header: h,
-                payload: payload.to_vec(),
+                payload: expanded,
                 duplicate: false,
             },
         );
@@ -415,7 +433,7 @@ impl Assembler {
                 };
                 for (bi, b) in self.contract.boards.iter().enumerate() {
                     match packets.get(&(b.board_id, block)) {
-                        Some(p) => out.contexts[bi] = Some(p.header.encode()),
+                        Some(p) => out.contexts[bi] = Some(p.header),
                         None => self.counters.missing_blocks += 1,
                     }
                 }

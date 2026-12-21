@@ -1,6 +1,5 @@
-//! Current T510 SPEC v5, with historical v2-v4 decoding. AXIS words are little
-//! endian; the 192-byte header adds model validity and source identity after
-//! the unchanged v4 synchronization/correction layout.
+//! T510 SPEC v6 (IQ16/IQ8/IQ4), with historical v2-v5 decoding. AXIS words are little
+//! endian. The v6 header is 256 bytes. The legacy constructor defaults to v5.
 //! Internal relative time is valid for a single board; it is never labelled TAI.
 
 use serde::{Deserialize, Serialize};
@@ -12,15 +11,22 @@ pub const HEADER_BYTES: usize = 192;
 pub const CORRECTION_VALID: u32 = 1;
 pub const MODEL_EXPIRED: u32 = 32;
 pub const TIME_INVALID: u32 = 64;
+/// Fixed base size. For the complete wire header use T510SpecHeader::header_bytes.
 pub fn header_bytes(version: u16) -> Option<usize> {
     match version {
         2 | 3 => Some(128),
         4 => Some(160),
         5 => Some(192),
-        6 => Some(256),
+        6 | 7 => Some(256),
         _ => None,
     }
 }
+mod group;
+pub use group::SpecGroup;
+mod quantization;
+pub use quantization::*;
+
+/// Expanded IQ16 ring slot size. Wire payload size depends on the format.
 pub const PAYLOAD_BYTES: usize = 8192;
 pub const UDP_PAYLOAD_BYTES: usize = HEADER_BYTES + PAYLOAD_BYTES;
 pub const CHANNELS_PER_BLOCK: u16 = 256;
@@ -170,6 +176,8 @@ pub struct T510SpecHeader {
     pub unix_sec: u64,
     pub pps_count: u64,
     pub sample0: u64,
+    /// Derived slot within the physical packet. Never synthesized into frame_id.
+    pub time_index: u16,
     pub frame_id: u64,
     pub seq_no: u32,
     pub chan0: u32,
@@ -189,6 +197,7 @@ pub struct T510SpecHeader {
     pub spec_sample_rate_hz: u32,
     pub scale_mode: u16,
     pub spec_half_band: bool,
+    pub quant_clip_mask: u8,
     pub sync_generation: u64,
     pub sync_observation_tag: u64,
     pub sync_metadata: u64,
@@ -237,6 +246,7 @@ impl T510SpecHeader {
             unix_sec: 1,
             pps_count: 0,
             sample0: spectrum_index.saturating_mul(u64::from(sample0_stride)),
+            time_index: 0,
             frame_id: packet_sequence,
             seq_no: packet_sequence as u32,
             chan0: u32::from(block_index) * u32::from(CHANNELS_PER_BLOCK),
@@ -255,6 +265,7 @@ impl T510SpecHeader {
             spec_status_flags,
             spec_sample_rate_hz,
             scale_mode: 0,
+            quant_clip_mask: 0,
             spec_half_band: block_index >= BLOCK_COUNT / 2,
             sync_generation: 1,
             sync_observation_tag: 1,
@@ -299,8 +310,12 @@ impl T510SpecHeader {
     }
     pub fn header_bytes(&self) -> usize {
         header_bytes(self.version).expect("validated version")
+            + if self.version == 7 {
+                128 * usize::from(self.time_count.saturating_sub(1))
+            } else {
+                0
+            }
     }
-
     pub fn source_port(&self) -> u16 {
         SOURCE_BASE_PORT.saturating_add(self.block_index)
     }
@@ -341,6 +356,7 @@ impl T510SpecHeader {
         }
     }
 
+    /// Encode just the base record. For a packed header use SpecGroup::encode.
     pub fn encode(&self) -> Vec<u8> {
         let words = [
             (u64::from(MAGIC) << 32) | (u64::from(self.version) << 16) | self.header_bytes() as u64,
@@ -367,6 +383,7 @@ impl T510SpecHeader {
                 | u64::from(self.spec_status_flags),
             (u64::from(self.spec_sample_rate_hz) << 32)
                 | (u64::from(self.scale_mode) << 16)
+                | (u64::from(self.quant_clip_mask) << 8)
                 | u64::from(self.spec_half_band),
             self.sync_generation,
             self.sync_observation_tag,
@@ -389,14 +406,19 @@ impl T510SpecHeader {
             self.independent.source_valid_until_sample0,
             self.independent.independent_quality,
         ];
-        let mut out = vec![0u8; self.header_bytes()];
-        for (index, word) in words.into_iter().take(self.header_bytes() / 8).enumerate() {
+        // Only the base record. Use SpecGroup::encode for any additional descriptors.
+        let mut out = vec![0u8; header_bytes(self.version).unwrap()];
+        for (index, word) in words.into_iter().take(out.len() / 8).enumerate() {
             out[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
         }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        Ok(SpecGroup::decode(bytes)?.headers()[0])
+    }
+
+    fn decode_base(bytes: &[u8]) -> Result<([u64; 32], Self), ProtocolError> {
         if bytes.len() < 8 {
             return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
@@ -404,7 +426,9 @@ impl T510SpecHeader {
         check((first >> 32) as u32, MAGIC, "magic")?;
         let version = ((first >> 16) & 0xffff) as u16;
         let size = header_bytes(version).ok_or(ProtocolError::Version(version))?;
-        check((first & 0xffff) as u16, size as u16, "header_bytes")?;
+        if version < 7 {
+            check(first as u16, size as u16, "header_bytes")?;
+        }
         if bytes.len() < size {
             return Err(ProtocolError::TruncatedHeader(bytes.len()));
         }
@@ -412,6 +436,11 @@ impl T510SpecHeader {
         for (index, chunk) in bytes[..size].chunks_exact(8).enumerate() {
             words[index] = u64::from_le_bytes(chunk.try_into().unwrap());
         }
+        let h = Self::from_words(&words, version)?;
+        check(first as u16, h.header_bytes() as u16, "header_bytes")?;
+        Ok((words, h))
+    }
+    fn from_words(words: &[u64; 32], version: u16) -> Result<Self, ProtocolError> {
         check(
             ((words[1] >> 32) & 0xffff) as u16,
             STREAM_SPEC,
@@ -430,18 +459,31 @@ impl T510SpecHeader {
         if chan_count == 0 || time_count == 0 || ninput == 0 || block_count == 0 {
             return Err(ProtocolError::ZeroDimension);
         }
-        check(payload_format, PAYLOAD_FORMAT_IQ16, "payload_format")?;
-        check(product_id, PRODUCT_FENGINE_IQ16, "product_id")?;
+        let mode = (words[11] >> 16) as u16;
+        let size_bytes = spec_payload_size(version, payload_format, mode)?;
+        check(
+            product_id,
+            PRODUCT_FENGINE_IQ16 + payload_format,
+            "product_id",
+        )?;
         check(chan_count, CHANNELS_PER_BLOCK, "chan_count")?;
-        check(time_count, TIME_COUNT, "time_count")?;
+        check(
+            time_count,
+            if version == 7 {
+                1 << payload_format
+            } else {
+                TIME_COUNT
+            },
+            "time_count",
+        )?;
         check(ninput, INPUTS_PER_BOARD, "ninput")?;
-        check(payload_bytes, PAYLOAD_BYTES as u32, "payload_bytes")?;
+        check(payload_bytes, size_bytes as u32, "payload_bytes")?;
         check(nchan, NCHAN, "nchan")?;
         check(block_count, BLOCK_COUNT, "block_count")?;
         let implied = u64::from(chan_count)
             .checked_mul(u64::from(time_count))
             .and_then(|x| x.checked_mul(u64::from(ninput)))
-            .and_then(|x| x.checked_mul(4))
+            .and_then(|x| x.checked_mul(4 >> payload_format))
             .ok_or(ProtocolError::PayloadShape)?;
         if implied != u64::from(payload_bytes) {
             return Err(ProtocolError::PayloadShape);
@@ -477,7 +519,8 @@ impl T510SpecHeader {
         {
             return Err(ProtocolError::Stage32Status(status));
         }
-        if words[11] & 0x0000_0000_0000_fffe != 0 {
+        let reserved = if payload_format == 0 { 0xfffe } else { 0x00fe };
+        if words[11] & reserved != 0 {
             return Err(ProtocolError::ReservedNonZero);
         }
         let expected_half = block_index >= BLOCK_COUNT / 2;
@@ -517,6 +560,7 @@ impl T510SpecHeader {
             unix_sec: words[2],
             pps_count: words[3],
             sample0: words[4],
+            time_index: 0,
             frame_id: words[5],
             seq_no: (words[6] >> 32) as u32,
             chan0,
@@ -535,6 +579,7 @@ impl T510SpecHeader {
             spec_status_flags: status,
             spec_sample_rate_hz,
             scale_mode: ((words[11] >> 16) & 0xffff) as u16,
+            quant_clip_mask: (words[11] >> 8) as u8,
             spec_half_band: words[11] & 1 != 0,
             sync_generation: words[12],
             sync_observation_tag: words[13],
@@ -561,7 +606,6 @@ impl T510SpecHeader {
             },
         })
     }
-
     pub fn validate_datagram(
         datagram: &[u8],
         source_port: u16,
@@ -703,6 +747,8 @@ pub enum ProtocolError {
     ReservedNonZero,
     #[error("stream dimensions must be non-zero")]
     ZeroDimension,
+    #[error("unsupported SPEC v{version} payload_format={format}, scale_mode={mode:#06x}")]
+    Quantization { version: u16, format: u16, mode: u16 },
     #[error("payload dimensions do not match payload_bytes")]
     PayloadShape,
     #[error("frequency dimensions do not match nchan")]

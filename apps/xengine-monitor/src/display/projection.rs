@@ -392,7 +392,7 @@ pub(super) fn frame(mut frame: Value, selection: &Selection, catalog: &Value) ->
         if f_view(selection) {
             science["board_coverage"] = coverage(catalog, runs);
         } else if let Some(traces) = science["traces"].as_array_mut() {
-            if let Some(target) = selection.spectrum_target {
+            if let Some(target) = selection.spectrum_target.filter(|_|selection.chart.as_deref()!=Some("waterfall")) {
                 traces.retain(|trace| trace["target"].as_u64() == Some(target as u64));
             }
         }
@@ -437,7 +437,13 @@ pub(super) fn frame(mut frame: Value, selection: &Selection, catalog: &Value) ->
     }
     // Startup/catalog metadata is sent separately. Recurring frames reserve room
     // for the 1 Hz status message, even when a spectrum needs fewer plot points.
-    for limit in [64, 24, 8] {
+    let waterfall=matches!(selection.chart.as_deref(),Some("waterfall"|"fastWaterfall"));
+    if waterfall && frame["science"].is_object() {
+        frame["science"].as_object_mut()?.remove("board_coverage");
+        if f_view(selection) {frame["science"]=Value::Null;}
+    }
+    for limit in [64, 24, 8, 4, 2] {
+        if limit < 8 && !waterfall {break;}
         thin(&mut frame["science"], limit);
         thin(&mut frame["fast"], limit);
         let bytes = serde_json::to_vec(&frame).ok()?;

@@ -641,3 +641,131 @@ fn integer_windows_gpu_exact_oracle() {
         }
     }}
 }
+#[test]
+#[ignore = "local CUDA native SPEC7 ring, synthetic input, no NIC"]
+fn native_ring_gpu_exact_oracle() {
+    // Eight logical spectra per route, different physical capacities. Start
+    // inside a packet and wrap all three rings during the same GPU batch.
+    let rings = [0u16, 1, 2].map(|fmt| {
+        let n = 1usize << fmt;
+        let r = Ring::native(8 / n, fmt).unwrap();
+        for first in (0..12).step_by(n) {
+            if first == 8 {
+                r.release_through(5).unwrap();
+            }
+            let headers = (0..n)
+                .map(|i| {
+                    let mut h =
+                        Header::new_with_sample_rate(fmt, 0, (first + i) as u64, 320_000_000)
+                            .unwrap();
+                    h.version = 7;
+                    h.payload_format = fmt;
+                    h.product_id += fmt;
+                    h.scale_mode = if fmt == 0 { 0 } else { 257 };
+                    h.time_count = n as u16;
+                    h.time_index = i as u16;
+                    h
+                })
+                .collect::<Vec<_>>();
+            let bytes = (0..8192)
+                .map(|i| ((first + i / (8192 / n)) * 39 + i * 17 + i / 13) as u8)
+                .collect::<Vec<_>>();
+            assert!(r.try_group(&headers, &bytes).unwrap());
+        }
+        r
+    });
+    let maps = rings
+        .iter()
+        .map(|r| r.map_gpu().unwrap())
+        .collect::<Vec<_>>();
+    for size in [16, 64] {
+        let inputs = (0..size)
+            .map(|i| RingInput {
+                board: (i % 3) as u32,
+                lane: (i % 8) as u32,
+            })
+            .collect::<Vec<_>>();
+        let mut gpu = GpuCorrelator::new(7, 256, size).unwrap();
+        let mut iq = Vec::new();
+        for t in 0..7 {
+            let frames = rings.each_ref().map(|r| {
+                let mut f = [0; 4096];
+                r.copy(t, &mut f);
+                f
+            });
+            for ch in 0..256 {
+                for input in &inputs {
+                    let off = ch * 16 + input.lane as usize * 2;
+                    iq.extend_from_slice(&frames[input.board as usize][off..off + 2]);
+                }
+            }
+        }
+        let mut valid = vec![1; 7 * size];
+        let expected = xengine_core::node::correlate_exact(&iq, &valid, 7, 256, size).unwrap();
+        for (i, input) in inputs.iter().enumerate() {
+            if input.board == 2 {
+                valid[2 * size + i] = 0;
+            }
+        }
+        let slots = (0..7)
+            .flat_map(|t| {
+                (0..3).map(move |b| {
+                    if t == 2 && b == 2 {
+                        u32::MAX
+                    } else {
+                        (t + 5) % 8
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for memory in [RingMemory::Mapped, RingMemory::Staged] {
+            let views = rings
+                .iter()
+                .zip(&maps)
+                .map(|(r, m)| {
+                    let mut v = r.gpu_view(m);
+                    if memory == RingMemory::Staged {
+                        v.base = m.host_address();
+                    }
+                    v
+                })
+                .collect::<Vec<_>>();
+            let (s, c) = unsafe {
+                gpu.correlate_node_rings(&views, &[1; 3], 3, &inputs, 7, memory)
+                    .unwrap()
+            };
+            assert_eq!(c, expected.1);
+            assert!(s == expected.0, "native sums size={size} memory={memory:?}");
+            unsafe {
+                gpu.accumulate_windows(
+                    &views,
+                    &[1; 3],
+                    3,
+                    &inputs,
+                    7,
+                    memory,
+                    true,
+                    Some(&slots),
+                    &[[0, 2], [2, 5]],
+                )
+                .unwrap();
+            }
+            for (idx, (begin, end)) in [(0, 2), (2, 7)].into_iter().enumerate() {
+                let stride = size * 512;
+                let (es, ec) = xengine_core::node::correlate_exact(
+                    &iq[begin * stride..end * stride],
+                    &valid[begin * size..end * size],
+                    end - begin,
+                    256,
+                    size,
+                )
+                .unwrap();
+                let (s, c) = gpu.window_products(idx).unwrap();
+                assert!(
+                    c == ec && s == es,
+                    "sparse window {idx}, inputs={size}, memory={memory:?}"
+                );
+            }
+        }
+    }
+}

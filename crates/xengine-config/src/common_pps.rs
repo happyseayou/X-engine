@@ -1,6 +1,6 @@
 //! Bounded commissioning admission, never UTC or scientific qualification.
 //! Physical PPS bracketing and original scheduled-start readbacks are checked
-//! alongside two actual SPEC6 packets per board. Packet identity stays fenced.
+//! alongside two actual SPEC7 packets per board. Packet identity stays fenced.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,13 +90,16 @@ impl Proof {
             ensure!(start>=origin && (start-origin)%stride==0 && (end-start)%stride==0,
                 "bounded window differs from measured spectrum grid");
             ensure!(b.headers.len()==2, "two actual output headers required");
-            let a=Header::decode(&b.headers[0])?;let z=Header::decode(&b.headers[1])?;
+            let first=xengine_protocol::SpecGroup::decode(&b.headers[0])?;
+            let next=xengine_protocol::SpecGroup::decode(&b.headers[1])?;
+            let a=first.headers()[0]; let z=next.headers()[0];
             ensure!(a.contract()==z.contract() && a.spec_sample_rate_hz==rate
-                && z.sample0==a.sample0.checked_add(stride).context("packet time overflow")?
+                && z.sample0==a.sample0.checked_add(stride*u64::from(a.time_count)).context("packet time overflow")?
+                && z.frame_id==a.frame_id.wrapping_add(16) && z.seq_no==a.seq_no.wrapping_add(16)
                 && a.block_index==z.block_index && a.sample0>=origin && (a.sample0-origin)%stride==0,
                 "output does not prove consecutive common-grid spectra");
-            for h in [a,z] {
-                ensure!(h.board_id==b.board_id && h.version==6 && h.correction_valid() && h.epoch_mode==2
+            for h in first.headers().iter().chain(next.headers()) {
+                ensure!(h.board_id==b.board_id && h.version==7 && h.correction_valid() && h.epoch_mode==2
                     && h.sync_status as u32 & xengine_protocol::REQUIRED_STAGE32_SYNC == xengine_protocol::REQUIRED_STAGE32_SYNC
                     && h.sync_generation==generation && h.sync_observation_tag==tag && h.independent.time_anchor_sample0==0
                     && h.independent.time_anchor_tai_seconds==0 && h.independent.time_anchor_tai_fraction_ns==0
@@ -129,11 +132,11 @@ mod tests {
         let mut rows=Vec::new();
         for id in [1,130] {
             let mut h=Header::new_with_sample_rate(id,15,8,320_000_000).unwrap();
-            h.version=6;
+            h.version=7;
             h.independent.receive_session_id=id as u64+1;
             h.independent.time_mapping_id=9;
             h.independent.independent_quality=4u64<<32;
-            let mut z=h;z.sample0+=4096;
+            let mut z=h;z.frame_id+=16;z.seq_no+=16;z.sample0+=4096;
             rows.push(Board { board_id:id,edge_bracket_ns:["1000".into(),"2000".into()],edge_sample0:"1000000".into(),edge_pps_sequence:"10".into(),target_pps_count:"50".into(),actual_commit_pps_count:"50".into(),actual_epoch_raw_sample0:"12801000000".into(),actual_first_spec_sample0:"32768".into(),quantization_uncertainty_ticks:4,headers:vec![h.encode(),z.encode()] });
         }
         (Proof {schema:"common-pps-commissioning.v1".into(),absolute_time_qualified:false,science_qualified:false,generation:"1".into(),observation_tag:"1".into(),sample_rate_hz:None,spectrum_stride_raw_ticks:None,boards:rows},json!({"data_origin":"hardware","time_kind":"relative","sample_rate_hz":320000000,"start_sample0":"3200000000","end_sample0":"99200000000","boards":[{"board_id":1,"time_qualified":false,"local_anchor_sample0":"0","common_anchor_sample0":"0"},{"board_id":130,"time_qualified":false,"local_anchor_sample0":"0","common_anchor_sample0":"0"}]}))
@@ -169,6 +172,25 @@ mod tests {
         changed=c.clone();changed["time_kind"]=json!("tai");assert!(p.validate(&changed).is_err());
         q=p.clone();q.boards[1].actual_epoch_raw_sample0="12801000008".into();assert!(q.validate(&c).is_err());
     }
+    #[test]
+    fn iq8_proof_checks_both_physical_packets_and_all_slots() {
+        let (mut proof,c)=fixture();
+        for b in &mut proof.boards {
+            for (i,bytes) in b.headers.iter_mut().enumerate() {
+                let mut h=Header::decode(bytes).unwrap();
+                h.time_count=2;
+                h.payload_format=1;
+                h.scale_mode=257;
+                h.product_id+=1;
+                h.sample0+=i as u64*4096;
+                let next=Header {sample0:h.sample0+4096,time_index:1,..h};
+                *bytes=xengine_protocol::SpecGroup::encode(&[h,next]).unwrap();
+            }
+        }
+        proof.validate(&c).unwrap();
+        proof.boards[0].headers[1][256+8*8]=2;
+        assert!(proof.validate(&c).is_err());
+    }
     #[test] fn v2_narrowband_uses_raw_ticks_and_measured_nonzero_origin() {
         let (mut p,mut c)=fixture();
         p.schema="common-pps-commissioning.v2".into();
@@ -177,10 +199,10 @@ mod tests {
         c["start_sample0"]=json!("32788");c["end_sample0"]=json!((32788u64+60*320_000_000).to_string());
         for b in &mut p.boards {
             let mut h=Header::new_with_sample_rate(b.board_id,14,4,160_000_000).unwrap();
-            h.version=6;h.sample0=32788;
+            h.version=7;h.sample0=32788;
             h.independent.receive_session_id=b.board_id as u64+1;
             h.independent.time_mapping_id=9;h.independent.independent_quality=4u64<<32;
-            let mut z=h;z.sample0+=8192;
+            let mut z=h;z.frame_id+=16;z.seq_no+=16;z.sample0+=8192;
             b.actual_first_spec_sample0="32788".into();b.headers=vec![h.encode(),z.encode()];
         }
         p.validate(&c).unwrap();
@@ -189,7 +211,7 @@ mod tests {
         q=p.clone();q.spectrum_stride_raw_ticks=Some(4096);assert!(q.validate(&c).is_err());
         q=p.clone();q.sample_rate_hz=Some(320_000_000);assert!(q.validate(&c).is_err());
         q=p.clone();q.boards[1].actual_first_spec_sample0="32768".into();assert!(q.validate(&c).is_err());
-        let mut z=h;z.sample0+=4096;assert!(p.validate_packet(&z).is_err());
+        let mut z=h;z.frame_id+=16;z.seq_no+=16;z.sample0+=4096;assert!(p.validate_packet(&z).is_err());
         q=p.clone();q.boards[0].headers[1]=z.encode();assert!(q.validate(&c).is_err());
         z=h;z.independent.receive_session_id+=1;assert!(p.validate_packet(&z).is_err());
         let mut wrong=c.clone();wrong["start_sample0"]=json!("32768");assert!(p.validate(&wrong).is_err());

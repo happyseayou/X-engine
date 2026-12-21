@@ -1,11 +1,12 @@
 # Hub-managed GPU X-engine
 
-current 是每计算节点一个进程、一个 GPU 的受管 X-engine，接收 core3a/SPEC6。
+current 是每计算节点一个进程、一个 GPU 的受管 X-engine，接收 core3a/SPEC7。
 单板/多板和单节点/多节点使用同一条路由、拼接、相关与科学文件路径。
 Center-HUB 管理观测、输入映射、频率分配和模型审批；Processor Agent通过
 systemd管理`xengine.service`；X不写F硬件，只读面板不提供启停或调参。
 
 - 1..256 个已映射输入，保存上三角 `Xi * conj(Xj)`，含自相关。
+- SPEC7 支持每板独立的 [IQ16、IQ8、IQ4](docs/managed-v3.md#spec7-quantization)。默认 IQ16，低位宽需要 Hub 显式审批。
 - 每板16个SPEC输出始终开启；Hub选择1..16个频率块，按任意UDP端口分配。
 - 先审批语义身份，再PROBING实际谱格，最后由Hub显式绑定共同时间栅格。
 - X 用整数谱数积分并发布 `vis_out`。独立 `mswriter` 按节点封存 MS、原生 HDF5 或两者。

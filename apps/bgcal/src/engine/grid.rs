@@ -88,6 +88,23 @@ impl<T> Grid<T> {
 mod tests {
     use super::*;
     #[test]
+    fn full_band_sixteen_inputs_fit_with_a_bounded_state_budget() {
+        let mut grid = Grid::new();
+        let cells = super::super::all_pairs(16).len() * 4096;
+        assert_eq!(cells, 491520);
+        grid.allocate(cells);
+        let base = State { coarse_i: 0, coarse_j: 0 };
+        let other = State { coarse_i: 1, coarse_j: 0 };
+        for i in 0..cells {
+            grid.get_or_insert(i, base, || ()).unwrap();
+        }
+        for i in 0..MAX_REFERENCE_CELLS - cells {
+            grid.get_or_insert(i, other, || ()).unwrap();
+        }
+        assert!(grid.get_or_insert(cells - 1, other, || ()).is_err());
+        assert_eq!(grid.len(), MAX_REFERENCE_CELLS);
+    }
+    #[test]
     fn distinct_delay_states_share_a_bin_but_not_a_fit() {
         let mut grid = Grid::new();
         grid.allocate(2);

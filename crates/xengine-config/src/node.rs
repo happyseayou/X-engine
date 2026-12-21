@@ -163,7 +163,7 @@ impl Contract {
             ensure!(
                 matches!(
                     (b.protocol_version, b.core_version.as_str()),
-                    (4, "0x00010038") | (5, "0x00010039") | (6, "0x0001003a")
+                    (4, "0x00010038") | (5, "0x00010039") | (6 | 7, "0x0001003a")
                 ),
                 "protocol/core mismatch"
             );
@@ -284,8 +284,8 @@ impl Contract {
         ensure!(
             self.boards
                 .iter()
-                .all(|b| b.protocol_version == 6 && b.core_version == "0x0001003a"),
-            "current accepts core3a/SPEC6 only"
+                .all(|b| b.protocol_version == 7 && b.core_version == "0x0001003a"),
+            "current accepts core3a/SPEC7 only"
         );
         ensure!(self.data_origin != "replay", "replay is offline only");
         if self.data_origin == "hardware" && (self.time_kind == "tai" || (self.boards.len() > 1 && crate::common_pps::Proof::from_contract(&serde_json::to_value(self)?)?.is_none())) {

@@ -19,6 +19,7 @@ struct PacketApproval {
     rate: u32,
     binding: [u64; 6],
     configuration_crc32: u32,
+    payload_format: u16,
     scale_id: u32,
     scale_mode: u16,
     fft_shift: u16,
@@ -75,6 +76,7 @@ impl PacketApprovals {
                         u64::from(a.time_quality) | if source.is_some() { 0x100 } else { 0 },
                     ],
                     configuration_crc32: a.configuration_crc32,
+                    payload_format: a.payload_format,
                     scale_id: a.scale_id,
                     scale_mode: a.scale_mode,
                     fft_shift: a.fft_shift,
@@ -93,8 +95,9 @@ impl PacketApprovals {
         );
         let i = h.independent;
         ensure!(
-            h.version == 6
+            matches!(h.version,6|7)
                 && h.configuration_crc32 == a.configuration_crc32
+                && h.payload_format == a.payload_format
                 && h.scale_id == a.scale_id
                 && h.scale_mode == a.scale_mode
                 && h.fft_shift == a.fft_shift
@@ -183,6 +186,8 @@ pub struct Approval {
     pub time_anchor_tai_fraction_ns: String,
     pub time_quality: u32,
     pub configuration_crc32: u32,
+    #[serde(default)]
+    pub payload_format: u16,
     pub scale_id: u32,
     pub scale_mode: u16,
     pub fft_shift: u16,
@@ -259,10 +264,10 @@ pub fn append_delta(
 
 impl Approval {
     pub fn validate(&self, c: &Contract) -> Result<()> {
-        ensure!(
-            c.boards.iter().any(|b| b.board_id == self.board_id),
-            "approval board is not in contract"
-        );
+        let board = c.boards.iter().find(|b| b.board_id == self.board_id)
+            .context("approval board is not in contract")?;
+        xengine_protocol::spec_payload_size(board.protocol_version, self.payload_format, self.scale_mode)
+            .context("invalid approved SPEC format/scale mode")?;
         ensure!(
             decimal(&self.receive_session_id)? > 0 && decimal(&self.time_mapping_id)? > 0,
             "approval identity is zero"
@@ -328,8 +333,9 @@ impl Approval {
     pub fn matches(&self, h: &Header) -> bool {
         let i = h.independent;
         if h.board_id != self.board_id
-            || h.version != 6
+            || !matches!(h.version,6|7)
             || h.configuration_crc32 != self.configuration_crc32
+            || h.payload_format != self.payload_format
             || h.scale_id != self.scale_id
             || h.scale_mode != self.scale_mode
             || h.fft_shift != self.fft_shift

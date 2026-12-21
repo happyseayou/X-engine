@@ -233,6 +233,7 @@ pub struct SpecRingView {
     pub slots: u64,
     pub slot_bytes: u64,
     pub payload_offset: u64,
+    pub payload_format: u64,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -352,7 +353,7 @@ impl GpuCorrelator {
     ) -> Result<(), GpuError> {
         self.accumulate_node_slots(rings,valid,boards,inputs,spectra,memory,reset,None)
     }
-    /// Slots are [spectrum, route], physical slot indices or u32::MAX for
+    /// Slots are [spectrum, route], logical spectrum indices modulo capacity or u32::MAX for
     /// missing/invalid input. All referenced slots stay leased until return.
     ///
     /// # Safety
@@ -383,8 +384,9 @@ impl GpuCorrelator {
                         && (r.base.is_null()
                             || r.first >= r.slots
                             || r.slots < spectra as u64
+                            || r.payload_format > 2
                             || r.payload_offset
-                                .checked_add(8192)
+                                .checked_add(8192 >> r.payload_format)
                                 .is_none_or(|n| n > r.slot_bytes)))
             })
         {

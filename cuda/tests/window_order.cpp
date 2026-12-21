@@ -63,7 +63,7 @@ struct Rings {
             std::memset(h, 0, bytes);
             check(cudaHostGetDevicePointer(&d, h, 0));
             host.push_back(h);
-            views.push_back({static_cast<const uint8_t *>(d), 0, 4096, 8192, 0});
+            views.push_back({static_cast<const uint8_t *>(d), 0, 4096, 8192, 0, 0});
         }
     }
     ~Rings() { for (void *p : host) cudaFreeHost(p); }

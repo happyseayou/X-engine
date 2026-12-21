@@ -427,6 +427,9 @@ struct Preview {
 }
 #[derive(Deserialize)]
 struct DisplaySelection {
+    #[serde(default)]
+    waterfall: bool,
+    baselines: Option<String>,
     reference: usize,
     targets: String,
     bin: u32,
@@ -435,10 +438,11 @@ struct DisplaySelection {
     to: Option<u32>,
 }
 async fn display(State(app): State<Arc<App>>, Query(q): Query<DisplaySelection>) -> Reply {
+    let pairs = q.baselines.as_deref().map(serde_json::from_str::<Vec<[usize;2]>>).transpose().map_err(error)?;
     let targets = q.targets.split(',').map(str::parse::<usize>).collect::<std::result::Result<Vec<_>,_>>().map_err(error)?;
     let guard = app.session.lock();
     let session = guard.as_ref().ok_or_else(|| error("no calibrated stream"))?;
-    let result=session.engine.lock().display(q.reference, &targets, q.spectrum_target, q.bin, q.from.unwrap_or(0), q.to.unwrap_or(4095)).map(Json).map_err(error);
+    let result=session.engine.lock().display(q.reference, &targets, q.spectrum_target, q.waterfall, pairs.as_deref(), q.bin, q.from.unwrap_or(0), q.to.unwrap_or(4095)).map(Json).map_err(error);
     result
 }
 async fn snapshot(State(app): State<Arc<App>>, Query(q): Query<Preview>) -> Reply {

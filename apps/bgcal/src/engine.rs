@@ -24,7 +24,9 @@ use grid::Grid;
 mod compute;
 
 pub const SCHEMA: &str = "xengine.calibrated-visibility.v1";
-pub const MAX_REFERENCE_CELLS: usize = 262144;
+// 16 inputs have 120 cross-correlations. Reserve eight extra rows of
+// 4096 cells for alternate delay states, with a hard bound on total fits.
+pub const MAX_REFERENCE_CELLS: usize = 128 * 4096;
 pub fn all_pairs(inputs: usize) -> Vec<[usize; 2]> {
     (0..inputs).flat_map(|i| (i + 1..inputs).map(move |j| [i, j])).collect()
 }
@@ -201,6 +203,7 @@ pub(crate) mod tests {
                 ..Default::default()
             })],
             output_scales: vec![Some(OutputScale {
+                payload_format: 0,
                 scale_id: 0,
                 scale_mode: 0,
                 fft_shift: 0,
@@ -243,6 +246,28 @@ pub(crate) mod tests {
             retrain_after_seconds: 300,
         })
         .unwrap();
+    }
+    #[test]
+    fn quantization_format_and_each_shift_bind_the_background_epoch() {
+        let e = setup();
+        let mut runs: Vec<ValidRun> =
+            serde_json::from_value(row(0, 100000, 0).provenance["valid_runs"].clone()).unwrap();
+        let original = e.epoch(&runs).unwrap();
+        let scale = runs[0].output_scales[0].as_mut().unwrap();
+        scale.payload_format = 1;
+        scale.scale_mode = 0x101;
+        scale.scale_id = 0x76543210;
+        let iq8 = e.epoch(&runs).unwrap();
+        assert_ne!(original, iq8);
+        let mut iq4 = runs.clone();
+        iq4[0].output_scales[0].as_mut().unwrap().payload_format = 2;
+        assert_ne!(iq8, e.epoch(&iq4).unwrap());
+        assert!(e.epoch(&[runs[0].clone(), iq4[0].clone()]).is_err());
+        for adc in 0..8 {
+            let mut changed = runs.clone();
+            changed[0].output_scales[0].as_mut().unwrap().scale_id ^= 1 << (4 * adc);
+            assert_ne!(iq8, e.epoch(&changed).unwrap());
+        }
     }
     #[test]
     fn holdout_never_refits_and_epoch_change_disables_correction() {
@@ -548,8 +573,15 @@ pub(crate) mod tests {
             assert_eq!(s["cells"][0]["quality"],"CANDIDATE");
         }
         let timer=Instant::now();
-        let display=e.display(0,&[15],15,3164,if full {2048} else {3072},if full {4095} else {3327}).unwrap();
+        let display=e.display(0,&[15],15,false,None,3164,if full {2048} else {3072},if full {4095} else {3327}).unwrap();
         let display_ms=timer.elapsed().as_secs_f64()*1000.;
+        let multi=e.display(0,&[1,2,3,4],1,true,Some(&[[0,1],[2,1],[0,3],[0,4]]),3164,0,4095).unwrap();
+        assert!(serde_json::to_vec(&multi).unwrap().len()<=2*1024*1024);
+        for snapshot in multi["snapshots"].as_array().unwrap() {
+            let pair=&snapshot["pair"];
+            let selected=[json!([0,1]),json!([1,2]),json!([0,3]),json!([0,4])].contains(pair);
+            assert_eq!(snapshot["cells"].as_array().unwrap().len()>1,selected);
+        }
         assert_eq!(display["snapshots"].as_array().unwrap().len(),136);
         let autos=display["snapshots"].as_array().unwrap().iter().filter(|s|s["pair"][0]==s["pair"][1]);
         for auto in autos { assert_eq!(auto["cells"][0]["raw"][0],1_000_000.); assert!(auto["cells"][0]["background"].is_null()); }
@@ -1119,22 +1151,28 @@ impl Engine {
     pub fn snapshot(&self, pair: [usize; 2], focus: u32, full: bool) -> Result<Value> {
         self.snapshot_bins(pair, focus, full, None)
     }
-    pub fn display(&self, reference: usize, targets: &[usize], primary: usize, focus: u32, from: u32, to: u32) -> Result<Value> {
+    pub fn display(&self, reference: usize, targets: &[usize], primary: usize, waterfall: bool, baselines: Option<&[[usize;2]]>, focus: u32, from: u32, to: u32) -> Result<Value> {
         let n = self.manifest.contract.inputs.len();
         ensure!(reference < n && primary < n && targets.len() <= 256 && targets.iter().all(|t| *t < n) && focus < 4096 && from <= to && to < 4096, "invalid calibrated display selection");
         let bins = self.manifest.contract.bins().into_iter().filter(|b| *b >= from && *b <= to).collect::<Vec<_>>();
         let stride = bins.len().div_ceil(512).max(1);
         let spectrum = bins.into_iter().step_by(stride).collect::<BTreeSet<_>>();
         let point = BTreeSet::from([focus]);
+        ensure!(!waterfall || targets.len()<=4,"too many waterfall traces");
         let primary_pair = [reference.min(primary), reference.max(primary)];
+        let spectral_pairs=if let Some(pairs) = baselines {
+            ensure!(waterfall && (1..=4).contains(&pairs.len()) && pairs.iter().flatten().all(|i| *i<n),"invalid waterfall baselines");
+            pairs.iter().map(|&[r,t]| [r.min(t),r.max(t)]).collect()
+        } else { targets.iter().map(|t|[reference.min(*t),reference.max(*t)]).collect::<BTreeSet<_>>() };
         let mut pairs = self.selected.clone();
+        pairs.extend(spectral_pairs.iter().copied());
         pairs.extend(targets.iter().map(|t| [reference.min(*t), reference.max(*t)]));
         pairs.insert(primary_pair);
         pairs.extend((0..n).map(|i| [i, i]));
         let mut snapshots = Vec::new();
         for pair in pairs {
             let mut selection = point.clone();
-            if pair == primary_pair { selection.extend(&spectrum); }
+            if (!waterfall && pair == primary_pair) || (waterfall && spectral_pairs.contains(&pair)) { selection.extend(&spectrum); }
             snapshots.push(self.snapshot_bins(pair, focus, true, Some(&selection))?);
         }
         let row = self.latest.as_ref().context("no visibility row yet")?;

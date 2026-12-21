@@ -179,7 +179,8 @@ fn run(
     rx: Receiver<(u128, Batch)>,
     missed: Arc<AtomicU64>,
 ) {
-    let capacity = rings[0].ring.capacity() as u64;
+    // Mixed formats have a common physical capacity and different spectrum counts.
+    let capacity = rings[0].ring.packet_capacity();
     let mut batches = VecDeque::new();
     let mut samples = VecDeque::new();
     let mut active: Option<Capture> = None;
@@ -221,18 +222,19 @@ fn run(
             .iter()
             .map(|r| {
                 let read = r.ring.consumer.load(Ordering::Acquire);
-                r.ring
-                    .producer
-                    .load(Ordering::Acquire)
-                    .saturating_sub(read)
-                    .min(capacity)
+                let spectra=r.ring.producer.load(Ordering::Acquire).saturating_sub(read);
+                r.ring.packet_depth(spectra).min(capacity)
             })
             .collect();
         peak = peak.max(depths.iter().copied().max().unwrap_or(0));
         let high = peak > capacity / 4 && !batches.is_empty();
         let next = Faults::read(faults.uvm_tid);
-        let sample = json!({"unix_ms":epoch_ms().to_string(),"elapsed_ms":ms(now.duration_since(last)),
-                "faults":next,"delta":next.changes(&faults),"route_depths":depths,"peak_depth":peak,
+        let clips: Vec<_> = rings.iter().map(|r| json!({
+            "board_id":r.route.board_id, "block":r.route.block_index,
+            "packets_by_adc":r.ring.quant_clip_packets.each_ref().map(|v|v.load(Ordering::Relaxed).to_string())
+        })).collect();
+        let sample = json!({"quant_clip_packets":clips,"unix_ms":epoch_ms().to_string(),"elapsed_ms":ms(now.duration_since(last)),
+                "faults":next,"delta":next.changes(&faults),"route_depths":depths,"depth_unit":"physical_packets","route_capacity":capacity,"peak_depth":peak,
                 "user_ring_drops":observed.map(|v|v.to_string())});
         last = now;
         faults = next;

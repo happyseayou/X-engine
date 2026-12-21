@@ -36,7 +36,26 @@ pub fn build_wire_packet(spec: &WireSpec<'_>) -> Result<Vec<u8>, PacketError> {
 }
 
 pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), PacketError> {
-    if spec.payload.len() != xengine_protocol::PAYLOAD_BYTES {
+    if spec.header.time_count != 1 {
+        return Err(PacketError::MissingDescriptors);
+    }
+    write_with_header(out, spec, &spec.header.encode())
+}
+
+/// Local wire replay with the additional SPEC7 descriptors in time order.
+pub fn write_wire_group(out: &mut [u8], spec: &WireSpec<'_>, additional: &[Stage1Header]) -> Result<(), PacketError> {
+    if spec.header.version != 7 || additional.len() + 1 != usize::from(spec.header.time_count) {
+        return Err(PacketError::MissingDescriptors);
+    }
+    let headers: Vec<_> = std::iter::once(spec.header).chain(additional.iter().copied()).collect();
+    let bytes = xengine_protocol::SpecGroup::encode(&headers).map_err(|_| PacketError::MissingDescriptors)?;
+    write_with_header(out, spec, &bytes)
+}
+
+fn write_with_header(out: &mut [u8], spec: &WireSpec<'_>, header: &[u8]) -> Result<(), PacketError> {
+    if spec.payload.len() != spec.header.payload_bytes as usize
+        || xengine_protocol::spec_payload_size(spec.header.version, spec.header.payload_format,
+            spec.header.scale_mode).ok() != Some(spec.payload.len()) {
         return Err(PacketError::Payload(spec.payload.len()));
     }
     let datagram_len = spec.header.header_bytes() + spec.payload.len();
@@ -67,7 +86,7 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
     // IPv4 UDP checksum deliberately zero, matching the T510 RTL stream.
     udp[6..8].copy_from_slice(&0u16.to_be_bytes());
     let data = udp_start + UDP_HEADER;
-    out[data..data + spec.header.header_bytes()].copy_from_slice(&spec.header.encode());
+    out[data..data + spec.header.header_bytes()].copy_from_slice(header);
     out[data + spec.header.header_bytes()..].copy_from_slice(spec.payload);
     Ok(())
 }
@@ -144,6 +163,8 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PacketError {
+    #[error("missing or inconsistent SPEC7 descriptors")]
+    MissingDescriptors,
     #[error("sample payload is {0} bytes")]
     Payload(usize),
     #[error("wire packet is {0} bytes")]
@@ -155,6 +176,37 @@ pub enum PacketError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_iq4_fits_jumbo_mtu() {
+        let mut header = Stage1Header::new(1, 2, 0);
+        header.version = 7;
+        header.payload_format = 2;
+        header.product_id += 2;
+        header.time_count = 4;
+        header.scale_mode = 257;
+        let spec = WireSpec {
+            source_mac: [1; 6],
+            destination_mac: [2; 6],
+            source_ip: "10.0.0.1".parse().unwrap(),
+            destination_ip: "10.0.0.2".parse().unwrap(),
+            source_port: header.source_port(),
+            destination_port: header.destination_port(),
+            header,
+            payload: &[9;8192],
+        };
+        let mut wire = vec![0; ETHERNET_HEADER+8860];
+        assert_eq!(write_wire_packet(&mut wire,&spec),Err(PacketError::MissingDescriptors));
+        let stride=xengine_protocol::stage32_sample0_stride_raw(header.spec_sample_rate_hz).unwrap();
+        let rest=[1u16,2,3].map(|i| Stage1Header {
+            time_index:i,sample0:u64::from(i)*u64::from(stride),..header
+        });
+        write_wire_group(&mut wire,&spec,&rest).unwrap();
+        let parsed=udp_packet(&wire).unwrap();
+        let (group,iq)=xengine_protocol::SpecGroup::datagram(parsed.payload).unwrap();
+        assert_eq!(group.headers()[1..],rest);
+        assert_eq!(iq,spec.payload);
+    }
+
     #[test]
     fn builds_parseable_jumbo_frame() {
         let payload = [7u8; xengine_protocol::PAYLOAD_BYTES];

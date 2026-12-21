@@ -54,6 +54,7 @@ impl Drop for Slot {
 struct Selection {
     reference: usize,
     targets: String,
+    baselines: Option<Vec<[usize; 2]>>,
     bin: Option<u32>,
     from: Option<u32>,
     to: Option<u32>,
@@ -70,6 +71,8 @@ struct Selection {
 impl Selection {
     fn valid(&self) -> bool {
         self.reference < 256
+            && self.baselines.as_ref().is_none_or(|pairs| self.chart.as_deref()==Some("waterfall")
+                && (1..=4).contains(&pairs.len()) && pairs.iter().flatten().all(|i| *i<256))
             && self.data_source.as_deref().is_none_or(|s| matches!(s,"raw"|"bgcal"|"bgcal_candidate"))
             && !self.targets.is_empty()
             && self.targets.split(',').count() <= 256
@@ -89,8 +92,17 @@ impl Selection {
                 q.push((k, v.to_string()));
             }
         }
-        if let Some(t)=self.spectrum_target{q.push(("spectrum_target",t.to_string()));}
-        if let Some(v)=&self.view{q.push(("view",v.clone()));}
+        // The snapshot API returns all requested cross spectra when the
+        // primary is omitted, and all requested powers when view is omitted.
+        if self.chart.as_deref()!=Some("waterfall") {
+            if let Some(t)=self.spectrum_target{q.push(("spectrum_target",t.to_string()));}
+        }
+        if self.chart.as_deref()!=Some("fastWaterfall") {
+            if let Some(v)=&self.view{q.push(("view",v.clone()));}
+        }
+        if let Some(pairs) = &self.baselines {
+            q.push(("baselines", serde_json::json!(pairs).to_string()));
+        }
         q
     }
 }
