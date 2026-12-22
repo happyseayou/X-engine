@@ -43,7 +43,7 @@ impl Engine {
         self.rotation.resize(len, None);
         self.coarse.resize(len, None);
         self.quality.resize(len, "NOT_SELECTED");
-        self.prediction.fill(None);
+        self.prediction.fill(None);self.trial.resize(len,None);self.trial.fill(None);
         self.rotation.fill(None);
         self.coarse.fill(None);
         self.quality.fill("NOT_SELECTED");
@@ -146,7 +146,10 @@ impl Engine {
                     let (state, u) = if self.upstream {
                         prediction = prediction.and_then(|_| {
                             let cell = self.cells.get(slot, ORIGIN)?;
-                            if self.active && !cell.passed {
+                            if self.active && cell.coefficients.k.norm_sqr()>0. {
+                                self.trial[ix]=Some(cell.coefficients.k*transfer/weight);
+                            }
+                            if self.active && !self.decisions.get(slot).copied().flatten().unwrap_or(cell.passed) {
                                 return None;
                             }
                             Some(cell.coefficients.k * transfer)
@@ -167,9 +170,13 @@ impl Engine {
                             );
                         }
                     }
+                    if self.active {
+                        if self.excluded.get(slot)==Some(&true){self.quality[ix]="FIXED_SPUR";continue;}
+                        if self.decisions.get(slot)==Some(&Some(false)){self.quality[ix]="MANUAL_KEEP";continue;}
+                    }
                     let Some(sum) = prediction else {
                         self.quality[ix] = if self.frozen {
-                            "STATE_UNCOVERED"
+                            if self.active && self.reference.as_ref().is_some_and(|r|r.weight_end_sample0.is_some()){"NO_RELIABLE_BACKGROUND"}else{"STATE_UNCOVERED"}
                         } else {
                             "NO_REFERENCE"
                         };
@@ -195,6 +202,15 @@ impl Engine {
                                 / weight;
                             let check = self.checks.get_or_insert(slot, state, Check::default)?;
                             let y = mean();
+                            if !self.model.modes.is_empty(){
+                                if self.model.omitted[pair][start+ch] {
+                                    if let Some(history)=self.model.history.get_mut(&slot){
+                                        history[self.model.quarter].add(u,y,count);
+                                    }
+                                }else{
+                                    self.model.score(pair,start+ch,u,y,power);
+                                }
+                            }
                             check.raw.add(u, y, count);
                             check.residual.add(u, y - bg, count);
                             check.power += power * weight;

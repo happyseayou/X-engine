@@ -10,6 +10,27 @@ use std::{
 };
 use xengine_config::node::{decimal, Contract};
 
+fn spur_items(c:&Contract)->Option<&Vec<Value>>{
+    let cal=&c.science["metadata"]["calibration"];
+    cal["fixed_spurs"].as_array().or_else(||cal["reference"]["fixed_spurs"].as_array())
+}
+
+/// Static bit 0 = confirmed fixed spur. Acquisition flags stay independent.
+pub fn science_flags(c:&Contract)->Vec<u8>{
+    let bins=c.bins();let pairs=c.pairs();
+    let mut out=vec![0;bins.len()*pairs.len()];
+    if let Some(items)=spur_items(c){
+        for item in items{
+            let Some(ch)=bins.iter().position(|&b|item["bin"]==b) else {continue};
+            for (p,&[i,j]) in pairs.iter().enumerate(){
+                if item["all"]==true || item["input"]==i || item["input"]==j || item["pair"]==json!([i,j]) {
+                    out[ch*pairs.len()+p]=1;
+                }
+            }
+        }
+    }
+    out
+}
 pub const SCHEMA: &str = "xengine.node-observation.v1";
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -321,6 +342,7 @@ impl Writer {
             .collect();
         fixed(&file, "axes/frequency_hz", &frequency)?;
         let pairs = c.pairs();
+        file.new_dataset::<u8>().shape((bins.len(),pairs.len())).create("axes/science_flags")?.write_raw(&science_flags(&c))?;
         let pair_values: Vec<_> = pairs.iter().flatten().copied().collect();
         file.new_dataset::<u32>()
             .shape((pairs.len(), 2))
@@ -585,6 +607,10 @@ fn inspect(path: &Path, allow_partial: bool, mut visit:impl FnMut(&Contract,&Row
         f.dataset("axes/frequency_hz")?.read_raw::<f64>()? == expected_frequency,
         "RF frequency axis mismatch"
     );
+    if f.link_exists("axes/science_flags") || spur_items(&c).is_some(){
+        let mask=f.dataset("axes/science_flags")?;
+        ensure!(mask.shape()==[c.bins().len(),c.pairs().len()] && mask.read_raw::<u8>()?==science_flags(&c),"science flag contract mismatch");
+    }
     let pairs = c.pairs().len();
     let bins = c.bins().len();
     ensure!(

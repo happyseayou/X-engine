@@ -655,3 +655,11 @@ th { position: sticky; top: 0; background: #14212e; color: var(--muted); font-we
 #pairGrid button:is(:hover,:focus-visible) { outline:2px solid white; outline-offset:-2px }
 #pairHint { font-size:12px; color:var(--muted); min-height:36px; padding:8px 0; overflow-wrap:anywhere }
 #pairApply { color:var(--teal); border-color:var(--teal); background:#113238 }
+
+.spur-toggle,.spur-toggle label {display:inline-flex;align-items:center;gap:7px;white-space:nowrap;font-size:12px;color:var(--muted)}
+.spur-toggle label {cursor:pointer;color:var(--ink)}
+.spur-toggle #hideSpurs {appearance:none;display:block;width:28px;height:16px;min-width:28px;min-height:16px;margin:0;padding:2px;border:none;border-radius:9px;background:#465973;cursor:pointer;box-sizing:border-box}
+#hideSpurs::after {content:"";display:block;width:12px;height:12px;border-radius:50%;background:#fff}
+.spur-toggle #hideSpurs:checked {background:var(--teal)}
+#hideSpurs:checked::after {transform:translateX(12px);background:#08161c}
+#hideSpurs:focus-visible {outline:2px solid var(--teal);outline-offset:3px}

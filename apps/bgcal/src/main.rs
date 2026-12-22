@@ -363,7 +363,15 @@ impl App {
             "activate" => {
                 let mut e = s.engine.lock();
                 ensure!(!e.stop, "background stream has ended");
-                return e.activate(field(body, "template_id")?);
+                let template=field(body,"template_id")?;
+                if body["review"].is_object() {
+                    ensure!(body["review"]["template_id"]==template && body["review"]["revision"].is_string(),"review identity");
+                    e.review(&body["review"])?;
+                    return Ok(e.status());
+                }
+                ensure!(e.state=="VALIDATED" && e.reference.as_ref().is_some_and(|r|r.template_id==template),"unavailable template");
+                e.exclude(&body["fixed_spurs"])?;
+                return e.activate(template);
             }
             "models" => {
                 let mut e = s.engine.lock();
@@ -400,7 +408,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 }
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
-        json!({"schema":"bgcal.capabilities.v1","managed_api":"/api/bgcal/v1","visibility_input":visibility::SCHEMA,"corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","policy_version":2,"age_policy":"reminder_only","max_retrain_after_seconds":604800,"offline_product":"bgcal.offline.v1","template_reuse_after_restart":false}),
+        json!({"schema":"bgcal.capabilities.v1","template_schema":"bgcal.template.v4","stages":["fit","weight","verify"],"managed_api":"/api/bgcal/v1","visibility_input":visibility::SCHEMA,"corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","policy_version":2,"age_policy":"reminder_only","max_retrain_after_seconds":604800,"offline_product":"bgcal.offline.v1","template_reuse_after_restart":false}),
     )
 }
 async fn receipt(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {

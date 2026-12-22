@@ -30,6 +30,10 @@ with tables.table(path, ack=False) as ms:
     assert mids[7] > time[7]  # SPW 0 drops the first Y spectrum of the second product.
     assert mids[10] == time[10]
     assert ms.getcol("FIELD_ID").tolist() == [0] * 6 + [1] * 6
+    assert ms.getcell("FLAG_CATEGORY",1)[1,7,:].tolist()==[False,True,False,False]
+    assert ms.getcell("FLAG",1)[7,1] and ms.getcell("WEIGHT_SPECTRUM",1)[7,1]==0
+    assert ms.getcell("FLAG_CATEGORY",1)[1,8,:].tolist()==[True,False,True,False]
+    assert ms.getcell("FLAG_CATEGORY",1)[1,9,:].all()
     cross = ms.getcell("DATA", 1)
     # AX times conj(BY) is -6j even though that input pair is reversed on the X axis.
     assert cross.shape == (256, 4)

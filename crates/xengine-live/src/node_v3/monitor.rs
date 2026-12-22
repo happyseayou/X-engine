@@ -13,6 +13,7 @@ const LEASE: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Selection {
+    pub split_bins: Option<String>,
     pub slot: usize,
     pub reference: usize,
     pub targets: String,
@@ -26,6 +27,7 @@ pub struct Selection {
 impl Default for Selection {
     fn default() -> Self {
         Self {
+            split_bins: None,
             slot: 0,
             reference: 0,
             targets: "1".into(),
@@ -406,7 +408,8 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
         .map(|[r,t]| json!({"reference":r,"target":t,"real":[],"imag":[],"count":[],"flags":[]}))
         .collect::<Vec<_>>();
     // Never average across a frequency gap or a SPEC block boundary.
-    for chunk in selected.chunk_by(|a, b| *b == *a + 1 && a / 256 == b / 256) {
+    let isolated=s.split_bins.as_deref().unwrap_or_default().split(',').filter_map(|x|x.parse::<u32>().ok()).collect::<std::collections::BTreeSet<_>>();
+    for chunk in selected.chunk_by(|a, b| *b == *a + 1 && a / 256 == b / 256 && !isolated.contains(a) && !isolated.contains(b)) {
         let width = selected.len().div_ceil(512).max(1);
         for group in chunk.chunks(width) {
             bins.push(group[group.len() / 2]);

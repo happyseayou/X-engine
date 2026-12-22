@@ -27,8 +27,10 @@ const out=process.env.XENGINE_TEST_OUTPUT || 'build/background-browser';fs.mkdir
    await page.waitForFunction(()=>document.querySelector('#backgroundStatus').textContent.includes('已应用'));
    assert.ok((await page.locator('#backgroundStatus').textContent()).includes('9007199254740993'));
    assert.ok((await page.locator('#backgroundStatus').textContent()).includes('template-A'));
+   assert.ok(requests.some(([,url])=>url.startsWith('/api/bgcal/v1/snapshot?') && url.includes('full=true')));
+   assert.match(await page.textContent('#backgroundStatus'),/3 点 · 1×/);
    await page.selectOption('#scienceSource','bgcal');
-   await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent.includes('已校正'));
+   await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent.includes('bgcal · 扣除预览'));
    assert.ok((await page.locator('#phase').textContent()).includes('45'));
    await page.screenshot({path:out+'/bgcal-source.png',fullPage:false});
    snapshot={...snapshot,applied:false,state:'VALIDATING',cells:snapshot.cells.map(c=>({...c,quality:'CANDIDATE'}))};
@@ -63,7 +65,7 @@ const out=process.env.XENGINE_TEST_OUTPUT || 'build/background-browser';fs.mkdir
    await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent==='X 原始输出' && document.querySelector('#phase').textContent!=='—');
    snapshot={...snapshot,applied:true,state:'ACTIVE',cells:snapshot.cells.map(c=>({...c,quality:'APPLIED'}))};
    await page.selectOption('#scienceSource','bgcal');
-   await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent.includes('已校正'));
+   await page.waitForFunction(()=>document.querySelector('#scienceSourceStatus').textContent.includes('bgcal · 扣除预览'));
    snapshot={...snapshot,observation_id:'old-receiver'};
    await page.waitForFunction(()=>document.querySelector('#backgroundStatus').textContent.includes('identity differs'));
    assert.deepEqual(errors,[]);assert.ok(requests.every(([method])=>method==='GET'));

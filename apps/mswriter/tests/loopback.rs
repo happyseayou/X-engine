@@ -54,6 +54,7 @@ impl WriterProcess {
         fs::create_dir_all(&root).unwrap();
         let interpreter = interpreter(&root);
         let child = Command::new(env!("CARGO_BIN_EXE_mswriter"))
+            .env("BGCAL_ROOT",&root)
             .args([
                 "--control-listen",
                 &control.to_string(),
@@ -300,6 +301,24 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
             manifest.contract.science["raw_sample0_offsets"] = json!({"1":"8000"});
         }
         manifest.contract.science["metadata"]["file_name"] = json!("测试 01-A.2");
+        let tid="ace00000-0000-4000-8000-000000000001";
+        let t=json!({"reference":{"template_id":tid},"manifest_sha256":"fixture","components":[]});
+        let mut v=json!({"template_id":tid,"manifest_sha256":"fixture"});
+        let digest=xengine_output::visibility::digest;
+        v["validation_sha256"]=json!(digest(&v).unwrap());
+        manifest.contract.science["metadata"]["calibration"]=json!({"reference":{
+            "template_id":tid,"manifest_sha256":"fixture","template_sha256":digest(&t).unwrap(),
+            "validation_sha256":v["validation_sha256"],"review":{"template_id":tid,"revision":"r1","decisions":[{"bin":3850,"pair":[0,1],"action":"keep"}]},"fixed_spurs":[{"pair":[0,1],"bin":3847},{"input":2,"bin":3848},{"all":true,"bin":3849}]}});
+        // Single-format runs have no bound calibration. Both must consume
+        // the standalone observation mask with identical scientific flags.
+        if *mode != "both" {
+            let cal=&mut manifest.contract.science["metadata"]["calibration"];
+            *cal=json!({"reference":null,"fixed_spurs":cal["reference"]["fixed_spurs"]});
+        }
+        for (dir,value) in [("templates",json!({"template":t,"sha256":digest(&t).unwrap()})),("validation",v)]{
+            fs::create_dir_all(writer.root.join(dir)).unwrap();
+            fs::write(writer.root.join(dir).join(format!("{tid}.json")),value.to_string()).unwrap();
+        }
         writer.arm(&manifest, mode);
         let publisher = Publisher::start(socket, &manifest, vec![]).unwrap();
         publisher.row(product(&manifest, 0, 4, 1, false));
@@ -315,6 +334,13 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
         for item in files {
             let path = PathBuf::from(item["path"].as_str().unwrap());
             assert_eq!(status["file_name"],"测试 01-A.2");
+            let dir=path.parent().unwrap();
+            assert!(dir.join("manifest.json").exists());
+            assert_eq!(dir.join("background/template.json").exists(),*mode=="both");
+            if *mode=="both" {
+                let archived:Value=serde_json::from_slice(&fs::read(dir.join("background/review.json")).unwrap()).unwrap();
+                assert_eq!(archived,manifest.contract.science["metadata"]["calibration"]["reference"]["review"]);
+            }
             assert_eq!(status["node_id"],manifest.contract.node_id);
             let ext = if item["format"]=="hdf5" {"h5"} else {"ms"};
             assert_eq!(path.file_name().unwrap().to_str().unwrap(),format!("测试 01-A.2.{ext}"));
@@ -324,6 +350,8 @@ fn standalone_writer_seals_exact_hdf5_and_measurement_set() {
                 assert_eq!(reviewed["rows"], 2);
                 assert_eq!(reviewed["complete"], true);
                 let file = hdf5::File::open(&path).unwrap();
+                let mask=file.dataset("axes/science_flags").unwrap().read_raw::<u8>().unwrap();
+                assert_eq!(mask.iter().map(|&x|x as u32).sum::<u32>(),15);
                 let uvw = file.dataset("visibility/uvw_m").unwrap();
                 assert_eq!(uvw.shape(), [2, 2, 3, 3]);
                 let coords = uvw.read_raw::<f64>().unwrap();

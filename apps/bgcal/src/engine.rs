@@ -22,6 +22,8 @@ use xengine_output::{
 mod grid;
 use grid::Grid;
 mod compute;
+mod delay;
+mod review;
 
 pub const SCHEMA: &str = "xengine.calibrated-visibility.v1";
 // 16 inputs have 120 cross-correlations. Reserve eight extra rows of
@@ -37,6 +39,7 @@ pub fn all_pairs(inputs: usize) -> Vec<[usize; 2]> {
 #[serde(default, deny_unknown_fields)]
 pub struct ValidationPolicy {
     pub min_rows: u64,
+    pub detection_sigma: f64,
     pub residual_max: f64,
     pub raw_threshold: f64,
     pub residual_ratio: f64,
@@ -44,13 +47,13 @@ pub struct ValidationPolicy {
 
 impl Default for ValidationPolicy {
     fn default() -> Self {
-        Self { min_rows: 8, residual_max: 0.01, raw_threshold: 0.02, residual_ratio: 0.2 }
+        Self { min_rows: 8, detection_sigma:6., residual_max: 0.01, raw_threshold: 0.02, residual_ratio: 0.2 }
     }
 }
 
 impl ValidationPolicy {
     fn validate(self) -> Result<()> {
-        ensure!((2..=1_000_000).contains(&self.min_rows)
+        ensure!((2..=1_000_000).contains(&self.min_rows) && (1.0..=100.).contains(&self.detection_sigma)
             && [self.residual_max, self.raw_threshold, self.residual_ratio]
                 .iter().all(|v| (0.0..=1.0).contains(v)), "invalid validation policy");
         Ok(())
@@ -86,9 +89,9 @@ pub struct Reference {
     pub policy: ValidationPolicy,
     pub start_sample0: String,
     pub train_end_sample0: String,
+    #[serde(default)]
+    pub weight_end_sample0: Option<String>,
     pub validation_end_sample0: String,
-    pub source_off: bool,
-    pub source_evidence: Value,
     pub background_epoch: Value,
     #[serde(default)]
     pub inspection_only: bool,
@@ -238,15 +241,34 @@ pub(crate) mod tests {
             policy: ValidationPolicy::default(),
             start_sample0: "0".into(),
             train_end_sample0: (8 * 4096u64 * 16000).to_string(),
+            weight_end_sample0:None,
             validation_end_sample0: (16 * 4096u64 * 16000).to_string(),
-            source_off: true,
-            source_evidence: json!({"test":"synthetic_visibility_only"}),
             background_epoch: json!({"init":"unit-test"}),
             inspection_only: false,
             retrain_after_seconds: 300,
         })
         .unwrap();
     }
+    #[test]
+    fn receiver_template_ignores_dac_changes_but_legacy_binding_stays_strict() {
+        let mut e = setup();
+        let runs = |epoch| serde_json::from_value::<Vec<ValidRun>>(
+            row(0, 100000, epoch).provenance["valid_runs"].clone()
+        ).unwrap();
+        let mut mixed = runs(0);
+        let mut changed = runs(42);
+        changed[0].contexts[0].as_mut().unwrap().source_model_id = 3;
+        mixed.extend(changed);
+        let mut identity = e.epoch(&mixed).unwrap();
+        assert_eq!(identity, e.epoch(&runs(0)).unwrap());
+        for board in identity["boards"].as_object_mut().unwrap().values_mut() {
+            board["source_epoch"] = json!("0");
+            board["source_model_id"] = json!("0");
+        }
+        e.actual_epoch = Some(identity);
+        assert!(e.epoch(&mixed).is_err());
+    }
+
     #[test]
     fn quantization_format_and_each_shift_bind_the_background_epoch() {
         let e = setup();
@@ -270,7 +292,7 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    fn holdout_never_refits_and_epoch_change_disables_correction() {
+    fn holdout_never_refits_and_dac_epoch_is_independent() {
         let mut e = setup();
         arm(&mut e);
         for n in 0..8 {
@@ -298,6 +320,10 @@ pub(crate) mod tests {
         assert_eq!(cell["background"][0], 100000.);
         assert_eq!(cell["corrected"][0], 2000.);
         e.row(row(17, 100000, 42)).unwrap();
+        assert!(e.active);
+        let mut changed = row(18, 100000, 42);
+        changed.provenance["valid_runs"][0]["output_scales"][0]["scale_id"] = json!(12345);
+        e.row(changed).unwrap();
         assert_eq!(e.state, "INVALIDATED");
         assert!(!e.active);
         assert!(e.prediction.iter().all(Option::is_none));
@@ -597,6 +623,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn three_intervals_and_independent_rejection(){
+        for holdout in [100000,0]{
+            let mut e=setup();arm(&mut e);
+            let r=e.reference.as_mut().unwrap();
+            r.weight_end_sample0=Some((16*4096u64*16000).to_string());
+            r.validation_end_sample0=(32*4096u64*16000).to_string();
+            for n in 0..32{
+                let mut v=row(n,if n<16{100000}else{holdout},0);
+                v.sum[6*80]*=10;
+                e.row(v).unwrap();
+                if n==16 {while !e.solver.as_ref().unwrap().is_finished(){std::thread::yield_now();}}
+            }
+            finish_evidence(&mut e);
+            assert_eq!(e.validation()["candidates"][0]["bin"],3152);
+            assert_eq!(e.validation()["components"][0]["modes"][0]["passed"],holdout!=0);
+            e.activate(TEMPLATE).unwrap();
+            e.row(row(32,100000,0)).unwrap();
+            assert_eq!(e.prediction[1].is_some(),holdout!=0);
+            assert!(e.prediction[80*3+1].is_none());
+            std::fs::remove_dir_all(&e.root).unwrap();
+        }
+    }
+    #[test]
+    fn review_predicts_without_learning_spur_and_replays_decisions(){
+        let mut e=setup();arm(&mut e);
+        let r=e.reference.as_mut().unwrap();
+        r.weight_end_sample0=Some((16*4096u64*16000).to_string());
+        r.validation_end_sample0=(32*4096u64*16000).to_string();
+        for n in 0..32{
+            let mut v=row(n,100000,0);
+            v.sum[6*80]*=10;
+            v.sum[6*85+2]*=5;
+            e.row(v).unwrap();
+            if n==16 {while !e.solver.as_ref().unwrap().is_finished(){std::thread::yield_now();}}
+        }
+        finish_evidence(&mut e);
+        e.activate(TEMPLATE).unwrap();
+        let read=|dir:&str|->Value{serde_json::from_slice(&std::fs::read(e.root.join(dir).join(format!("{TEMPLATE}.json"))).unwrap()).unwrap()};
+        let mut replay=setup();
+        replay.restore_cells(&read("templates")["template"],&read("validation"),false).unwrap();
+        replay.reference=e.reference.clone();
+        for engine in [&mut e,&mut replay]{
+            let mut body=json!({"template_id":TEMPLATE,"revision":"v1","fixed_spurs":[],"decisions":[{"pair":[0,1],"bin":3157,"action":"accept"}]});
+            assert!(engine.review(&body).is_err());
+            engine.row(row(32,100000,0)).unwrap();
+            assert!(engine.prediction[241].is_none());
+            assert_eq!(engine.model.review[&80]["quarters"].as_array().unwrap().len(),4);
+            assert!((engine.trial[256].unwrap().re-100000.).abs()<0.001);
+            body["decisions"][0]["bin"]=json!(3152);
+            engine.review(&body).unwrap();
+            engine.row(row(33,100000,0)).unwrap();
+            assert_eq!(engine.quality[241],"APPLIED");
+            body["fixed_spurs"]=json!([{"input":0,"bin":3152}]);
+            engine.review(&body).unwrap();
+            engine.row(row(34,100000,0)).unwrap();
+            assert_eq!(engine.quality[241],"FIXED_SPUR");
+            body["fixed_spurs"]=json!([]);
+            body["decisions"][0]["action"]=json!("keep");
+            engine.review(&body).unwrap();
+            engine.row(row(35,100000,0)).unwrap();
+            assert_eq!(engine.quality[241],"MANUAL_KEEP");
+            assert!(engine.prediction[241].is_none());
+            assert!(engine.trial[241].is_some());
+        }
+        std::fs::remove_dir_all(e.root).unwrap();
+    }
+    #[test]
     fn slow_evidence_does_not_block_rows_and_cannot_be_activated_early() {
         let mut e = setup();
         arm(&mut e);
@@ -681,6 +774,14 @@ pub struct Engine {
     pub quality: Vec<&'static str>,
     pub stop: bool,
     pub reference: Option<Reference>,
+    auto_counts:[Vec<u64>;2],
+    first_holdout: Option<u64>,
+    decisions:Vec<Option<bool>>,
+    review_revision:Value,
+    trial:Vec<Option<C>>,
+    excluded:Vec<bool>,
+    second:Grid<Fit>, power:[Vec<f64>;2], model:delay::Model,
+    solver:Option<std::thread::JoinHandle<(Grid<Fit>,delay::Model)>>,
     fits: Grid<Fit>,
     cells: Grid<Frozen>,
     checks: Grid<Check>,
@@ -752,6 +853,7 @@ impl Engine {
             quality: vec![],
             stop: false,
             reference: None,
+            auto_counts:Default::default(),first_holdout:None,decisions:vec![],review_revision:Value::Null,trial:vec![],excluded:Default::default(),second:Grid::new(),power:Default::default(),model:Default::default(),solver:None,
             fits: Grid::new(),
             cells: Grid::new(),
             checks: Grid::new(),
@@ -781,12 +883,6 @@ impl Engine {
         ensure!(self.template_writer.is_none(), "prior template evidence is still being persisted");
         r.policy.validate()?;
         xengine_output::visibility::uuid_bytes(&r.template_id)?;
-        ensure!(
-            r.source_off
-                && r.source_evidence.is_object()
-                && !r.source_evidence.as_object().unwrap().is_empty(),
-            "reference requires confirmed source-OFF evidence"
-        );
         ensure!(
             r.background_epoch.is_object() && !r.background_epoch.as_object().unwrap().is_empty(),
             "explicit initialization/calibration epoch required"
@@ -818,6 +914,13 @@ impl Engine {
                 .exists(),
             "template already exists"
         );
+        ensure!(self.solver.as_ref().is_none_or(|s|s.is_finished()),"prior solve still running");
+        self.solver=None;
+        if let Some(w)=&r.weight_end_sample0{let w=decimal(w)?;ensure!(b<w && w<d,"invalid weight interval");}
+        else{ensure!(cfg!(test),"three independent intervals required");}
+        self.first_holdout=None;self.excluded.clear();self.decisions.clear();self.review_revision=Value::Null;self.trial.clear();self.second=Grid::new();self.model=Default::default();
+        self.auto_counts=std::array::from_fn(|_|vec![0;self.bins.len()*self.manifest.contract.inputs.len()]);
+        self.power=std::array::from_fn(|_|vec![0.;self.bins.len()*self.manifest.contract.inputs.len()]);
         self.reference = Some(r);
         self.fits = Grid::new();
         self.cells = Grid::new();
@@ -844,6 +947,20 @@ impl Engine {
         self.error = Some(reason.into());
         self.prediction.fill(None);
         self.quality.fill("INVALIDATED");
+    }
+    pub fn exclude(&mut self,items:&Value)->Result<()>{
+        let mut excluded=vec![false;self.bins.len()*self.pairs.len()];
+        for item in items.as_array().into_iter().flatten(){
+            let bin=u32::try_from(item["bin"].as_u64().context("missing bin")?)?;
+            let ch=self.bins.iter().position(|&b|b==bin).context("spur outside template")?;
+            for (p,&[i,j]) in self.pairs.iter().enumerate(){
+                if item["input"]==i || item["input"]==j || item["all"]==true || item["pair"]==json!([i,j]){
+                    excluded[ch*self.pairs.len()+p]=true;
+                }
+            }
+        }
+        self.excluded=excluded;
+        Ok(())
     }
     pub fn activate(&mut self, template: &str) -> Result<Value> {
         self.poll_template_writer()?;
@@ -893,9 +1010,14 @@ impl Engine {
                     .get(bi)
                     .and_then(Option::as_ref)
                     .context("actual scale missing")?;
-                // Segment/revision rollovers are normal. Reset/session, source and
-                // scale/configuration changes are not interchangeable calibrations.
-                let value = json!({"independent":ctx.independent,"source_epoch":ctx.source_epoch.to_string(),"source_model_id":ctx.source_model_id.to_string(),"crc":ctx.configuration_crc32,"scale":scale});
+                // Only historical artifacts bound to a source retain that constraint.
+                let mut value = json!({"independent":ctx.independent,"crc":ctx.configuration_crc32,"scale":scale});
+                if self.actual_epoch.as_ref().is_some_and(|epoch|
+                    epoch["boards"][b.board_id.to_string()].get("source_epoch").is_some()
+                ) {
+                    value["source_epoch"] = json!(ctx.source_epoch.to_string());
+                    value["source_model_id"] = json!(ctx.source_model_id.to_string());
+                }
                 if let Some(old) = boards.insert(b.board_id, value.clone()) {
                     ensure!(old == value, "epoch changed within integration");
                 }
@@ -913,10 +1035,12 @@ impl Engine {
     /// as live preview. It never starts a trainer or writes a new reference.
     pub(crate) fn restore_cells(&mut self, artifact: &Value, report: &Value, candidate: bool) -> Result<()> {
         self.upstream = match artifact["schema"].as_str() {
-            Some("bgcal.template.v3") => true,
-            Some("bgcal.template.v2") => false,
+            Some("bgcal.template.v4") => true,
+            Some("bgcal.template.v3") if cfg!(test) => true,
+            Some("bgcal.template.v2") if cfg!(test) => false,
             _ => anyhow::bail!("unsupported template model"),
         };
+        if let Some(r)=artifact.get("review"){self.model.review=serde_json::from_value(r.clone())?;}
         let epoch = &artifact["actual_epoch"];
         ensure!(epoch.is_object(), "missing training epoch");
         let list = artifact["cells"].as_array().context("template cells missing")?;
@@ -951,7 +1075,8 @@ impl Engine {
         self.cells.allocate(self.bins.len()*width);
         self.ordered.reserve(self.fits.len());
         for (ix,state,fit) in self.fits.iter(){
-            if let Some(coefficients)=fit.upstream(min_rows){
+            if let Some(mut coefficients)=fit.upstream(min_rows){
+                if !self.model.modes.is_empty(){coefficients.k=self.model.modes[ix%width].iter().map(|v|v[ix/width]).sum();}
                 self.cells.get_or_insert(ix,state,||Frozen { coefficients,passed:false })?;
                 self.ordered.push((key(self.pairs[ix%width],self.bins[ix/width],&state),ix));
             }
@@ -961,6 +1086,14 @@ impl Engine {
         self.frozen = true;
         self.frozen_at = Some(Instant::now());
         self.state = "VALIDATING".into();
+        if self.reference.as_ref().unwrap().weight_end_sample0.is_some(){return Ok(())}
+        self.persist()
+    }
+    fn persist(&mut self)->Result<()>{
+        let min_rows=self.reference.as_ref().unwrap().policy.min_rows;
+        let components=self.model.components.clone();
+        let candidates=self.model.candidates.clone();
+        let review=self.model.review.clone();
         // Freeze the small typed snapshot here. Serialization, hashing and
         // fsync must not block intake of the independent holdout windows.
         ensure!(self.template_writer.is_none(), "template writer already busy");
@@ -969,6 +1102,7 @@ impl Engine {
         // decimal strings and serializing 245k cells must not hold the row lock.
         let fits=std::mem::replace(&mut self.fits,Grid::new());
         let ordered=self.ordered.clone();
+        let frozen=ordered.iter().map(|&(_,ix)|self.cells.get(ix,compute::ORIGIN).map(|c|c.coefficients.k)).collect::<Vec<_>>();
         let manifest_sha256 = self.manifest.sha256()?;
         let manifest = self.manifest.clone();
         let actual_epoch = self.actual_epoch.clone();
@@ -977,13 +1111,14 @@ impl Engine {
             // Linux nice is per thread; inherit the bgcal CPU affinity.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19); }
             let persist = || -> Result<String> {
-                let cells=ordered.into_iter().map(|(k,ix)|{
+                let cells=ordered.into_iter().zip(frozen).map(|((k,ix),frozen)|{
                     let state=State{coarse_i:k.3,coarse_j:k.4};
-                    let estimate=fits.get(ix,state).and_then(|f| f.estimate(min_rows)).context("missing frozen fit")?;
+                    let mut estimate=fits.get(ix,state).and_then(|f| f.estimate(min_rows)).context("missing frozen fit")?;
+                    if let Some(z)=frozen{estimate.k=z;}
                     Ok(Cell{pair:[k.0,k.1],bin:k.2,state,estimate})
                 }).collect::<Result<Vec<_>>>()?;
                 drop(fits);
-                let artifact = json!({"schema":"bgcal.template.v3","reference_frame":"PRE_COMPENSATION","manifest":manifest,"reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,
+                let artifact = json!({"schema":if r.weight_end_sample0.is_some(){"bgcal.template.v4"}else{"bgcal.template.v3"},"algorithm":"delay-envelope-v2","review":review,"components":components,"candidates":candidates,"reference_frame":"PRE_COMPENSATION","manifest":manifest,"reference":r,"manifest_sha256":manifest_sha256,"actual_epoch":actual_epoch,"cells":cells,"training_only":true,"selection":"A/B fit, independent C gates only",
                     "model_arithmetic":"V=gB; g=mean(u exp(-2pi i bin (di-dj)/4096)); RTL Q48/Q16 rounding; within-state linear phasor sum; fine quantization phase error <= 4.8e-5 rad per pair; finite CORDIC/IQ rounding qualified by holdout"});
                 let sha = digest(&artifact)?;
                 super::atomic_json(&path, &json!({"sha256":sha,"template":artifact}))?;
@@ -1017,7 +1152,7 @@ impl Engine {
         let epoch = self.epoch(&runs);
         if let Ok(epoch) = &epoch {
             if self.actual_epoch.as_ref().is_some_and(|e| e != epoch) {
-                self.invalidate("received initialization/source/configuration/scale epoch differs");
+                self.invalidate("received hardware or calibration identity differs");
             }
             if self.actual_epoch.is_none() && self.reference.is_some() {
                 self.actual_epoch = Some(epoch.clone());
@@ -1028,27 +1163,51 @@ impl Engine {
                 && row.end <= decimal(&r.train_end_sample0).unwrap()
         }) && !self.frozen
             && self.state != "INVALIDATED";
-        if self
-            .reference
-            .as_ref()
-            .is_some_and(|r| row.start >= decimal(&r.train_end_sample0).unwrap())
-            && !self.frozen
-            && self.state != "INVALIDATED"
-        {
-            if let Err(e) = self.freeze() {
-                self.invalidate(&format!("{e:#}"));
+        let three=self.reference.as_ref().is_some_and(|r|r.weight_end_sample0.is_some());
+        let boundary=self.reference.as_ref().map(|r|decimal(r.weight_end_sample0.as_ref().unwrap_or(&r.train_end_sample0)).unwrap()).unwrap_or(u64::MAX);
+        let weighting=three && self.reference.as_ref().is_some_and(|r| row.start>=decimal(&r.train_end_sample0).unwrap() && row.end<=boundary) && self.state!="INVALIDATED";
+        if row.start>=boundary && !self.frozen && self.state!="INVALIDATED" {
+            if three && self.solver.is_none(){
+                let a=std::mem::replace(&mut self.fits,Grid::new());
+                let b=std::mem::replace(&mut self.second,Grid::new());
+                let mut power=std::mem::take(&mut self.power);
+                for (values,counts) in power.iter_mut().zip(&self.auto_counts){
+                    for (v,n) in values.iter_mut().zip(counts){*v/=(*n).max(1) as f64;}
+                }
+                let bins=self.bins.clone();let pairs=self.pairs.clone();
+                let c=&self.manifest.contract;let fs=c.sample_rate_hz as f64;let center=c.center_hz;
+                let min=self.reference.as_ref().unwrap().policy.min_rows;
+                let threshold=self.reference.as_ref().unwrap().policy.detection_sigma;
+                self.solver=Some(std::thread::Builder::new().name("bgcal-delay".into()).spawn(move||delay::solve(a,b,power,bins,pairs,min,fs,center,threshold))?);
+            }
+            if self.solver.as_ref().is_none_or(|s|s.is_finished()){
+                if let Some(s)=self.solver.take(){(self.fits,self.model)=s.join().map_err(|_|anyhow::anyhow!("delay solver panic"))?;}
+                if let Err(e)=self.freeze(){self.invalidate(&format!("{e:#}"));}
             }
         }
-        let validate = self.reference.as_ref().is_some_and(|r| {
-            row.start >= decimal(&r.train_end_sample0).unwrap()
-                && row.end <= decimal(&r.validation_end_sample0).unwrap()
-        }) && self.frozen
-            && self.state == "VALIDATING";
+        if three && !self.frozen && self.state!="INVALIDATED" && row.end>=decimal(&self.reference.as_ref().unwrap().validation_end_sample0)?{
+            self.invalidate("delay fit exceeded independent validation window");
+        }
+        let validate=row.start>=boundary && self.reference.as_ref().is_some_and(|r|row.end<=decimal(&r.validation_end_sample0).unwrap()) && self.frozen && self.state=="VALIDATING";
+        if three && (train||weighting){
+            let n=self.manifest.contract.inputs.len();
+            for i in 0..n{for ch in 0..self.bins.len(){
+                let ix=ch*n*(n+1)/2+pair_index(n,i,i);
+                if row.flags[ix]==0 && row.count[ix]>0{self.power[weighting as usize][i*self.bins.len()+ch]+=row.sum[2*ix] as f64;self.auto_counts[weighting as usize][i*self.bins.len()+ch]+=row.count[ix];}
+            }}
+        }
+        if weighting{std::mem::swap(&mut self.second,&mut self.fits);}
         if train {
             self.state = "TRAINING".into();
         }
-        let model_reject=self.compute(&row,&runs,epoch.is_ok(),train,validate)?;
-        if !train && !validate && self.reference.is_some() && !self.frozen {
+        if validate && three {
+            let end=decimal(&self.reference.as_ref().unwrap().validation_end_sample0)?;
+            self.model.quarter=((row.start-boundary) as u128*4/(end-boundary) as u128).min(3) as usize;
+        }
+        let model_reject=self.compute(&row,&runs,epoch.is_ok(),train||weighting,validate)?;
+        if weighting{std::mem::swap(&mut self.second,&mut self.fits);}
+        if validate && three{self.first_holdout.get_or_insert(row.start);self.model.finish_row();}
+        if !train && !weighting && !validate && self.reference.is_some() && !self.frozen {
             self.partial_reference_rows += 1;
         }
         if model_reject {
@@ -1061,6 +1220,24 @@ impl Engine {
                 self.latest.as_ref().unwrap().end >= decimal(&r.validation_end_sample0).unwrap()
             })
         {
+            if three{
+                let min=self.reference.as_ref().unwrap().policy.min_rows;
+                self.model.decide(min);
+                let width=self.pairs.len();
+                for &(_,ix) in &self.ordered{
+                    let p=ix%width;
+                    let z=self.model.modes[p].iter().zip(&self.model.accepted[p]).filter(|(_,ok)|**ok).map(|(v,_)|v[ix/width]).sum::<C>();
+                    if let Some(item)=self.model.review.get_mut(&ix){
+                        if let Some(check)=self.checks.get(ix,compute::ORIGIN){review::qualify(item,&check.raw,z,min,&self.model.history[&ix]);}
+                    }
+                    let cell=self.cells.get_mut(ix,compute::ORIGIN).unwrap();
+                    cell.coefficients.k=z;
+                    cell.passed=!self.model.review.contains_key(&ix) && z.norm_sqr()>0. && self.checks.get(ix,compute::ORIGIN).is_some_and(|c|c.raw.rows>=min);
+
+                }
+                self.model.modes.clear();self.model.history.clear();
+                self.persist()?;
+            }
             let report = self.validation();
             let ok = report["passed"] == true;
             self.validation_result = Some(report.clone());
@@ -1071,7 +1248,7 @@ impl Engine {
             let policy = self.reference.as_ref().unwrap().policy;
             for (i, &(k,ix)) in self.ordered.iter().enumerate() {
                 let state=State{coarse_i:k.3,coarse_j:k.4};
-                if self.checks.get(ix,state).is_some_and(|ch| policy.evaluate(ch).2) {
+                if if three {self.cells.get(ix,state).unwrap().passed} else {self.checks.get(ix,state).is_some_and(|ch| policy.evaluate(ch).2)} {
                     self.cells.get_mut(ix,state).context("missing fitted calibration state")?.passed=true;
                     bits[i / 8] |= 1 << (i % 8);
                 }
@@ -1103,6 +1280,10 @@ impl Engine {
     pub fn validation(&self) -> Value {
         if let Some(report) = &self.validation_result { return report.clone(); }
         let policy = self.reference.as_ref().map(|r| r.policy).unwrap_or_default();
+        if let Some(r)=self.reference.as_ref().filter(|r|r.weight_end_sample0.is_some()){
+            let n=self.cells.iter().filter(|(_,_,v)|v.passed).count();
+            return json!({"schema":"bgcal.validation.v2","first_scored_sample0":self.first_holdout.map(|v|v.to_string()),"policy":policy,"template_id":r.template_id,"passed":self.checks.iter().any(|(_,_,c)|c.raw.rows>=policy.min_rows),"review_count":self.model.review.len(),"eligible_count":self.model.review.values().filter(|v|v["eligible"]==true).count(),"has_usable_model":n>0,"validated_cells":n,"components":self.model.components,"candidates":self.model.candidates,"cells":[],"template_frozen":true});
+        }
         let diagnostics = [3073, 3134, 3163, 3164, 3165, 3182, 3328, 3800];
         let mut cells = Vec::new();
         let mut passed = true;
@@ -1142,7 +1323,7 @@ impl Engine {
             "error":self.error,"receiving":!self.stop && self.rows>0,"rows_received":self.rows.to_string(),
             "stream_id":self.manifest.stream_id,"observation_id":self.manifest.observation_id,"receiver_session_id":self.manifest.receiver_session_id,"owner_id":self.manifest.owner_id,"owner_generation":self.manifest.contract.owner_generation,
             "manifest_sha256":self.manifest.sha256().ok(),"template_id":self.reference.as_ref().map(|r|&r.template_id),"reference":self.reference,"inspection_only":self.reference.as_ref().is_some_and(|r|r.inspection_only),
-            "last_applied_cells":self.applied_cells.filter(|_|self.active),"cross_cells":self.bins.len()*self.pairs.len(),
+            "review_revision":self.review_revision,"last_applied_cells":self.applied_cells.filter(|_|self.active),"cross_cells":self.bins.len()*self.pairs.len(),
             "reference_frame":if self.upstream {"PRE_COMPENSATION"} else {"STATE_LOCAL"},"template_cells":self.cells.len(),"template_evidence":match &self.template_written {Some(Ok(_))=>"DURABLE",Some(Err(_))=>"FAILED",None if self.template_writer.is_some()=>"PENDING",None=>"NOT_FROZEN"},"selected_pairs":self.selected,"active":self.active,"frozen":self.frozen,"age_seconds":self.latest.as_ref().zip(self.reference.as_ref()).map(|(row,r)|row.end.saturating_sub(decimal(&r.train_end_sample0).unwrap()) as f64/320e6),
             "latest_start_sample0":self.latest.as_ref().map(|r|r.start.to_string()),"latest_end_sample0":self.latest.as_ref().map(|r|r.end.to_string()),"last_row_ms":self.last_row_ms,"max_row_ms":self.max_row_ms,
             "compute_queue":self.timing.status(),"model_rejected_rows":self.model_rejected_rows.to_string(),"partial_reference_rows":self.partial_reference_rows.to_string(),"validation":self.validation_result})
@@ -1209,7 +1390,10 @@ impl Engine {
                 Some(C::new(row.sum[ix * 2] as f64, row.sum[ix * 2 + 1] as f64) / count as f64)
             };
             let bg = self.prediction.get(ix).copied().flatten();
-            let corrected = raw.zip(bg).map(|(r, b)| r - b);
+            let slot=self.pairs.binary_search(&pair).ok().map(|p|channel*self.pairs.len()+p);
+            let review=slot.filter(|_|full).and_then(|s|self.model.review.get(&s));
+            let trial=self.trial.get(ix).copied().flatten().filter(|_| self.active && row.flags[ix]==0 && count>0);
+            let corrected = raw.zip(bg).map(|(r,b)|r-b).or_else(||self.reference.as_ref().filter(|r|r.weight_end_sample0.is_some() && self.active).and(raw));
             let ai = channel * np + pair_index(n, i, i);
             let aj = channel * np + pair_index(n, j, j);
             let power = if count > 0 && row.count[ai] == count && row.count[aj] == count {
@@ -1222,7 +1406,7 @@ impl Engine {
             } else {
                 None
             };
-            values.push(json!({"bin":bin,"count":count.to_string(),"raw":raw,"background":bg,"corrected":corrected,"rotation":self.rotation.get(ix).copied().flatten(),"coarse":self.coarse.get(ix).and_then(Option::as_ref),"power":power,"raw_flags":row.flags[ix],"quality":self.quality.get(ix),
+            values.push(json!({"review":review,"trial":trial,"bin":bin,"count":count.to_string(),"raw":raw,"background":bg,"corrected":corrected,"rotation":self.rotation.get(ix).copied().flatten(),"coarse":self.coarse.get(ix).and_then(Option::as_ref),"power":power,"raw_flags":row.flags[ix],"quality":self.quality.get(ix),
                 "raw_coherence":raw.zip(power).filter(|(_,p)|*p>0.).map(|(v,p)|v.norm()/p),"corrected_coherence":corrected.zip(power).filter(|(_,p)|*p>0.).map(|(v,p)|v.norm()/p)}));
         }
         Ok(

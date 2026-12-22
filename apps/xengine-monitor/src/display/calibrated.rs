@@ -47,7 +47,7 @@ fn project(product:&Value,catalog:Value,selection:&Selection,current:&Value)->Re
         let show=pairs.iter().any(|&[r,t]| [i,j]==[r.min(t),r.max(t)]);
         for cell in snapshot["cells"].as_array().context("missing calibrated cells")? {
             let auto=i==j && cell["raw_flags"]==0 && cell["raw"].is_array();
-            let visible=cell["quality"]=="APPLIED" || (preview && cell["quality"]=="CANDIDATE");
+            let visible=cell["quality"]=="APPLIED" || cell["quality"]=="NO_RELIABLE_BACKGROUND" || cell["quality"]=="MANUAL_KEEP" || cell["quality"]=="FIXED_SPUR" || (preview && cell["quality"]=="CANDIDATE");
             let corrected=if auto {cell["raw"].clone()} else if visible {cell["corrected"].clone()} else {Value::Null};
             if cell["bin"].as_u64()==selection.bin.map(u64::from) {
                 matrix.insert((i,j),json!({"i":i,"j":j,"mean":corrected,"coherence":if auto {cell["raw_coherence"].clone()} else if visible {cell["corrected_coherence"].clone()} else {Value::Null},"count":cell["count"],"flags":cell["raw_flags"],"quality":if auto {json!("AUTO_POWER")} else {cell["quality"].clone()}}));

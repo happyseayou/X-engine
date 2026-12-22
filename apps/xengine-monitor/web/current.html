@@ -126,6 +126,7 @@
     <span id="notice" class="notice" title="显示状态">等待数据源</span>
     <div id="targetChips" class="target-chips" hidden></div>
     <span id="scienceSourceStatus" class="source-status">X 原始输出</span>
+    <div class="spur-toggle"><span id="spurCount"></span><label title="仅影响显示，保留录制原始值"><input type="checkbox" role="switch" id="hideSpurs">隐藏已确认杂散</label></div>
     <span id="activeCadence" class="live-rate"></span>
     <span id="displayMode">自动</span>
     <span id="bandwidth">— KiB/s</span>
@@ -188,6 +189,11 @@
           <summary hidden>背景对照</summary>
           <div class="plot-title sub">
             <h2>同窗对照</h2>
+            <select id="comparisonSpan" aria-label="同窗对照频点范围">
+              <option value="0">全部频点</option>
+              <option value="256">聚焦附近 256 点</option>
+              <option value="64">聚焦附近 64 点</option>
+            </select>
             <div class="comparison-key">
               <button type="button" data-trace="raw" aria-pressed="true">原始</button>
               <button type="button" data-trace="background" aria-pressed="true">背景</button>
@@ -197,7 +203,7 @@
           <div id="backgroundStatus">等待背景进程</div>
           <canvas id="backgroundAmplitude" aria-label="同一积分窗口的原始、背景和扣除后幅度"></canvas>
           <canvas id="backgroundPhase" aria-label="同一积分窗口的原始、背景和扣除后相位"></canvas>
-          <p class="muted">本页对照来自 bgcal 最近一次返回的同窗快照。聚焦读数跟随所选干涉数据源。扣除后幅度接近噪声时，相位可能随机分布。</p>
+          <p class="muted">三条曲线使用同一窗口的原始频点。点击选中频点，可切换至局部查看。相位逐点显示，不跨点连线。扣除后幅度接近噪声时，相位可能随机分布。</p>
         </details>
 
         <div id="trendView" class="chart-body single-view" hidden>

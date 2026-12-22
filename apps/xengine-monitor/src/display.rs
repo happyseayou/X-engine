@@ -3,6 +3,7 @@
 mod projection;
 mod performance;
 mod calibrated;
+mod spur;
 
 use axum::{
     extract::{
@@ -67,10 +68,11 @@ struct Selection {
     revision: Option<u32>,
     details: bool,
     data_source: Option<String>,
+    split_bins: Option<Vec<u32>>,
 }
 impl Selection {
     fn valid(&self) -> bool {
-        self.reference < 256
+        self.split_bins.as_ref().is_none_or(|v|v.len()<=4096 && v.iter().all(|&b|b<4096)) && self.reference < 256
             && self.baselines.as_ref().is_none_or(|pairs| self.chart.as_deref()==Some("waterfall")
                 && (1..=4).contains(&pairs.len()) && pairs.iter().flatten().all(|i| *i<256))
             && self.data_source.as_deref().is_none_or(|s| matches!(s,"raw"|"bgcal"|"bgcal_candidate"))
@@ -87,6 +89,7 @@ impl Selection {
             ("reference", self.reference.to_string()),
             ("targets", self.targets.clone()),
         ];
+        if let Some(b)=&self.split_bins {q.push(("split_bins",b.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));}
         for (k, v) in [("bin", self.bin), ("from", self.from), ("to", self.to)] {
             if let Some(v) = v {
                 q.push((k, v.to_string()));
@@ -276,6 +279,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         .route("/api/monitor/v1/source-model", get(source_model))
         .route("/api/monitor/v1/recording", get(recording))
         .route("/api/monitor/v1/background", get(background))
+        .route("/api/monitor/v1/spur-spectrum", get(spur::spectrum))
         .route("/api/monitor/v1/snapshot", get(snapshot))
         .route("/api/monitor/v1/stream", get(stream))
         .with_state(shared))
@@ -291,8 +295,8 @@ async fn background(State(s):State<Arc<Shared>>,Query(q):Query<BackgroundQuery>)
     let result=async {
         let i=q.i.unwrap_or(9);let j=q.j.unwrap_or(10);let bin=q.bin.unwrap_or(3164);
         anyhow::ensure!(i<=j && j<256 && bin<4096,"invalid background selection");
-        let response=s.client.get(format!("http://127.0.0.1:50083/api/bgcal/v1/snapshot?i={i}&j={j}&bin={bin}")).timeout(Duration::from_secs(2)).send().await?.error_for_status()?;
-        let value:Value=serde_json::from_slice(&bounded(response,1024*1024).await?)?;
+        let response=s.client.get(format!("http://127.0.0.1:50083/api/bgcal/v1/snapshot?i={i}&j={j}&bin={bin}&full=true")).timeout(Duration::from_secs(2)).send().await?.error_for_status()?;
+        let value:Value=serde_json::from_slice(&bounded(response,4*1024*1024).await?)?;
         let current=s.status.read();
         anyhow::ensure!(current["state"]=="RECEIVING" && current["valid_data"]==true,"current X has no valid live data");
         anyhow::ensure!(value["observation_id"].is_string() && value["observation_id"]==current["observation_id"],"background receiver identity differs from current X");
@@ -342,7 +346,19 @@ async fn recording(State(s): State<Arc<Shared>>) -> Json<Value> {
         url.set_query(None); url.set_fragment(None);
         let response = s.client.get(url).send().await?;
         let run: Value = serde_json::from_slice(&bounded(response, 2 * 1024 * 1024).await?)?;
-        recording_context(id, &run)
+        let mut out=recording_context(id, &run)?;
+        let binding=&run["runtime"]["background"]["binding"];
+        if binding["observation_id"]==id{
+            let link=&binding["nodes"][catalog["node_id"].as_str().unwrap_or_default()];
+            out["fixed_spurs"]=link["fixed_spurs"].clone();
+            out["components"]=link["components"].clone();
+        }
+        let mask=&run["runtime"]["spur_masks"][catalog["node_id"].as_str().unwrap_or_default()];
+        if mask["observation_id"]==id && mask["fixed_spurs"].is_array(){
+            out["fixed_spurs"]=mask["fixed_spurs"].clone();
+            out["spur_revision"]=mask["revision"].clone();
+        }
+        Ok::<_,anyhow::Error>(out)
     }.await;
     Json(result.unwrap_or_else(|error: anyhow::Error| json!({"schema":"xengine.recording-status.v1",
         "availability":"unavailable","recording":null,"error":error.to_string()})))
@@ -423,17 +439,7 @@ async fn stream(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    let slot = (0..4).find(|i| {
-        s.slots
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |mask| {
-                if mask & (1 << i) == 0 {
-                    Some(mask | (1 << i))
-                } else {
-                    None
-                }
-            })
-            .is_ok()
-    });
+    let slot = free_slot(&s);
     let Some(slot) = slot else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -669,4 +675,18 @@ mod recording_tests {
         assert_eq!(recording(State(shared)).await.0["availability"], "unavailable");
         assert_eq!(requests.load(Ordering::Relaxed), 4);server.abort();
     }
+}
+
+fn free_slot(s:&Shared)->Option<usize> {
+    (0..4).find(|i| {
+        s.slots
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |mask| {
+                if mask & (1 << i) == 0 {
+                    Some(mask | (1 << i))
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    })
 }

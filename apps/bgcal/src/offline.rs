@@ -23,7 +23,7 @@ const QUALITY: &[&str] = &[
     "STATE_UNCOVERED",
     "NO_REFERENCE",
     "INVALIDATED",
-    "AUTO_POWER",
+    "AUTO_POWER","NO_RELIABLE_BACKGROUND","FIXED_SPUR","MANUAL_KEEP",
 ];
 fn append<T: hdf5::H5Type>(file: &hdf5::File, name: &str, idx: usize, data: &[T]) -> Result<()> {
     let ds = if idx == 0 {
@@ -106,9 +106,11 @@ pub(crate) fn verify_template(
     c: &Contract,
 ) -> Result<(Value, Value, Manifest)> {
     uuid_bytes(tid)?;
-    let wrapper = load(&root.join("templates").join(format!("{tid}.json")))?;
-    let t = &wrapper["template"];
-    let mut report = load(&root.join("validation").join(format!("{tid}.json")))?;
+    let local=root.join("background");
+    let (wrapper,mut report)=if local.join("template.json").exists(){
+        (load(&local.join("template.json"))?,load(&local.join("validation.json"))?)
+    }else{(load(&root.join("templates").join(format!("{tid}.json")))?,load(&root.join("validation").join(format!("{tid}.json")))?)};
+    let t=&wrapper["template"];
     let checksum = report
         .as_object_mut()
         .and_then(|m| m.remove("validation_sha256"))
@@ -123,10 +125,9 @@ pub(crate) fn verify_template(
     let hash = manifest.sha256()?;
     let r = &t["reference"];
     ensure!(
-        (t["schema"] == "bgcal.template.v2" || (t["schema"] == "bgcal.template.v3" && t["reference_frame"] == "PRE_COMPENSATION"))
+        ((cfg!(test) && t["schema"]=="bgcal.template.v3" || t["schema"]=="bgcal.template.v4") && t["reference_frame"] == "PRE_COMPENSATION")
             && t["training_only"] == true
             && r["template_id"] == tid
-            && r["source_off"] == true
             && t["manifest_sha256"] == hash
             && report["manifest_sha256"] == hash
             && report["template_id"] == tid
@@ -218,6 +219,10 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
             .collect::<Result<Vec<_>, _>>()?,
     )?;
     engine.restore_cells(t, &report, args.accept_candidate)?;
+    if t["schema"]=="bgcal.template.v4"{
+        engine.reference=Some(serde_json::from_value(r.clone())?);
+        if bound && !args.accept_candidate && reference["review"].is_object(){engine.review(&reference["review"])?;}
+    }
     let rows = usize::try_from(review["rows"].as_u64().context("missing rows")?)?;
     let events = f.dataset("events/bytes")?;
     let index = f.dataset("events/index")?.read_raw::<u64>()?;
@@ -243,6 +248,7 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
         .with_data(&serde_json::to_vec(&metadata)?)
         .create("metadata_json")?;
     let pairs = c.pairs();
+    let fixed=xengine_output::observation::science_flags(&c);
     let mut corrected = 0u64;
     for i in 0..rows {
         // Consume confirmed evidence in recorded order, never inferred from the
@@ -300,6 +306,7 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
             let label = match (valid, a == b, engine.quality[j]) {
                 (false, _, "MODEL_TRANSITION") => "MODEL_TRANSITION",
                 (false, _, _) => "INVALID_SUPPORT",
+                (true,_,_) if fixed[j]!=0 => "FIXED_SPUR",
                 (true, true, _) => "AUTO_POWER",
                 (_, _, state) => state,
             };
@@ -310,13 +317,13 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
             if !valid {
                 continue;
             }
-            let bg = if a == b {
+            let bg = if a == b || fixed[j]!=0 {
                 num_complex::Complex64::default()
             } else if let Some(bg) = engine.prediction[j] {
                 corrected += 1;
                 bg
             } else {
-                continue;
+                num_complex::Complex64::default()
             };
             real[j] = row.sum[j * 2] as f64 / row.count[j] as f64 - bg.re;
             imag[j] = row.sum[j * 2 + 1] as f64 / row.count[j] as f64 - bg.im;
@@ -328,10 +335,6 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
         append(&out, "count", i, &row.count)?;
         append(&out, "raw_flags", i, &row.flags)?;
     }
-    ensure!(
-        corrected > 0,
-        "no covered cross-correlations; check model evidence and hardware support"
-    );
     out.flush()?;
     out.close()?;
     fs::File::open(&temp)?.sync_all()?;
@@ -356,7 +359,7 @@ mod tests {
     use crate::engine::tests::{arm, finish_evidence, fixture_models, row, setup};
     use xengine_output::observation::Writer;
 
-    fn fixture(pass: bool, epoch: u64) -> Options {
+    fn fixture(pass: bool, changed_crc: u64) -> Options {
         let mut e = setup();
         arm(&mut e);
         for n in 0..16 {
@@ -377,10 +380,14 @@ mod tests {
             "manifest_sha256":s["manifest_sha256"],"validation_sha256":s["validation_sha256"],"validation_passed":pass}}});
         let mut w = Writer::create(&e.root, c).unwrap();
         for n in 16..19 {
-            let mut r = row(n, 102000, epoch);
+            // A DAC change during the recording must not invalidate receiver calibration.
+            let mut r = row(n, 102000, n);
+            if changed_crc != 0 {
+                r.provenance["valid_runs"][0]["contexts"][0]["configuration_crc32"] = json!(changed_crc);
+            }
             let rev = if n == 16 { "1" } else { "2" };
             r.provenance["visibility_phase_center"] = json!({"revision_id":rev,"direction":{"az_deg":if n==16{180}else{210},"el_deg":50}});
-            if n == 17 && epoch == 0 {
+            if n == 17 && changed_crc == 0 {
                 let mut next = fixture_models();
                 next["segments"][0]["revision_id"] = json!("2");
                 w.event(&json!({"type":"model_loaded","before_row":"1","evidence":{"session_id":e.manifest.observation_id,

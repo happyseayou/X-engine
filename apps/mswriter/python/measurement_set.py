@@ -203,6 +203,8 @@ class Geometry:
                 self.indices[bl, corr] = pairs[min(i, j), max(i, j)]
                 self.conjugate[bl, corr] = 1 if i <= j else -1
         self.npair = len(pairs)
+        calibration = (contract["science"].get("metadata") or {}).get("calibration") or {}
+        self.spurs = calibration.get("fixed_spurs", (calibration.get("reference") or {}).get("fixed_spurs")) or []
         assignment = next(row for row in contract["assignments"] if row["node_id"] == contract["node_id"])
         self.blocks = sorted(assignment["blocks"], key=lambda b: b if b < 8 else b - 16)
         self.width = contract["sample_rate_hz"] / contract["fft_length"]
@@ -324,7 +326,7 @@ class MeasurementSet:
               ("XENGINE_DUMP_INDEX", "XENGINE_START_SAMPLE0", "XENGINE_END_SAMPLE0"))
         ]))
         self.ms.putcolkeyword("UVW", "MEASINFO", {"type": "uvw", "Ref": "ICRS"})
-        self.ms.putcolkeyword("FLAG_CATEGORY", "CATEGORY", ["XENGINE_INPUT_QUALITY"])
+        self.ms.putcolkeyword("FLAG_CATEGORY", "CATEGORY", ["XENGINE_INPUT_QUALITY", "FIXED_SPUR"])
         self.ms.putkeyword("XENGINE_MANIFEST", json.dumps(manifest, separators=(",", ":")))
         self.ms.putkeyword("XENGINE_UVW_MODEL", UVW_MODEL)
         self.ms.putkeyword("XENGINE_UVW_INFO", json.dumps(self.geometry.info))
@@ -449,6 +451,21 @@ class MeasurementSet:
                 mask[rejected.get(str(block), [])] = True
                 bad = (count == 0) | mask[g.indices][:, None, :]
             mean = np.divide(re + 1j * im, count, out=np.zeros(count.shape, dtype=np.complex128), where=count > 0)
+            spur = np.zeros_like(bad)
+            for item in g.spurs:
+                idx, chan = divmod(item["bin"], 256)
+                if idx != block:
+                    continue
+                if item.get("all"):
+                    hit = g.available
+                elif "input" in item:
+                    hit = (g.input1 == item["input"]) | (g.input2 == item["input"])
+                else:
+                    i, j = item["pair"]
+                    hit = ((g.input1 == i) & (g.input2 == j)) | ((g.input1 == j) & (g.input2 == i))
+                spur[:, chan, :] |= hit & g.available
+            categories = np.stack((bad, spur), axis=1)
+            bad = bad | spur
             weights = np.where(bad, 0, count).astype(np.float32)
             weight = weights.mean(axis=1)
             sigma = np.divide(1., np.sqrt(weight), out=np.zeros_like(weight), where=weight > 0)
@@ -460,7 +477,7 @@ class MeasurementSet:
                 "TIME_CENTROID": g.utc_day(first, centroid) * DAY, "INTERVAL": constant(span / RAW_HZ),
                 "EXPOSURE": exposure, "ANTENNA1": g.ant1, "ANTENNA2": g.ant2,
                 "DATA": mean.astype(np.complex64), "FLAG": bad, "FLAG_ROW": bad.all(axis=(1, 2)),
-                "FLAG_CATEGORY": bad[:, None, :, :], "WEIGHT_SPECTRUM": weights, "WEIGHT": weight, "SIGMA": sigma,
+                "FLAG_CATEGORY": categories, "WEIGHT_SPECTRUM": weights, "WEIGHT": weight, "SIGMA": sigma,
                 "DATA_DESC_ID": constant(spw), "FIELD_ID": constant(field), "PROCESSOR_ID": constant(0),
                 "ARRAY_ID": constant(0), "OBSERVATION_ID": constant(0), "SCAN_NUMBER": constant(1),
                 "STATE_ID": constant(-1), "FEED1": constant(0), "FEED2": constant(0),

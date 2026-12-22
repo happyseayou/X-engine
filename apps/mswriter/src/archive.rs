@@ -352,6 +352,38 @@ impl Capture {
             self.files[index]["state"] = json!("SEALED");
             self.files[index]["path"] = json!(path);
         }
+        package(&self.args,&self.saved,&self.files,&result).context("raw products sealed, archive incomplete")?;
         Ok(result)
     }
+}
+
+// Archive only the reference pinned by Hub at recording start. Never follow
+// a "latest" pointer, including when two recordings share a receiver.
+fn package(args:&Args,saved:&Saved,files:&[Value],result:&Value)->Result<()> {
+    use xengine_output::visibility::{digest,uuid_bytes};
+    let c=&saved.manifest.contract;
+    let dir=args.root.join("observations").join(&c.observation_id);
+    let link=&c.science["metadata"]["calibration"];
+    let r=&link["reference"];
+    let mut hashes=json!({});
+    if !r.is_null(){
+        let tid=r["template_id"].as_str().context("missing bound template ID")?;
+        uuid_bytes(tid)?;
+        let root=PathBuf::from(std::env::var_os("BGCAL_ROOT").unwrap_or_else(||"/var/lib/xengine/bgcal".into()));
+        let target=dir.join("background");
+        fs::create_dir(&target)?;
+        let mut v:Value=serde_json::from_reader(fs::File::open(root.join(format!("validation/{tid}.json")))?)?;
+        let sha=v.as_object_mut().context("invalid validation")?.remove("validation_sha256").context("missing hash")?;
+        ensure!(sha==digest(&v)? && sha==r["validation_sha256"] && v["template_id"]==tid && v["manifest_sha256"]==r["manifest_sha256"],"validation binding mismatch");
+        v["validation_sha256"]=sha;
+        let t:Value=serde_json::from_reader(fs::File::open(root.join(format!("templates/{tid}.json")))?)?;
+        let model=&t["template"];
+        ensure!(model["reference"]["template_id"]==tid && model["manifest_sha256"]==r["manifest_sha256"] && t["sha256"]==digest(model)? && t["sha256"]==r["template_sha256"],"template binding mismatch");
+        for (name,value) in [("review",&r["review"]),("template",&t),("validation",&v),("components",&model["components"]),("fixed_spurs",&r["fixed_spurs"]),("training_summary",&model["reference"])]{
+            atomic_json(&target.join(format!("{name}.json")),value)?;
+            hashes[name]=json!(digest(value)?);
+        }
+    }
+    let entries=files.iter().map(|f|json!({"format":f["format"],"path":std::path::Path::new(f["path"].as_str().unwrap_or_default()).file_name().and_then(|s|s.to_str())})).collect::<Vec<_>>();
+    atomic_json(&dir.join("manifest.json"),&json!({"schema":"xengine.recording.v1","recording_id":c.observation_id,"files":entries,"calibration":link,"background_sha256":hashes,"result":result}))
 }

@@ -74,6 +74,7 @@ export function line(canvas, series, options = {}) {
     hoverX = null,
     fillArea = false,
     phaseAxis = false,
+    scatter = false,
     phaseUnitRad = false,
     peakHoldPoints = null,
     peakPoint = null,
@@ -279,6 +280,18 @@ export function line(canvas, series, options = {}) {
     c.strokeStyle = color;
     c.lineWidth = isHighlighted ? 2.4 : 1.65;
     c.globalAlpha = isDimmed ? 0.2 : 1;
+
+    if (scatter) {
+      const size = s.points.length > pw ? 1.35 : 3;
+      c.fillStyle = color;
+      for (const p of s.points) {
+        if (finite(p.x) && finite(p.y)) {
+          c.fillRect(xToPx(p.x) - size/2, yToPx(p.y) - size/2, size, size);
+        }
+      }
+      c.restore();
+      return;
+    }
 
     // Optional area gradient under single curve
     if (drawArea && s.points?.length) {
@@ -800,6 +813,24 @@ void main() {
     this.sequence = key;
     this.changed = true;
     return true;
+  }
+
+  // A frequency-unit change must preserve row timestamps and missing samples.
+  reorderColumns(columns) {
+    if (!this.count || columns.length !== this.width) return;
+    for (let k = 0; k < this.count; k++) {
+      const start = k * this.width;
+      for (let x = 0; x < this.width; x++) this.row[x] = this.data[start + columns[x]];
+      this.data.set(this.row, start);
+    }
+    if (this.gl) {
+      const g = this.gl;
+      g.bindTexture(g.TEXTURE_2D, this.texture);
+      g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, this.width, this.capacity, g.RED, g.FLOAT, this.data);
+    } else {
+      this.pendingRows = this.count;
+    }
+    this.changed = true;
   }
 
   // Canvas2D keeps a circular raster too. Recolor the history only on palette

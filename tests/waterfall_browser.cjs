@@ -11,7 +11,7 @@ const inputs = Array.from({length:16}, (_, id) => ({
   id, board_id: 129 + Math.floor(id / 8), board_input: id % 8,
   antenna: 'ANT-' + String(id + 1).padStart(2, '0'), polarization: 'X'
 }));
-const rawBins = Array.from({length:1536}, (_, i) => 2304 + i);
+const rawBins = Array.from({length:1536}, (_, i) => i < 256 ? i : 2048 + i);
 const bins = rawBins.filter((_, i) => i % 3 === 0);
 const scienceBins = rawBins.filter((_, i) => i % 256 === 255 || i % 256 % 3 === 1);
 const base = 9007199254740999n;
@@ -20,7 +20,7 @@ const status = {
   state:'RECEIVING', running:true, valid_data:true, data_origin:'simulator',
   observation_id:id, node_id:'spark-sim', sample_rate_hz:320000000, center_hz:342000000,
   packets:'1217648123', receive_integrity:{kernel_drops:'0', user_ring_drops:'0', duplicates_or_late:'0'},
-  owned_blocks:[9,10,11,12,13,14], inputs
+  owned_blocks:[0,9,10,11,12,13], inputs
 };
 const catalog = {
   ...status, receiver_session_id:id, raw_bins:rawBins, boards:[{board_id:129},{board_id:130}]
@@ -89,6 +89,9 @@ async function rasterTest(forceCpu) {
     samples:[0.1,0.35,0.6,0.85].map(y => wf.sampleAt(0,y)), missing:wf.sampleAt(0.5,0.1),
     nullColor:rgb(100,20), dataColors:[20,60,100,140].map(y=>rgb(10,y))
   };
+  wf.reorderColumns([1,2,0]);
+  wf.draw();
+  result.reordered = [wf.sampleAt(0,0.1),wf.sampleAt(0.5,0.1),wf.sampleAt(0.9,0.85)];
   wf.dispose();
   return result;
 }
@@ -114,7 +117,8 @@ async function rasterTest(forceCpu) {
     }
     await page.route('**/api/monitor/v1/background?*', route => {
       const product = frame(new URL(route.request().url()).searchParams).science;
-      const cells = scienceBins.map((bin, k) => {
+      const cells = rawBins.map((bin, k) => {
+        k %= scienceBins.length;
         const raw = [product.traces[0].real[k],-product.traces[0].imag[k]];
         const residual = [2+Math.sin(k/30),Math.cos(k/17)];
         return { bin, raw, background: raw.map((v,i)=>v-residual[i]), corrected:residual };
@@ -136,6 +140,7 @@ async function rasterTest(forceCpu) {
       assert.equal(raster.latest,String(base+8000n));
       assert.deepEqual(raster.samples,[5,6,7,8]);
       assert.equal(raster.missing,null);
+      assert.deepEqual(raster.reordered,[null,5,8]);
       assert.equal(raster.rows,4);
       assert.equal(new Set(raster.dataColors.map(String)).size,4);
       assert.ok(raster.dataColors.every(c => String(c) !== String(raster.nullColor)));
@@ -183,6 +188,7 @@ async function rasterTest(forceCpu) {
     await page.screenshot({path:out+'/spectrum.png'});
     await page.click('[data-chart="comparison"]');
     await page.waitForFunction(()=>document.querySelector('#backgroundStatus').textContent.includes('demo-01'));
+    await page.selectOption('#comparisonSpan','64');
     await page.hover('#backgroundAmplitude');
     await page.waitForFunction(()=>document.querySelector('#plotTooltip').textContent.includes('扣除后'));
     await page.click('[data-trace="raw"]');
@@ -193,6 +199,18 @@ async function rasterTest(forceCpu) {
     await page.click('[data-chart="waterfall"]');
     const rows = id => page.locator(id).evaluate(el=>parseInt(el.textContent.match(/\d+/)?.[0] || '0'));
     await page.waitForFunction(()=>/抽样 [4-9] 行/.test(document.querySelector('#fallSpan').textContent));
+    // Wire order starts with bin 0, but the low-frequency half must be on
+    // the left in MHz and signed FFT views, including historical rows.
+    const left = async (selector, pattern) => {
+      await page.hover(selector,{position:{x:2,y:65}});
+      await page.waitForFunction(re=>new RegExp(re).test(document.querySelector('#plotTooltip').textContent),pattern.source);
+    };
+    await left('#amplitudeWaterfall',/20[234]\.\d+ MHz/);
+    await page.selectOption('#frequencyUnit','raw');
+    await left('#amplitudeWaterfall',/34[23]\.\d+ MHz/);
+    await page.selectOption('#frequencyUnit','fft');
+    await left('#amplitudeWaterfall',/20[234]\.\d+ MHz/);
+    await page.selectOption('#frequencyUnit','mhz');
     const n = await rows('#fallSpan');
     await page.click('#amplitudeWaterfall',{position:{x:200,y:70}});
     await page.waitForFunction(()=>document.querySelector('#phase').textContent !== '—');
@@ -227,6 +245,7 @@ async function rasterTest(forceCpu) {
     await page.click('[data-chart="fastWaterfall"]');
     await page.waitForFunction(()=>parseInt(document.querySelector('#fastFallSpan').textContent.split(' ')[1]) >= 15);
     await waitGrid('fast',4);
+    await left('#fastWaterfall',/20[234]\.\d+ MHz/);
     assert.deepEqual((await labels('fast')).map(x=>x.split('　')[0]),['输入 9 · 参考','输入 8','输入 10','输入 11']);
     await page.hover('#fastGrid section:nth-child(4) canvas:not([hidden])');
     await page.waitForFunction(()=>document.querySelector('#plotTooltip').textContent.includes('输入 11'));
