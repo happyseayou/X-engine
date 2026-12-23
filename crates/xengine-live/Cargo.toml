@@ -33,3 +33,6 @@ xengine-control = { path = "../xengine-control" }
 
 xengine-config = { path = "../xengine-config" }
 xengine-output = { path = "../xengine-output" }
+
+[build-dependencies]
+cc = "1"

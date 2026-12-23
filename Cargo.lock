@@ -2717,6 +2717,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "cc",
  "crossbeam-channel",
  "hdf5-metno",
  "hex",

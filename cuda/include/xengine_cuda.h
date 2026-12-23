@@ -39,7 +39,7 @@ int xengine_cuda_correlate_persistent(
 typedef struct {
     const uint8_t *base;
     // Logical spectrum indices and byte stride. Format 0/1/2 = IQ16/8/4.
-    uint64_t first, slots, slot_bytes, payload_offset, payload_format;
+    uint64_t first, slots, slot_bytes, payload_offset, payload_format, dma_cell_bytes;
 } xengine_spec_ring;
 typedef struct { uint32_t board, lane; } xengine_ring_input;
 // Rings and validity are in [owned frequency block, board] order. A batch

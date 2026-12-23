@@ -86,11 +86,37 @@ readbacks, not a claim that stopped threads are alive. Each recording stores a
 snapshot inside `science.compute.thread_affinity`. Worker startup failures stop
 and join the workers already created before returning a failed prepare receipt.
 
-The Spark managed preset assigns four RX workers to CPUs 5–8, preparation to 15
-and GPU dispatch to 16. With F1 and F130 interleaved in block order 8–15, CPUs
-5 and 6 receive blocks 8, 10, 12, 14 from F1 and F130 respectively. CPUs 7 and 8
-receive blocks 9, 11, 13, 15 in the same board order. Each worker opens one
-packet socket in this layout. Other contracts can change this mapping.
+### Spark receive backend
+
+The managed Spark preset selects `rx_backend: verbs_raw`. An omitted key selects
+`packet_mmap`. Both builds require libibverbs development files. Raw mode needs
+CAP_NET_RAW, sufficient locked memory, a single RDMA device per selected NIC,
+port 1, and a CUDA device supporting mapped host memory. Startup failures are
+reported to Hub without a backend change. Use a separate explicit managed
+configuration to select packet sockets.
+
+For F1 and F130 interleaved in block order 0–15, CPUs 5 and 6 handle even
+blocks on F1 and F130 respectively. CPUs 7 and 8 handle odd blocks in that
+order. CPU 15 prepares work and CPU 16 dispatches CUDA. Each RX worker
+uses one completion queue per ingress and a RAW_PACKET QP per route with
+8192 posted receives. Hardware matches IPv4 and UDP endpoints. Software
+checks the board, block and approved SPEC7 headers.
+
+Each route reserves `ring_slots` **physical packets**, plus 8192 posted
+buffers, 4096 reorder reserves and 64 spare cells. The 8960-byte cell places
+the first IQ byte at offset 768 for untagged Ethernet/IPv4/UDP. Each packet
+contains 1, 2 or 4 logical spectra. A GPU-visible index table maps published
+packet positions to cells. Reordering retains indices. The final logical
+spectrum must retire before the receiver can post that cell again.
+This path uses registered host memory shared by the NIC and GPU.
+
+Check `receive_startup[].rx_backend`, `compute.raw_iq_oracle` and `verbs`
+on the managed status API. The latter is keyed by board-block. Posted counts
+track software replenishment, including the minimum after polling, and
+cannot measure unseen completions. Compare physical port discard deltas,
+sequence gaps and rolling coverage alongside queue counters. Kernel packet
+socket counters apply only to `packet_mmap`. The following legacy packet
+socket sizing and fanout details describe that backend.
 
 The optional `service_cpus` list selects a shared pool for X HTTP, Tokio,
 display and diagnostics. X checks the launch mask before narrowing the main

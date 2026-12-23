@@ -86,6 +86,8 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
         "time_kind",
         "packets",
         "quarantined_packets",
+        "verbs",
+        "receive_startup",
         "late_packets",
         "latest_sample0",
         "center_hz",

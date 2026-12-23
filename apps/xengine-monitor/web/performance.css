@@ -121,3 +121,9 @@
   .perf-traces, .perf-caption { gap: 3px 10px; }
   .perf-heading .perf-extra { margin-left: 0; width:100%; }
 }
+#rawQueues { padding: 10px 16px; background: var(--panel); border: 1px solid #284057; border-radius: 6px; }
+#rawQueues summary { cursor:pointer; font-size:13px; }
+#rawTable { overflow:auto; max-height: 340px; }
+#rawTable table { width:100%; font-size:12px; font-variant-numeric:tabular-nums; }
+#rawTable td,#rawTable th { padding:4px 8px; text-align:right; }
+#rawTable th { position:sticky; top:0; background:#112030; }

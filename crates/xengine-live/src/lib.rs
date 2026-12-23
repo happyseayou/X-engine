@@ -70,6 +70,7 @@ pub struct Config {
     pub metrics: String,
     pub data_root: PathBuf,
     pub ring_slots: usize,
+    pub rx_backend: String,
     pub kernel_ring_mb_per_worker: usize,
     pub gpu_batch: usize,
     /// Optional CPU pool for managed HTTP, Tokio, diagnostics and display.
@@ -100,6 +101,7 @@ impl Default for Config {
             metrics: "127.0.0.1:9100".into(),
             data_root: "/var/lib/xengine".into(),
             ring_slots: 32768,
+            rx_backend: "packet_mmap".into(),
             kernel_ring_mb_per_worker: 1024,
             gpu_batch: 512,
             service_cpus: Vec::new(),

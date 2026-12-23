@@ -1417,6 +1417,7 @@ function health(value) {
   }
   if (tab === 'overview') {
     nodePerformance.observe(status?.observation_id);
+    renderRawQueues(status);
     if ($('nodeDetails').open || $('networkDetails').open || $('inputDetails').open) void readDetails();
   }
   if (tab === 'observation') dirty = true;
@@ -4177,3 +4178,21 @@ if ($('fringeCanvas')) {
 if (new URLSearchParams(location.search).get('view') === 'overview') switchTab('overview');
 connect();
 requestAnimationFrame(animate);
+
+function renderRawQueues(s) {
+  const box=$('rawQueues');
+  if (!box) return;
+  box.hidden=!s?.receive_startup?.some(r=>r.rx_backend==='verbs_raw');
+  if(box.hidden) return;
+  const entries=Object.entries(s.verbs || {}).sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true}));
+  $('rawTitle').textContent='Verbs Raw Packet · '+entries.length+' 个接收队列 · '+entries.reduce((sum,[,r])=>sum+r.pps,0).toLocaleString()+' 包/秒 · '+(s.error || '展开查看各板频块');
+  if (!box.open) return;
+  const table=document.createElement('table');
+  const row=(cells,tag='td')=>{
+    const tr=table.insertRow();
+    for(const v of cells){const cell=document.createElement(tag);cell.textContent=String(v);tr.appendChild(cell);}
+  };
+  row(['板号 / 频块','包/秒','累计收包','已投递','最低余量','空闲缓冲','等待计算'],'th');
+  for (const [key,r] of entries) row([key.replace('-',' / '),r.pps,r.packets,r.posted,r.low,r.free,r.queued]);
+  $('rawTable').replaceChildren(table);
+}

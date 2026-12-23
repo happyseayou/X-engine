@@ -1,4 +1,4 @@
-//! Bounded single-producer/single-consumer rings. Kernel transport remains
+//! Bounded single-producer/single-consumer rings. The default transport uses
 //! TPACKET_V3; no XDP program or second receiver is installed.
 use anyhow::{bail, Context, Result};
 mod residency;
@@ -21,7 +21,24 @@ impl std::ops::Deref for Cursor {
     fn deref(&self)->&AtomicU64 {&self.0}
 }
 
+// The first bytes of the CUDA mapping are a logical-packet -> DMA cell
+// table. The NIC can only receive into the following packet pool.
+pub(crate) const CELL:usize=8960;
+pub(crate) struct Pool {
+    pub base:usize,pub packets:usize,pub offset:usize,
+    pub free:crossbeam_channel::Receiver<u32>,
+    recycle:crossbeam_channel::Sender<u32>,
+}
+impl Pool {
+    fn id(&self,p:&[u8])->Result<u32>{
+        let d=(p.as_ptr() as usize).wrapping_sub(self.base);
+        if d/CELL>=self.packets || d%CELL!=768 || p.len()!=8192 {bail!("unexpected DMA payload layout");}
+        Ok((d/CELL) as u32)
+    }
+    fn release(&self,id:u32){self.recycle.try_send(id).expect("duplicate DMA release");}
+}
 pub struct Ring {
+    pub(crate) pool: Option<Pool>,
     base: NonNull<u8>,
     headers: NonNull<Header>,
     slots: usize, // logical spectra, including all subslots
@@ -50,6 +67,9 @@ impl Ring {
         Self::native(slots,0)
     }
     pub(crate) fn native(slots:usize,format:u16)->Result<Self> {
+        Self::allocate(slots,format,false)
+    }
+    pub(crate) fn allocate(slots:usize,format:u16,dma:bool)->Result<Self>{
         if slots == 0 || format>2 { bail!("invalid SPEC ring geometry"); }
         let bytes = slots
             .checked_mul(PAYLOAD_BYTES)
@@ -73,12 +93,21 @@ impl Ring {
             if p==libc::MAP_FAILED {return Err(std::io::Error::last_os_error().into());}
             Ok(NonNull::new(p.cast()).unwrap())
         };
+        let table=(slots >> format)*4;
+        let cells=(slots >> format)+8192+4096+64;
+        let bytes=if dma {table+cells*CELL} else {bytes};
         let base=allocate(bytes)?;
         let headers=match allocate(header_bytes) {
             Ok(p)=>p.cast(),
             Err(e)=>{unsafe {libc::munmap(base.as_ptr().cast(),bytes);};return Err(e);}
         };
         Ok(Self {
+            pool:dma.then(||{
+                let (recycle,free)=crossbeam_channel::bounded(cells);
+                for id in 0..cells as u32 {recycle.try_send(id).unwrap();}
+                Pool{base:base.as_ptr() as usize+table,packets:cells,
+                    offset:768-42-128*(1+(1<<format)),free,recycle}
+            }),
             base,
             headers,
             slots,
@@ -124,6 +153,7 @@ impl Ring {
             first: first % self.slots as u64,
             slots: self.slots as u64,
             slot_bytes: self.spectrum_bytes as u64,
+            dma_cell_bytes: self.pool.as_ref().map_or(0, |_|CELL as u64),
             payload_format: u64::from(self.format),
             payload_offset: 0,
         }
@@ -161,8 +191,12 @@ impl Ring {
             bail!("unaligned packet group");
         }
         unsafe {
+            if let Some(pool)=&self.pool {
+                self.base.as_ptr().cast::<u32>().add(first>>self.format).write(pool.id(payload)?);
+            } else {
             std::ptr::copy_nonoverlapping(payload.as_ptr(),
                 self.base.as_ptr().add(first * self.spectrum_bytes), payload.len());
+            }
         }
         for (i, &h) in headers.iter().enumerate() {
             unsafe { std::ptr::write(self.headers.as_ptr().add(first+i), h); }
@@ -209,19 +243,30 @@ impl Ring {
         let h=self.header_at(index).expect("published spectrum");
         unsafe {
             let src=std::slice::from_raw_parts(
-                self.base.as_ptr().add((index as usize%self.slots)*self.spectrum_bytes),
+                if let Some(pool)=&self.pool {
+                    let id=self.cell(index);
+                    (pool.base+id as usize*CELL+768+(index as usize% (1<<self.format))*self.spectrum_bytes) as *const u8
+                } else {self.base.as_ptr().add((index as usize%self.slots)*self.spectrum_bytes)},
                 self.spectrum_bytes);
             let dst=std::slice::from_raw_parts_mut(to.as_mut_ptr().cast::<u8>(),PAYLOAD_BYTES);
             h.expand_iq(src,dst).expect("validated spectrum");
         }
     }
+    fn cell(&self,index:u64)->u32{
+        unsafe{self.base.as_ptr().cast::<u32>().add((index as usize%self.slots)>>self.format).read()}
+    }
     pub fn advance(&self, n: usize) {
-        self.consumer.fetch_add(n as u64, Ordering::Release);
+        self.release_through(self.consumer.load(Ordering::Relaxed)+n as u64).unwrap();
     }
     pub fn release_through(&self,index:u64) -> Result<()> {
         let current=self.consumer.load(Ordering::Relaxed);
         if index<current || index>self.producer.load(Ordering::Acquire) {
             bail!("GPU ring release is nonmonotonic or beyond published input");
+        }
+        if let Some(pool)=&self.pool {
+            for packet in (current>>self.format)..(index>>self.format){
+                pool.release(self.cell(packet<<self.format));
+            }
         }
         self.consumer.store(index,Ordering::Release);
         Ok(())
@@ -247,10 +292,23 @@ pub struct SequenceGap {
     pub correction_id: u64,
     pub model_tag: u64,
 }
+enum Pending { Owned(Vec<u8>), Cell(u32) }
+impl Pending {
+    fn bytes<'a>(&'a self,ring:&'a Ring)->&'a [u8]{
+        match self {
+            Self::Owned(v)=>v,
+            Self::Cell(id)=>{
+                let pool=ring.pool.as_ref().unwrap();
+                assert!((*id as usize)<pool.packets);
+                unsafe{std::slice::from_raw_parts((pool.base+*id as usize*CELL+768) as *const u8,8192)}
+            }
+        }
+    }
+}
 pub struct Reorder {
     next: Option<(u64, u64, u32)>,
     group_size: u64,
-    pending: BTreeMap<u64, (Vec<Header>, Vec<u8>)>,
+    pending: BTreeMap<u64, (Vec<Header>, Pending)>,
     since: Instant,
     pub gaps: u64,
     gap_first: Option<SequenceGap>,
@@ -308,6 +366,7 @@ impl Reorder {
         let step = stride * self.group_size;
         if let Some((sample, frame, seq)) = self.next {
             if h.sample0 < sample {
+                if let Some(pool)=&ring.pool {pool.release(pool.id(payload)?);}
                 self.duplicates += 1;
                 return Ok(());
             }
@@ -322,10 +381,11 @@ impl Reorder {
                     bail!("reordered frame/sequence identity mismatch");
                 }
                 if let Some((old_header, old_payload)) = self.pending.get(&h.sample0) {
-                    if old_header != headers || old_payload.as_slice() != payload {
+                    if old_header != headers || old_payload.bytes(ring) != payload {
                         bail!("conflicting duplicate SPEC packet");
                     }
-                    self.duplicates += 1;
+                    if let Some(pool)=&ring.pool {pool.release(pool.id(payload)?);}
+                self.duplicates += 1;
                     return Ok(());
                 }
                 if payload.len() != h.payload_bytes as usize {
@@ -335,7 +395,7 @@ impl Reorder {
                     self.since = Instant::now();
                 }
                 self.pending
-                    .insert(h.sample0, (headers.to_vec(), payload.to_vec()));
+                    .insert(h.sample0, (headers.to_vec(), match &ring.pool {Some(pool)=>Pending::Cell(pool.id(payload)?),None=>Pending::Owned(payload.to_vec())}));
                 return self.expire(ring, stride);
             }
             if h.frame_id != frame || h.seq_no != seq {
@@ -347,7 +407,7 @@ impl Reorder {
             let Some((h, p)) = self.pending.remove(&next) else {
                 break;
             };
-            self.publish(&h, &p, ring, stride)?;
+            self.publish(&h, p.bytes(ring), ring, stride)?;
         }
         Ok(())
     }
@@ -373,6 +433,7 @@ impl Reorder {
             if !self.drop_on_full {
                 bail!("bounded SPEC ring full");
             }
+            if let Some(pool)=&ring.pool {pool.release(pool.id(p)?);}
             self.overflow_drops += 1;
         }
         self.next = Some((next, h.frame_id.wrapping_add(16), h.seq_no.wrapping_add(16)));
@@ -426,13 +487,13 @@ impl Reorder {
                 }
                 self.gap_last = Some(gap);
             }
-            self.publish(&group, &p, ring, stride)?;
+            self.publish(&group, p.bytes(ring), ring, stride)?;
             self.since = Instant::now();
             while let Some((n, _, _)) = self.next {
                 let Some((h, p)) = self.pending.remove(&n) else {
                     break;
                 };
-                self.publish(&h, &p, ring, stride)?;
+                self.publish(&h, p.bytes(ring), ring, stride)?;
             }
         }
         Ok(())
@@ -723,4 +784,61 @@ mod tests {
         assert_eq!(r.len(), 1);
     }
 
+}
+
+#[cfg(test)]
+mod dma_tests {
+    use super::*;
+    fn exercise(format:u16,gpu:bool) {
+        let r=Ring::allocate(4,format,true).unwrap();
+        let pool=r.pool.as_ref().unwrap();
+        let n=1usize<<format;
+        let mut q=Reorder::with_overflow_dropping(true);
+        for i in [0,2,2,1,3] {
+            let id=pool.free.try_recv().unwrap();
+            let payload=unsafe{std::slice::from_raw_parts_mut((pool.base+id as usize*CELL+768) as *mut u8,8192)};
+            let mut headers=vec![];
+            for j in 0..n {
+                let mut h=Header::new_with_sample_rate(1,0,i,320_000_000).unwrap();
+                h.version=7;
+                h.payload_format=format;
+                if format!=0 {h.scale_mode=0x101;h.product_id+=format;}
+                h.time_count=n as u16;
+                h.time_index=j as u16;
+                h.sample0=(i*n as u64+j as u64)*4096;
+                h.frame_id=i*16;
+                h.seq_no=i as u32*16;
+                headers.push(h);
+                payload[j*r.spectrum_bytes..(j+1)*r.spectrum_bytes].fill((i+1+j as u64) as u8);
+            }
+            q.push_group(&headers,payload,&r,4096).unwrap();
+        }
+        assert_eq!(q.duplicates,1);
+        assert_eq!(pool.free.len(),pool.packets-4);
+        let mut expected=0;
+        for i in 0..4*n {
+            let mut iq=[0i16;4096];
+            r.copy(i,&mut iq);
+            let a=(1+i/n+i%n) as i16;
+            assert_eq!(iq[0],if format==0{a*257}else{a});
+            expected+=i64::from(iq[0]).pow(2)+i64::from(iq[1]).pow(2);
+        }
+        if gpu {
+            let mut g=xengine_gpu::GpuCorrelator::new(16,256,1).unwrap();
+            let m=r.map_gpu().unwrap();
+            let input=xengine_gpu::RingInput{board:0,lane:0};
+            let (s,c)=unsafe{g.correlate_node_rings(&[r.gpu_view(&m)],&[1],1,&[input],4*n,xengine_gpu::RingMemory::Mapped)}.unwrap();
+            assert!(s.chunks_exact(2).all(|v|v==[expected,0]));
+            assert!(c.iter().all(|&v|v==4*n as u64));
+        }
+        r.advance(n-1);
+        assert_eq!(pool.free.len(),pool.packets-4);
+        r.release_through((4*n) as u64).unwrap();
+        assert_eq!(pool.free.len(),pool.packets);
+    }
+    #[test]
+    fn dma_reorder_and_partial_release(){for f in 0..3{exercise(f,false)}}
+    #[test]
+    #[ignore="requires CUDA mapped host memory"]
+    fn dma_cuda_oracle(){for f in 0..3{exercise(f,true)}}
 }

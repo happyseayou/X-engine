@@ -431,13 +431,17 @@ pub(super) type Rings = Arc<Vec<RouteRing>>;
 
 #[cfg(test)]
 pub(super) fn allocate(c: &Contract, slots: usize) -> Result<Rings> {
-    allocate_routes(c,slots, |_| Ok(0))
+    allocate_routes(c,slots,false, |_| Ok(0))
 }
+#[cfg(test)]
 pub(super) fn allocate_native(c:&Contract,slots:usize,approvals:&[Approval])->Result<Rings>{
-    allocate_routes(c,slots,|id| approvals.iter().find(|a|a.board_id==id)
+    allocate_rx(c,slots,approvals,false)
+}
+pub(super) fn allocate_rx(c:&Contract,slots:usize,approvals:&[Approval],dma:bool)->Result<Rings>{
+    allocate_routes(c,slots,dma,|id| approvals.iter().find(|a|a.board_id==id)
         .map(|a|a.payload_format).context("missing approved Ring format"))
 }
-fn allocate_routes(c:&Contract,slots:usize,format:impl Fn(u16)->Result<u16>)->Result<Rings>{
+fn allocate_routes(c:&Contract,slots:usize,dma:bool,format:impl Fn(u16)->Result<u16>)->Result<Rings>{
     ensure!(
         slots >= REORDER as usize + 512,
         "ring must cover reorder horizon plus one GPU batch"
@@ -456,7 +460,7 @@ fn allocate_routes(c:&Contract,slots:usize,format:impl Fn(u16)->Result<u16>)->Re
                 .clone();
             rings.push(RouteRing {
                 route,
-                ring: Arc::new(Ring::native(slots,format(b.board_id)?)?),
+                ring: Arc::new(Ring::allocate(slots,format(b.board_id)?,dma)?),
                 delta: i128::from(decimal(&b.common_anchor_sample0)?)
                     - i128::from(decimal(&b.local_anchor_sample0)?),
             });

@@ -234,6 +234,7 @@ pub struct SpecRingView {
     pub slot_bytes: u64,
     pub payload_offset: u64,
     pub payload_format: u64,
+    pub dma_cell_bytes: u64,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

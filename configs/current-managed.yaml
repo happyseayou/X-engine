@@ -9,11 +9,12 @@ grpc: 127.0.0.1:50051
 telemetry: 127.0.0.1:50052
 metrics: 127.0.0.1:9100
 data_root: /var/lib/xengine
+rx_backend: verbs_raw
 ring_slots: 131072
 kernel_ring_mb_per_worker: 512
 gpu_batch: 4096
 # Spark CPU placement. Independent bgcal and mswriter use CPU 17 and 9 via Hub.
-# CPUs 18 and 19 are unassigned. The OS can still schedule unrelated work there.
+# mswriter uses CPUs 18 and 19 for transport and MS.
 service_cpus: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]
 rx_cpus: [5, 6, 7, 8]
 rx_workers_per_cpu: 1

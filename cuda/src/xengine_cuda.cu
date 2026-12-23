@@ -174,7 +174,15 @@ __global__ void cmac_packed_32_tiled_kernel(const int16_t *iq, const uint8_t *va
 // Expand only the requested complex sample, in registers. No scale restoration.
 __device__ __forceinline__ void load_iq(const xengine_spec_ring &r, uint64_t slot,
     uint32_t index, int16_t &re, int16_t &im) {
-    const uint8_t *p=r.base+slot*r.slot_bytes+r.payload_offset;
+    const uint8_t *p;
+    if (r.dma_cell_bytes) {
+        // Registered SPEC7 pool. Logical indices remain stable across
+        // reordering, split integrations and physical cell reuse.
+        const auto packets=r.slots>>r.payload_format;
+        const auto id=reinterpret_cast<const uint32_t*>(r.base)[slot>>r.payload_format];
+        const auto sub=slot&((1u<<r.payload_format)-1);
+        p=r.base+packets*4+uint64_t(id)*r.dma_cell_bytes+768+sub*(8192u>>r.payload_format);
+    } else p=r.base+slot*r.slot_bytes+r.payload_offset;
     if(r.payload_format==0){
         const auto *v=reinterpret_cast<const int16_t *>(p);
         re=v[2*index];im=v[2*index+1];
@@ -496,7 +504,7 @@ extern "C" int xengine_cuda_host_map(void *pointer,size_t bytes,void **device,ch
     return 0;
 }
 static bool valid_ring(const xengine_spec_ring &r, uint32_t spectra) {
-    return r.base && r.slots>=spectra && r.first<r.slots && r.payload_format<=2 &&
+    return (!r.dma_cell_bytes || (r.dma_cell_bytes==8960 && r.slots%(1u<<(r.payload_format&3))==0)) && r.base && r.slots>=spectra && r.first<r.slots && r.payload_format<=2 &&
         r.payload_offset<=r.slot_bytes &&
         (8192u>>r.payload_format)<=r.slot_bytes-r.payload_offset;
 }
@@ -515,7 +523,7 @@ static int correlate_node_impl(void *opaque,
     const uint32_t routes=ctx->channels/256*boards;
     for(uint32_t i=0;i<ctx->inputs;i++)if(inputs[i].board>=boards||inputs[i].lane>=8)return -1;
     for(uint32_t r=0;r<routes;r++){
-        if(valid[r]>1 || rings[r].payload_format>2 || (valid[r] && !valid_ring(rings[r],spectra)))return -1;
+        if((staged && rings[r].dma_cell_bytes) || valid[r]>1 || rings[r].payload_format>2 || (valid[r] && !valid_ring(rings[r],spectra)))return -1;
     }
     if(frame_slots)for(uint32_t t=0;t<spectra;t++)for(uint32_t r=0;r<routes;r++){
         const auto slot=frame_slots[t*routes+r];
@@ -551,7 +559,7 @@ static int correlate_node_impl(void *opaque,
             const size_t width=8192u>>r.payload_format, pitch=width+128;
             auto *dst=ctx->node_staging+start;
             start+=size_t(ctx->max_spectra)*pitch;
-            staged_rings[i]={dst,0,ctx->max_spectra,pitch,0,r.payload_format};
+            staged_rings[i]={dst,0,ctx->max_spectra,pitch,0,r.payload_format,0};
             if(!valid[i])continue;
             const uint64_t first=r.first%r.slots;
             uint32_t copied=spectra;
