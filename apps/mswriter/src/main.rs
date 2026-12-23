@@ -29,9 +29,13 @@ use xengine_output::visibility::{digest, udp, uuid_bytes, Manifest, MAX_METADATA
 
 #[derive(Clone, Parser)]
 struct Args {
-    /// Pin the whole writer, including UDP, storage and any MS subprocess.
+    /// Default CPU for storage and any workers without an explicit override.
     #[arg(long, env = "MSWRITER_CPU")]
     cpu: Option<usize>,
+    #[arg(long, env = "MSWRITER_RX_CPU")]
+    rx_cpu: Option<usize>,
+    #[arg(long, env = "MSWRITER_MS_CPU")]
+    ms_cpu: Option<usize>,
     #[arg(long, default_value = "127.0.0.1:50073")]
     control_listen: SocketAddr,
     /// Optional status-only HTTP listener on the control network.
@@ -138,13 +142,13 @@ impl Session {
         let mut result = terminal.unwrap_or_else(|| match &self.progress {
             Some(progress) => {
                 let p = progress.lock();
-                json!({"state":p.state,"rows_received":p.received.to_string(),"rows_written":p.written.to_string(),
+                json!({"state":p.state,"transport":p.transport,"rows_received":p.received.to_string(),"rows_written":p.written.to_string(),
                     "terminal_received":p.terminal_received,"requested_cutoff_sample0":p.cutoff.map(|s|s.to_string()),
                     "storage_active":true,"error":p.failure})
             }
             None if self.opening => json!({"state":"OPENING","storage_active":true}),
             None if self.socket.is_some() => json!({"state":"PREPARED"}),
-            None => json!({"state":"RECONCILE_REQUIRED","error":"writer restarted with an unconfirmed recording; reconcile and explicitly stop"}),
+            None => json!({"state":"RECONCILE_REQUIRED","error":"writer session has no socket or terminal outcome"}),
         });
         let m = &self.saved.manifest;
         result["schema"] = json!("mswriter.status.v1");
@@ -166,21 +170,6 @@ impl Session {
         result
     }
 }
-
-#[derive(Debug)]
-struct UnconfirmedCheckpoint(anyhow::Error);
-
-impl std::fmt::Display for UnconfirmedCheckpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "writer ownership checkpoint is unconfirmed: {:#}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for UnconfirmedCheckpoint {}
 
 struct App {
     args: Args,
@@ -221,30 +210,14 @@ fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 impl App {
-    fn open(args: Args) -> Result<Self> {
-        let session = read_json::<Saved>(&args.root.join("recording.json"))?
-            .map(|saved| {
-                saved.manifest.validate()?;
-                ensure!(
-                    saved.manifest.sha256()? == saved.manifest_sha256,
-                    "saved manifest checksum differs"
-                );
-                let terminal = read_json(&outcome_path(&args, &saved))?;
-                Ok::<_, anyhow::Error>(Session {
-                    worker: None,
-                    saved,
-                    socket: None,
-                    progress: None,
-                    terminal,
-                    opening: false,
-                })
-            })
-            .transpose()?;
-        Ok(Self {
+    fn new(args: Args) -> Self {
+        // Only a live prepare may acquire a stream. Receipts and completed
+        // products are evidence, never a source of process state.
+        Self {
             args,
-            session: Mutex::new(session),
+            session: Mutex::new(None),
             requests: Mutex::new(()),
-        })
+        }
     }
 
     fn operation_path(&self, id: &str) -> Result<PathBuf> {
@@ -281,9 +254,6 @@ impl App {
         let result = self.action(action, &body);
         let (state, result) = match result {
             Ok(v) => ("DONE", v),
-            Err(e) if e.is::<UnconfirmedCheckpoint>() => {
-                ("UNKNOWN", json!({"error":format!("{e:#}")}))
-            }
             Err(e) => ("FAILED", json!({"error":format!("{e:#}")})),
         };
         let receipt = json!({"operation_id":id,"request_sha256":request_sha256,"state":state,"action":action,"result":result});
@@ -300,6 +270,7 @@ impl App {
                     .context("format must be ms, hdf5 or both")?,
             };
             saved.manifest.validate()?;
+            ensure!(saved.manifest.recording(),"mswriter requires selective retransmission");
             ensure!(
                 saved.manifest.sha256()? == saved.manifest_sha256
                     && saved.manifest.matches_control(body),
@@ -320,22 +291,20 @@ impl App {
             Capture::validate_paths(&self.args, &saved)?;
             xengine_output::quality::Quality::minimum(&saved.manifest.contract)?;
             let worker = if saved.format.ms() || ms::Ms::unavailable(&saved.manifest).is_none() {
-                Some(ms::Ms::prepare(&self.args.python, self.args.io_timeout(), &saved.manifest, saved.format.ms())
+                Some(ms::Ms::prepare(&self.args.python, self.args.io_timeout(), &saved.manifest, saved.format.ms(), self.args.ms_cpu)
                     .context("UVW metadata or Python preflight")?)
             } else { None };
             let socket = udp::bind(self.args.data_bind)?;
-            let checkpoint = atomic_json(&self.args.root.join("recording.json"), &saved);
             let session = Session {
                 worker,
                 saved,
-                socket: checkpoint.is_ok().then_some(socket),
+                socket: Some(socket),
                 progress: None,
                 terminal: None,
                 opening: false,
             };
             let status = session.status();
             *self.session.lock() = Some(session);
-            checkpoint.map_err(UnconfirmedCheckpoint)?;
             return Ok(status);
         }
         let mut guard = self.session.lock();
@@ -466,7 +435,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
-        json!({"schema":"mswriter.capabilities.v1","managed_api":"/api/mswriter/v1","visibility_input":SCHEMA,
+        json!({"schema":"mswriter.capabilities.v1","managed_api":"/api/mswriter/v1","visibility_input":"xengine.visibility.v1","wire_schema":SCHEMA,"delivery":"selective_retransmit",
         "formats":["ms","hdf5","both"],"custom_file_name":true,"writers_per_instance":1,"data_bind":app.args.data_bind}),
     )
 }
@@ -546,7 +515,7 @@ async fn serve(args: Args) -> Result<()> {
         "another mswriter instance owns this root"
     );
     let control = tokio::net::TcpListener::bind(args.control_listen).await?;
-    let app = Arc::new(App::open(args.clone())?);
+    let app = Arc::new(App::new(args.clone()));
     if let Some(addr) = args.status_listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let monitor = Router::new()

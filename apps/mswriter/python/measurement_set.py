@@ -326,7 +326,7 @@ class MeasurementSet:
               ("XENGINE_DUMP_INDEX", "XENGINE_START_SAMPLE0", "XENGINE_END_SAMPLE0"))
         ]))
         self.ms.putcolkeyword("UVW", "MEASINFO", {"type": "uvw", "Ref": "ICRS"})
-        self.ms.putcolkeyword("FLAG_CATEGORY", "CATEGORY", ["XENGINE_INPUT_QUALITY", "FIXED_SPUR"])
+        self.ms.putcolkeyword("FLAG_CATEGORY", "CATEGORY", ["XENGINE_INPUT_QUALITY", "FIXED_SPUR", "TRANSPORT_MISSING"])
         self.ms.putkeyword("XENGINE_MANIFEST", json.dumps(manifest, separators=(",", ":")))
         self.ms.putkeyword("XENGINE_UVW_MODEL", UVW_MODEL)
         self.ms.putkeyword("XENGINE_UVW_INFO", json.dumps(self.geometry.info))
@@ -420,7 +420,7 @@ class MeasurementSet:
         self.fields[key] = index
         return index
 
-    def row(self, payload, rejected=None):
+    def row(self, payload, rejected=None, export=False):
         g = self.geometry
         first, last, dump, metadata_size = struct.unpack_from("<QQQI", payload)
         cells = 256 * len(g.blocks) * g.npair
@@ -431,6 +431,9 @@ class MeasurementSet:
         require(len(metadata) == metadata_size, "invalid MS row provenance size")
         detail = json.loads(metadata)
         phase, centers, exposures, uvw, predicted = g.project(first, last, detail)
+        if export:
+            # HDF5 can commit in parallel with the MS column writes.
+            reply(ok=True, binary=uvw.astype("<f8", copy=False).tobytes(), predicted=predicted)
         self.prediction_used |= predicted
         span = last - first
         field = self.field(phase, first, span / 2)
@@ -464,7 +467,8 @@ class MeasurementSet:
                     i, j = item["pair"]
                     hit = ((g.input1 == i) & (g.input2 == j)) | ((g.input1 == j) & (g.input2 == i))
                 spur[:, chan, :] |= hit & g.available
-            categories = np.stack((bad, spur), axis=1)
+            transport = np.full_like(bad, detail.get("schema") == "xengine.transport-missing.v1")
+            categories = np.stack((bad & ~transport, spur, transport), axis=1)
             bad = bad | spur
             weights = np.where(bad, 0, count).astype(np.float32)
             weight = weights.mean(axis=1)
@@ -539,15 +543,16 @@ def main():
                 case "open":
                     writer = MeasurementSet(command["path"], command["manifest"], geometry)
                 case "geometry":
+                    if command.get("cpu") is not None:
+                        os.sched_setaffinity(0, {command["cpu"]})
                     geometry = Geometry(command["contract"], command["write_ms"])
                     result["info"] = geometry.info
                 case "project":
                     _, _, _, uvw, predicted = geometry.project(command["first"], command["last"], json.loads(payload))
                     result.update(binary=uvw.astype("<f8", copy=False).tobytes(), predicted=predicted)
                 case "row":
-                    uvw, predicted = writer.row(payload, command["rejected"])
-                    if command["export"]:
-                        result.update(binary=uvw.astype("<f8", copy=False).tobytes(), predicted=predicted)
+                    writer.row(payload, command["rejected"], command["export"])
+                    result["committed"] = True
                 case "event":
                     writer.event(payload)
                 case "seal":

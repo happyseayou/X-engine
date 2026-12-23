@@ -66,10 +66,11 @@ impl Ms {
         timeout: Duration,
         manifest: &Manifest,
         write_ms: bool,
+        cpu: Option<usize>,
     ) -> Result<Self> {
         let mut ms = Self::spawn(python, timeout)?;
         ms.info = ms.call(
-            json!({"command":"geometry","contract":manifest.contract,"write_ms":write_ms}),
+            json!({"command":"geometry","cpu":cpu,"contract":manifest.contract,"write_ms":write_ms}),
             &[],
         )?["info"]
             .take();
@@ -147,6 +148,15 @@ impl Ms {
         self.channel
             .write_all(data)
             .context("send MS worker data")?;
+        self.response()
+    }
+
+    pub fn finish_row(&mut self) -> Result<()> {
+        ensure!(self.response()?["committed"] == true, "missing MS row commit");
+        Ok(())
+    }
+
+    fn response(&mut self) -> Result<Value> {
         let mut length = [0; 4];
         self.channel
             .read_exact(&mut length)

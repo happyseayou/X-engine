@@ -1,6 +1,7 @@
 {
   "schema": "xengine.visibility.v1",
-  "revision": 1,
+  "revision": 2,
+  "wire_schema": "xengine.visibility.v2",
   "processors": {
     "xengine": {
       "control_default": "127.0.0.1:50053",
@@ -32,13 +33,13 @@
     "consumer_session_alias": "consumer_session_id is accepted in place of recording_id for independent consumers; if both are present they must match; binary v1 payload is unchanged"
   },
   "transport": {
-    "magic_ascii": "XV01",
+    "magic_ascii": "XV02",
     "byte_order": "little",
     "default_fragment_bytes": 8192,
     "fragment_bytes_range": [512, 8192],
     "max_message_bytes": 134217728,
     "max_metadata_bytes": 8388608,
-    "reorder_messages": 16,
+    "reorder_messages": 4096,
     "reassembly_bytes": 268435456,
     "max_outlets_per_x": 4,
     "header_bytes": 104,
@@ -60,7 +61,11 @@
     "row_body": ["start_sample0:u64", "end_sample0:u64", "x_dump_index:u64", "provenance_size:u32", "sum:i64[C,B,2]", "count:u64[C,B]", "flags:u32[C,B]", "provenance:json_utf8"],
     "end_body": ["next_sample0:decimal_string", "rows:decimal_string", "reason:completed|stopped|receiver_stopped|receiver_fault"],
     "heartbeat": "500 ms when idle; zero body, zero index, zero message digest; sequence is the sender frontier",
-    "loss_policy": "bounded reorder; incomplete or conflicting recording stays partial; X and healthy outlets continue",
-    "retransmission": false
+    "gap_kind": 5,
+    "remote_default_fragment_bytes": 1200,
+    "reverse": "XR02 on same endpoints, kind 0 cumulative ACK or 1 NACK at next sequence, followed by LE u32 missing indices or empty for entire message, SHA256 over bytes 0..72 plus payload",
+    "bgcal": "best_effort, 250 ms reorder, descriptor only on missing row, fail overlapping A/B/C, skip preview",
+    "mswriter": "selective_retransmit, 20 ms initial retry, 10 s cache, expired rows use X descriptor and flag bit 30",
+    "retransmission": true
   }
 }

@@ -126,6 +126,7 @@ pub struct Quality {
     invalid: u64,
     rejected: u64,
     affected_rows: u64,
+    transport_missing:u64,
     unknown: bool,
 }
 impl Quality {
@@ -142,6 +143,7 @@ impl Quality {
             invalid: 0,
             rejected: 0,
             affected_rows: 0,
+            transport_missing:0,
             unknown: false,
         };
         q.load(&c.science["metadata"]["receiver_models"]);
@@ -240,6 +242,12 @@ impl Quality {
             });
         }
         let mut reject = BTreeMap::new();
+        if r.provenance["schema"]=="xengine.transport-missing.v1" {
+            self.transport_missing+=1;
+            self.affected_rows+=1;
+            self.expected+=((r.end-r.start)/c.spectrum_stride())*(r.count.len()/256) as u64;
+            return Ok(reject)
+        }
         let Some(n) = r.provenance["expected_spectra"].as_u64().filter(|n| {
             *n > 0 && *n <= u32::MAX as u64 && r.provenance["schema"] == "xengine.valid-runs.v1"
         }) else {
@@ -314,7 +322,7 @@ impl Quality {
         Ok(reject)
     }
     pub fn grade(&self) -> &'static str {
-        if self.unknown || self.invalid > 0 {
+        if self.transport_missing>0 || self.unknown || self.invalid > 0 {
             "FAIL"
         } else if self.rejected > 0 {
             "DEGRADED"
@@ -334,11 +342,13 @@ impl Quality {
         }
     }
     pub fn report(&self) -> Value {
-        json!({
+        let mut report=json!({
         "schema":"xengine.acquisition-quality.v1","grade":self.grade(),"min_valid_percent":self.minimum,
         "unit":"block_baseline_spectrum","expected":self.expected.to_string(),"valid":self.valid.to_string(),
         "valid_fraction":(self.expected>0).then(||self.valid as f64/self.expected as f64),
         "expected_guard_loss":self.guard.to_string(),"missing":self.missing.to_string(),"unexpected_invalid":self.invalid.to_string(),
-        "affected_rows":self.affected_rows,"rejected_block_pairs":self.rejected,"unclassified_flags":self.unknown})
+        "affected_rows":self.affected_rows,"rejected_block_pairs":self.rejected,"unclassified_flags":self.unknown});
+        if self.transport_missing>0{report["transport_missing_rows"]=json!(self.transport_missing.to_string());}
+        report
     }
 }

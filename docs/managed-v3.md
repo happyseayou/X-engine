@@ -99,7 +99,7 @@ inherited mask. On Spark the pool uses CPUs 0–4 and 10–14. The monitor and
 Processor Agent have their own systemd affinity settings for the same pool.
 Hub sets bgcal's CPU to 17. The Agent drop-in
 [`spark-processor-affinity.conf`](../deploy/spark-processor-affinity.conf)
-sets [mswriter](mswriter.md) to CPU 9, matching the preset's `writer_cpu`.
+sets [mswriter](mswriter.md) storage to CPU 9, UDP to CPU 18 and MS to CPU 19.
 CPUs 18 and 19 remain available to the OS. Check the node overview for measured
 thread masks, including idle processors. A fixed mask alone provides no evidence
 of active background correction or recording.

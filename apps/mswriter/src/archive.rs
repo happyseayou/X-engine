@@ -30,6 +30,7 @@ pub struct Capture {
 
 pub struct Progress {
     pub state: &'static str,
+    pub transport:Value,
     pub received: u64,
     pub written: u64,
     pub cutoff: Option<u64>,
@@ -44,6 +45,7 @@ impl Progress {
     fn new() -> Self {
         Self {
             state: "RECORDING",
+            transport:Value::Null,
             received: 0,
             written: 0,
             cutoff: None,
@@ -142,18 +144,28 @@ impl Capture {
         let (tx, rx) = bounded((128 * 1024 * 1024 / self.saved.manifest.row_bytes()).clamp(1, 16));
         let progress = Arc::new(Mutex::new(Progress::new()));
         let shared = progress.clone();
+        let rx_cpu = self.args.rx_cpu;
         let startup = Duration::from_millis(self.args.start_timeout_ms);
         let idle = Duration::from_millis(self.args.idle_timeout_ms);
         thread::Builder::new().name("mswriter-storage".into()).spawn(move || {
             thread::scope(|scope| {
                 let status = shared.clone();
                 let receiver = scope.spawn(move || {
+                    let mut last=std::time::Instant::now();
                     let mut receive = || -> Result<()> {
+                        if let Some(cpu) = rx_cpu {
+                            crate::pin_writer(cpu)?;
+                        }
                         loop {
                             if status.lock().failure.is_some() {
                                 return Ok(());
                             }
-                            if let Some(message) = udp.poll(startup, idle)? {
+                            let received=udp.poll(startup,idle)?;
+                            if received.is_some() || last.elapsed()>=Duration::from_millis(250){
+                                status.lock().transport=json!({"waiting":udp.waiting(),"requests":udp.requests.to_string(),"recovered":udp.recovered.to_string(),"missing":udp.gaps.to_string()});
+                                last=std::time::Instant::now();
+                            }
+                            if let Some(message) = received {
                                 let terminal = message.kind == Kind::End;
                                 if message.kind == Kind::Row {
                                     status.lock().received += 1;
@@ -163,7 +175,7 @@ impl Capture {
                                     state.terminal_received = true;
                                     state.state = "DRAINING";
                                 }
-                                tx.try_send(message).map_err(|_| anyhow::anyhow!("archive queue exhausted or stopped"))?;
+                                tx.send(message).map_err(|_| anyhow::anyhow!("archive consumer stopped"))?;
                                 if terminal {
                                     return Ok(());
                                 }
@@ -199,6 +211,8 @@ impl Capture {
                 outcome["rows_written"] = json!(self.rows.to_string());
                 outcome["science_qualification"] = json!("not_assessed");
                 let mut status = shared.lock();
+                outcome["transport"]=status.transport.clone();
+                outcome["transport_result"]=json!(if status.transport["missing"]=="0" && status.terminal_received {"PASS"}else{"FAIL"});
                 outcome["rows_received"] = json!(status.received.to_string());
                 outcome["terminal_received"] = json!(status.terminal_received);
                 outcome["content_review"] = json!("not_run");
@@ -221,6 +235,14 @@ impl Capture {
             // abort or overflow never publishes a successful terminal result.
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(message) => match message.kind {
+                    Kind::Gap=>{
+                        let gap:udp::Gap=serde_json::from_slice(&message.bytes)?;
+                        let cells=self.saved.manifest.cells();
+                        let row=gap.placeholder(cells);
+                        let bytes=xengine_output::visibility::encode_row(&row,cells)?;
+                        self.append_product(&bytes,row)?;
+                        progress.lock().written=self.rows;
+                    }
                     Kind::Row => {
                         self.row(&message.bytes)?;
                         progress.lock().written = self.rows;
@@ -256,7 +278,8 @@ impl Capture {
                         state.terminal_sample0 = Some(terminal_sample0);
                         state.sealing = true;
                         drop(state);
-                        return self.seal(end);
+                        let transport=progress.lock().transport.clone();
+                        return self.seal(end,transport);
                     }
                     Kind::Heartbeat => unreachable!("transport handles heartbeats"),
                 },
@@ -276,7 +299,11 @@ impl Capture {
     }
 
     fn row(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut row = decode_row(bytes, self.saved.manifest.cells())?;
+        let row = decode_row(bytes, self.saved.manifest.cells())?;
+        self.append_product(bytes,row)
+    }
+
+    fn append_product(&mut self,bytes:&[u8],mut row:observation::Row)->Result<()> {
         ensure!(
             self.last_dump
                 .is_none_or(|prior| prior.checked_add(1) == Some(row.dump_index)),
@@ -307,6 +334,11 @@ impl Capture {
         }
         if let Some(hdf5) = &mut self.hdf5 {
             hdf5.append_reindexed(&row)?;
+            // The first MS response carries UVW only. Account for this
+            // window only after both storage backends have committed it.
+            if self.saved.format.ms() {
+                self.ms.as_mut().context("missing MS worker")?.finish_row()?;
+            }
         }
         self.next_sample0 = row.end;
         self.last_dump = Some(row.dump_index);
@@ -316,7 +348,7 @@ impl Capture {
         Ok(())
     }
 
-    fn seal(&mut self, terminal: End) -> Result<Value> {
+    fn seal(&mut self, terminal: End,transport:Value) -> Result<Value> {
         ensure!(
             decimal(&terminal.next_sample0)? == self.next_sample0
                 && decimal(&terminal.rows)? == self.rows,
@@ -333,7 +365,7 @@ impl Capture {
             "recording does not cover the requested interval"
         );
         let reason = terminal.reason.as_str();
-        let result = json!({"state":"SEALED","reason":reason,"coverage":if complete {"COMPLETE"}else{"PARTIAL"},
+        let result = json!({"transport_result":if transport["missing"]=="0"{"PASS"}else{"FAIL"},"transport":transport,"state":"SEALED","reason":reason,"coverage":if complete {"COMPLETE"}else{"PARTIAL"},
             "recording_integrity":"PASS","acquisition_result":self.quality.result(complete),"quality":self.quality.report(),
             "science_qualification":"not_assessed"});
         if let Some(mut ms) = self.ms.take().filter(|_| self.saved.format.ms()) {

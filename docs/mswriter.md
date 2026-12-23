@@ -25,11 +25,14 @@ Install the pinned Python requirements for all formats with UVW. The writer prep
 
 Use `--cpu N` or `MSWRITER_CPU=N` to pin the writer before it creates the
 Tokio runtime. The command line takes precedence. The writer checks the
-single-CPU mask at startup and fails if it cannot apply it. Its receive and
-storage workers inherit that mask. Without either setting the writer inherits
-its launcher's CPU mask. On Spark the Processor Agent passes
-`MSWRITER_CPU=9` through its systemd environment. Changing X's `writer_cpu`
-alone does not configure the independent writer.
+single-CPU mask at startup and fails if it cannot apply it. Workers inherit this mask unless explicitly assigned. The Spark Processor
+Agent sets `MSWRITER_CPU=9` for Rust storage, `MSWRITER_RX_CPU=18` for UDP
+reassembly and feedback, and `MSWRITER_MS_CPU=19` for the Python worker.
+The corresponding worker overrides are `--rx-cpu` and `--ms-cpu`.
+In dual mode the worker returns UVW before writing MS columns so the Rust
+writer can append HDF5 concurrently. A second response confirms MS commit.
+Both backends must succeed before the recorded window count advances.
+Changing X's `writer_cpu` alone does not configure the independent writer.
 
 ### Updating a co-located Hub writer
 
@@ -63,7 +66,7 @@ Fields specific to X `outputs/prepare` are shown below. Sample values illustrate
 }
 ```
 
-Source port 0 lets the OS select a port and X returns it in the manifest. Preserve the manifest as returned. For scientific HDF5 review, pass the frozen Hub evidence in `metadata.evidence_snapshot`. X attaches the bound grid, approval constraints, input and frequency assignments, and live model events. Operation lookup uses the original UUID and request digest. A missing or uncertain receipt leaves the original operation unresolved. Writers that restart with an active checkpoint report `RECONCILE_REQUIRED` and retain their files. The unique owner resolves that state explicitly.
+Source port 0 lets the OS select a port and X returns it in the manifest. Preserve the manifest as returned. For scientific HDF5 review, pass the frozen Hub evidence in `metadata.evidence_snapshot`. X attaches the bound grid, approval constraints, input and frequency assignments, and live model events. Operation lookup uses the original UUID and request digest. A missing or uncertain receipt leaves the original operation unresolved. A fresh writer starts IDLE and never reads or writes recording.json. Only a new prepare can acquire a stream. Historical operation receipts remain queryable by UUID. Interrupted files stay partial and the owner must reconcile the prior recording separately. An IDLE response never proves a seal.
 
 ## Visibility wire and archive semantics
 
@@ -74,7 +77,44 @@ integration stream and for bursts at window boundaries. For example, 16 inputs
 and 2,048 bins at 1,000 spectra per window (12.8 ms) require 4.87 Gbit/s
 per outlet before metadata and headers.
 
-Each datagram starts with the 104-byte header in the machine contract. Messages carry a single integration, a JSON event or a terminal marker. A product has channel-major, input-pair-minor arrays in the frozen node bin order. Raw complex sums are `Xi * conj(Xj)`; the manifest defines inputs, frequencies, selected blocks and the raw 320 MHz sample clock. The `xengine.valid-runs.v1` JSON carries integration revisions, quality and actual per-board model and source identities. Heartbeats declare the sender's next sequence. A gap, hash disagreement, reorder overflow, missing terminal marker or archive failure leaves the recording incomplete. Each outlet has a bounded queue and its own result, so the correlator and other outlets can continue. A row is limited to 120 MiB of fixed arrays with 8 MiB reserved for its provenance.
+Each datagram starts with the 104-byte header in the machine contract. Messages carry a single integration, a JSON event or a terminal marker. A product has channel-major, input-pair-minor arrays in the frozen node bin order. Raw complex sums are `Xi * conj(Xj)`; the manifest defines inputs, frequencies, selected blocks and the raw 320 MHz sample clock. The `xengine.valid-runs.v1` JSON carries integration revisions, quality and actual per-board model and source identities. Heartbeats declare the sender's next sequence. The receiver requests missing fragments or a complete replacement after a checksum failure. Sealing requires a verified terminal marker and a contiguous sequence of products or explicit missing windows. Each outlet has a bounded queue and its own result, so the correlator and other outlets can continue. A row is limited to 120 MiB of fixed arrays with 8 MiB reserved for its provenance.
+
+### Visibility delivery
+
+Existing pipeline ports continue to use the logical type `xengine.visibility.v1`.
+Both peers must advertise `wire_schema=xengine.visibility.v2`. The manifest binds
+the stream, endpoints, observation, receiver session and consumer role. Allow UDP
+in both directions on the same pair of ports. Default fragment payloads are
+8192 bytes on a single IP and 1200 bytes between IPs. Keep 104 bytes of application
+header and 28 bytes of UDP/IPv4 overhead in the path MTU budget.
+
+* X assigns one sequence to each product, model event and end record. XR02
+  feedback acknowledges the next expected sequence, with optional missing
+  fragment indices. X retains unacknowledged event bodies and exact row
+  descriptors on a temporary file. A process restart still requires explicit
+  reconciliation. Temporary files do not provide restart recovery.
+* mswriter first requests repair after 20 ms, backing off to 250 ms. X caches
+  unacknowledged science payloads for up to 10 seconds. Admission estimates
+  the aggregate footprint against 16 GiB, including a 64 KiB metadata allowance
+  per row. Large provenance or sustained producer saturation can cause earlier
+  loss. The receiver spills completed out-of-order messages to temporary
+  storage above 64 MiB. Keep space available in TMPDIR.
+* A missing row beyond retention uses X's original bounds, dump, revision and
+  phase center. HDF5 records `xengine.transport-missing.v1` provenance, flag
+  bit 30, zero counts and zero sums. MS uses the midpoint UVW, zero exposure
+  and weights, FLAG, FLAG_ROW and a separate TRANSPORT_MISSING category.
+  These rows fail acquisition and transport grading even when archive integrity
+  passes. Fixed spur flags remain independent. Offline subtraction skips them.
+* bgcal waits 250 ms for reordering and requests only a descriptor for a missing
+  integration. A gap intersecting A, B or C fails that training attempt. The
+  operator can arm a new template on the same stream. While active, a gap hides
+  the preview until fresh data arrive, preserving the frozen template. Hardware
+  epoch checks and F-to-X valid sample rules continue to apply.
+* The receiver waits through a network outage while both processes remain
+  alive. X stops producing at the scheduled or manual boundary. If the end
+  record cannot reach the writer the file remains unsealed until repair or
+  explicit reconciliation. Receiver ACKs indicate message verification only.
+  Check the writer outcome for durable recording status.
 
 ### Product names
 

@@ -74,6 +74,15 @@ impl Outputs {
         self.outlets.values().map(Outlet::status).collect()
     }
 
+    pub(super) fn cache_admission(&self,spectra:u64,new:Option<&Manifest>)->Result<()> {
+        let mut total=0u64;
+        for m in self.outlets.values().filter(|o|!o.cancelled && o.publisher.as_ref().is_none_or(Publisher::busy)).map(|o|&o.manifest).chain(new) {
+            total=total.saturating_add(m.cache_budget(spectra));
+        }
+        ensure!(total<=16u64<<30,"10-second recording cache needs {total} bytes, exceeds 16 GiB node budget");
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &mut self,
         body: &Value,
@@ -100,7 +109,7 @@ impl Outputs {
         );
         let fragment = u16::try_from(
             body.get("fragment_bytes")
-                .map_or(Ok(u64::from(contract::DEFAULT_FRAGMENT)), |value| {
+                .map_or(Ok(if source.ip()==destination.ip(){u64::from(contract::DEFAULT_FRAGMENT)}else{1200}), |value| {
                     value.as_u64().context("fragment_bytes must be an integer")
                 })?,
         )?;
@@ -122,6 +131,7 @@ impl Outputs {
             contract: archive,
         };
         manifest.validate()?;
+        self.cache_admission(decimal(manifest.contract.integration_spectra.as_ref().unwrap())?,Some(&manifest))?;
         ensure!(
             manifest.matches_control(body),
             "outlet prepare identity differs from live X session"
@@ -366,6 +376,15 @@ mod tests {
         assert!(a.join().unwrap() > 1.80 && b > 1.80);
     }
 
+    #[test]
+    #[ignore = "Spark isolated UDP cadence sweep, no F or GPU"]
+    fn transport_sweep(){
+        for (spectra,run) in [(8000,full_band_loopback::<8000,16> as fn()->f64),(5000,full_band_loopback::<5000,16>),(2000,full_band_loopback::<2000,16>),(1000,full_band_loopback::<1000,16>)]{
+            eprintln!("spectra={spectra}");
+            run();
+        }
+    }
+
     fn full_band_loopback<const SPECTRA: u64, const BLOCKS: u16>() -> f64 {
         const WINDOWS: u64 = 64;
         let ticks = SPECTRA * 4096;
@@ -455,7 +474,9 @@ mod tests {
                 outputs.status()
             );
         }
-        let bytes = reader.join().unwrap();
+        let result=reader.join();
+        eprintln!("outlet evidence: {}",outputs.status()[0]["transport"]);
+        let bytes = result.unwrap();
         let elapsed = begin.elapsed().as_secs_f64();
         let gbps = bytes as f64 * 8.0 / elapsed / 1e9;
         eprintln!("synthetic visibility loopback: {WINDOWS} windows, {bytes} bytes, {elapsed:.3} s, {gbps:.3} Gbit/s");

@@ -1401,6 +1401,7 @@ where
                         ensure!((1..=u64::from(u32::MAX)).contains(&n),"integration_spectra exceeds IQ16/int64 range");
                         let v=view.lock();
                         ensure!(v.pending_integration.is_none(),"an integration change is pending");
+                        v.outputs.cache_admission(n,None)?;
                         if let Some(expected)=cmd.body.get("expected_integration_revision") {ensure!(decimal(expected.as_str().context("revision string")?)?==v.integration_revision,"integration revision changed");}
                         let width=v.integration_spectra.checked_mul(c.spectrum_stride()).context("integration overflow")?;
                         let safe=v.processed.checked_add((config.prepared_batches as u64+2)*config.gpu_batch as u64*c.spectrum_stride()).context("frontier overflow")?;
@@ -1759,7 +1760,7 @@ async fn capabilities() -> Json<Value> {
         "contract_version":4,
         "spec_input":"t510.spec.v7",
         "spec_quantization":{"bits":[16,8,4],"time_count_by_bits":{"16":1,"8":2,"4":4},"scope":"per_board","visibility_units":"wire_counts_squared"},
-        "visibility_output":"xengine.visibility.v1",
+        "visibility_output":"xengine.visibility.v1","wire_schema":"xengine.visibility.v2","delivery":["best_effort","selective_retransmit"],
         "recording_processor":"mswriter",
         "recording_api":"/api/mswriter/v1"
     }))
@@ -1906,7 +1907,7 @@ pub fn run(path: &Path, validate: bool) -> Result<()> {
     affinity::validate_service_pool(&c)?;
     if validate {
         let mut report =
-            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":7,"visibility_schema":"xengine.visibility.v1","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
+            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":7,"visibility_schema":"xengine.visibility.v2","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
         if !c.service_cpus.is_empty() {
             report["requested_affinity"]["service_cpus"] = json!(c.service_cpus);
         }
@@ -2942,6 +2943,7 @@ mod tests {
                         }
                         Kind::End=>return (windows,spans),
                         Kind::Heartbeat=>{}
+                        Kind::Gap=>panic!("unexpected missing integration"),
                     }
                 }
             }

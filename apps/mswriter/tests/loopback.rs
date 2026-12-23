@@ -519,7 +519,7 @@ fn ms_prepare_requires_utc_and_phase_center() {
 }
 
 #[test]
-fn writer_restart_requires_reconciliation_and_keeps_operation_receipts() {
+fn writer_restart_is_idle_and_keeps_partial_and_operation_receipts() {
     let mut writer = WriterProcess::launch();
     let (_socket, manifest) = manifest(&writer, 27);
     let start = writer.arm(&manifest, "hdf5");
@@ -530,8 +530,9 @@ fn writer_restart_requires_reconciliation_and_keeps_operation_receipts() {
         .join("spark-fixture.h5.partial");
     assert!(partial.is_file());
     writer.restart();
-    let status = writer.wait_for(&["RECONCILE_REQUIRED"]);
-    assert_eq!(status["stream_id"], manifest.stream_id);
+    let status = writer.wait_for(&["IDLE"]);
+    assert!(status.get("stream_id").is_none());
+    assert!(!writer.root.join("recording.json").exists());
     assert!(partial.exists());
     let id = start["operation_id"].as_str().unwrap();
     let orig = writer
@@ -546,14 +547,15 @@ fn writer_restart_requires_reconciliation_and_keeps_operation_receipts() {
     );
     assert_eq!(
         writer.request("GET", "status", Value::Null).unwrap()["state"],
-        "RECONCILE_REQUIRED"
+        "IDLE"
     );
     let mut stop = identity(&manifest);
     stop["abort"] = json!(true);
     assert_eq!(
-        writer.write("record/stop", stop)["result"]["state"],
+        writer.write("record/stop", stop)["state"],
         "FAILED"
     );
+    assert_eq!(writer.wait_for(&["IDLE"])["state"], "IDLE");
     assert!(partial.exists());
 }
 
@@ -565,14 +567,15 @@ fn fx_sized_loopback_capacity() {
     let ms = ms_python();
     let mut writer = WriterProcess::launch();
     let formats: &[_] = if ms.is_some() {
-        &["hdf5", "ms", "both"]
+        &["both"]
     } else {
         &["hdf5"]
     };
-    let n = 8192;
-    let windows = 8;
+    let n = 8000;
+    let windows = 192;
     for (index, mode) in formats.iter().enumerate() {
         let (socket, mut m) = manifest(&writer, 50 + index as u32);
+        m.fragment_bytes = 8192;
         let c = &mut m.contract;
         let mut board = c.boards[0].clone();
         board.board_id = 2;
@@ -582,11 +585,11 @@ fn fx_sized_loopback_capacity() {
                 id: i,
                 board_id: 1 + (i / 8) as u16,
                 board_input: (i % 8) as u8,
-                antenna: format!("ANT-{:02}", i / 2),
-                polarization: if i % 2 == 0 { "X" } else { "Y" }.into(),
+                antenna: format!("ANT-{:02}", i),
+                polarization: "X".into(),
             })
             .collect();
-        c.selected_blocks = (8..16).collect();
+        c.selected_blocks = (0..16).collect();
         c.assignments[0].blocks = c.selected_blocks.clone();
         c.end_sample0 = (ORIGIN + n * STEP * windows).to_string();
         c.integration_spectra = Some(n.to_string());
@@ -596,27 +599,27 @@ fn fx_sized_loopback_capacity() {
             .as_array_mut()
             .unwrap()
             .push(time);
-        c.science["environment"]["array"]["antennas"] = json!((0..8)
+        c.science["environment"]["array"]["antennas"] = json!((0..16)
             .map(|i| { json!({"id":format!("ANT-{i:02}"),"enu_m":[i*100,0,0]}) })
             .collect::<Vec<_>>());
         m.validate().unwrap();
         writer.arm(&m, mode);
-        let rows: Vec<_> = (0..windows).map(|ix| {
+        let rows = (0..windows).map(|ix| {
             let start = ORIGIN + ix * n * STEP;
             let ctx = json!({"correction_id":11,"model_tag":1,"effective_sample0":start,"configuration_crc32":99});
-            let valid_runs = (8..16).map(|block| json!({"first_sample0":start.to_string(),"spectra":n,
+            let valid_runs = (0..16).map(|block| json!({"first_sample0":start.to_string(),"spectra":n,
                 "block":block,"valid_inputs":vec![1;16],"flags":vec![0;16],"contexts":[ctx,ctx]})).collect::<Vec<_>>();
             Arc::new(Row { start,end:start+n*STEP,dump_index:ix,sum:vec![0;m.cells()*2],
                 count:vec![n;m.cells()],flags:vec![0;m.cells()],provenance:json!({
                     "schema":"xengine.valid-runs.v1","spectrum_origin_sample0":ORIGIN.to_string(),
                     "stride":STEP,"expected_spectra":n,"integration_spectra":n.to_string(),"integration_revision":"1",
                     "close_reason":"complete","valid_runs":valid_runs,"visibility_phase_center":phase(1)}) })
-        }).collect();
+        });
         let started = Instant::now();
         let publisher = Publisher::start(socket, &m, vec![]).unwrap();
-        for row in rows {
+        for (i, row) in rows.enumerate() {
             publisher.row(row);
-            thread::sleep(Duration::from_millis(105));
+            thread::sleep((started + Duration::from_micros(102400 * (i as u64 + 1))).saturating_duration_since(Instant::now()));
         }
         publisher.finish(EndReason::Completed);
         let status = writer.wait_for(&["SEALED"]);
@@ -626,9 +629,11 @@ fn fx_sized_loopback_capacity() {
         eprintln!(
             "{}",
             json!({"case":mode,"data_origin":"simulator","transport":"loopback_udp","fragment_bytes":m.fragment_bytes,
-            "inputs":16,"bins":2048,"windows":windows,"seconds":seconds,"science_bytes":bytes,
-            "science_mib_per_second":bytes/seconds/(1024.*1024.),"producer_interval_ms":105,"includes_seal":true})
+            "inputs":16,"bins":4096,"statistics":status["transport"],"windows":windows,"seconds":seconds,"science_bytes":bytes,
+            "science_mib_per_second":bytes/seconds/(1024.*1024.),"producer_interval_ms":102.4,"includes_seal":true})
         );
+        assert_eq!(status["transport"]["missing"], "0");
+        assert!(seconds < 22.0, "writer fell behind: {seconds}s");
     }
 }
 
@@ -646,7 +651,8 @@ fn stalled_storage_preserves_ms_partial_without_blocking_the_publisher() {
             fs::write(&path, format!(r#"#!/usr/bin/env python3
 import os
 import sys
-backend = sys.argv[-1].replace("uvw, predicted = writer.row(", "__import__('time').sleep(4); uvw, predicted = writer.row(")
+assert "writer.row(" in sys.argv[-1]
+backend = sys.argv[-1].replace("writer.row(", "__import__('time').sleep(4); writer.row(")
 interpreter = {interpreter}
 os.execvp(interpreter, [interpreter, *sys.argv[1:-1], backend])
 "#)).unwrap();
@@ -835,4 +841,107 @@ with table(sys.argv[1],ack=False) as t:
         assert (t.getcol(name) == 7992).all()
     assert json.loads(t.getkeyword('XENGINE_RECORDING_RESULT'))['quality']['grade']=='PASS'
 "#,path("ms")]).status().unwrap().success());
+}
+
+// An isolated bidirectional UDP proxy. The manifest names the proxy endpoint
+// visible to the writer. Only sockets created by this test see packet loss.
+#[test]
+#[ignore = "uses wall-clock 5 s and 35 s outages"]
+fn recording_transport_disruptions(){
+    let python=ms_python();
+    let mut writer=WriterProcess::launch();
+    for (case,seconds) in [(0,0),(1,5),(2,35)]{
+        let (tx,mut m)=manifest(&writer,801+case);
+        let proxy=udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address=proxy.local_addr().unwrap();
+        let source=tx.local_addr().unwrap();
+        let dest=writer.data;
+        tx.connect(address).unwrap();
+        m.source=address.to_string().parse().unwrap();
+        writer.arm(&m,if python.is_some(){"both"}else{"hdf5"});
+        let relay=thread::spawn(move||{
+            let mut packet=[0u8;2048];
+            proxy.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut lost=std::collections::BTreeSet::new();
+            let begin=Instant::now();
+            let mut ack=false;
+            while let Ok((n,peer))=proxy.recv_from(&mut packet){
+                let seq=u64::from_le_bytes(packet[56..64].try_into().unwrap());
+                if peer==source {
+                    let kind=packet[4];
+                    let ix=u32::from_le_bytes(packet[68..72].try_into().unwrap());
+                    if begin.elapsed().as_secs()<seconds {continue}
+                    if case==0 && ((kind==1 && seq==0 && ix==3)||kind==2||kind==3||seq==2) && lost.insert((seq,ix)){continue}
+                    if case==0 && kind==1 && seq==0 && ix==5 && lost.insert((seq,ix)){packet[104]^=1;}
+                    proxy.send_to(&packet[..n],dest).unwrap();
+                    if ix==1 {proxy.send_to(&packet[..n],dest).unwrap();}
+                }else{
+                    proxy.send_to(&packet[..n],source).unwrap();
+                    if seq==4 {ack=true;break}
+                }
+            }
+            assert!(ack);
+        });
+        let publisher=Publisher::start(tx,&m,vec![]).unwrap();
+        publisher.row(product(&m,0,4,1,false));
+        publisher.event(json!({"type":"integration_scheduled","integration_spectra":"3","integration_revision":"2"}));
+        if seconds>0{thread::sleep(Duration::from_secs(seconds));}
+        publisher.row(product(&m,4,3,2,false));
+        publisher.finish(EndReason::Completed);
+        let s=writer.wait_for(&["SEALED"]);
+        relay.join().unwrap();
+        eprintln!("outage={seconds}s transport={} sender={}",s["transport"],publisher.status());
+        assert_eq!(s["recording_integrity"],"PASS");
+        assert_eq!(s["rows_written"],"2");
+        assert_eq!(s["transport_result"],if case==2{"FAIL"}else{"PASS"});
+        assert_eq!(s["acquisition_result"],if case==2{"FAIL"}else{"PASS"});
+        for f in s["files"].as_array().unwrap(){
+            let path=PathBuf::from(f["path"].as_str().unwrap());
+            if path.extension().unwrap()=="h5"{
+                assert_eq!(review(&path).unwrap()["status"],"PASS");
+                let file=hdf5::File::open(&path).unwrap();
+                let row=xengine_output::observation::integration(&file,0).unwrap();
+                if case==2{
+                    assert!(row.flags.iter().all(|&v|v==xengine_output::observation::TRANSPORT_MISSING));
+                    assert!(row.count.iter().all(|&v|v==0));
+                }
+                let row=xengine_output::observation::integration(&file,1).unwrap();
+                assert_eq!(row.start,ORIGIN+4*STEP);
+                assert_eq!(row.provenance["integration_revision"],"2");
+                assert_eq!(row.sum,product(&m,4,3,2,false).sum);
+            }else if case==2{
+                assert!(Command::new(python.as_ref().unwrap()).args(["-c",r#"from casacore.tables import table
+import sys, numpy as np
+with table(sys.argv[1],ack=False) as t:
+ n=t.nrows()//2
+ for key in ['FLAG','FLAG_ROW']: assert t.getcol(key,0,n).all()
+ for key in ['WEIGHT','WEIGHT_SPECTRUM','EXPOSURE']: assert not t.getcol(key,0,n).any()
+ assert t.getcol('FLAG_CATEGORY',0,n)[:,2].all()
+ assert np.isfinite(t.getcol('UVW')).all()
+ assert t.getcol('WEIGHT',n,n).any()
+"#]).arg(path).status().unwrap().success());
+            }
+        }
+    }
+}
+
+#[test]
+fn startup_ignores_unreadable_history_and_still_validates_new_requests() {
+    let mut writer = WriterProcess::launch();
+    let (_socket, mut old) = manifest(&writer, 904);
+    old.schema = "xengine.visibility.v1".into();
+    let mut request = identity(&old);
+    request["manifest"] = json!(old);
+    request["format"] = json!("hdf5");
+    let path = writer.root.join("recording.json");
+    fs::write(&path, "obsolete and malformed").unwrap();
+    writer.restart();
+    writer.wait_for(&["IDLE"]);
+    assert_eq!(writer.write("prepare", request)["state"], "FAILED");
+    let (_new_socket, current) = manifest(&writer, 905);
+    let mut body = identity(&current);
+    body["manifest"] = json!(current);
+    body["format"] = json!("hdf5");
+    assert_eq!(writer.write("prepare", body)["state"], "DONE");
+    assert_eq!(fs::read_to_string(path).unwrap(), "obsolete and malformed");
 }

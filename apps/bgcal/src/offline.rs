@@ -295,7 +295,10 @@ pub(crate) fn process(args: &Options) -> Result<Value> {
                 "hardware, gain or source epoch mismatch at row {i}"
             );
         }
-        engine.row(row)?;
+        if row.provenance["schema"]=="xengine.transport-missing.v1" {
+            engine.quality.fill("INVALID_SUPPORT");
+            engine.latest=Some(std::sync::Arc::new(row));
+        }else{ engine.row(row)?; }
         let row = engine.latest.as_ref().unwrap();
         let mut real = vec![f64::NAN; row.count.len()];
         let mut imag = real.clone();

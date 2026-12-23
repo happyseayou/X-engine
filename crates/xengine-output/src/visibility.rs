@@ -9,7 +9,7 @@ use xengine_config::node::{decimal, Contract};
 
 pub mod udp;
 
-pub const SCHEMA: &str = "xengine.visibility.v1";
+pub const SCHEMA: &str = "xengine.visibility.v2";
 pub const MAX_MESSAGE: usize = 128 * 1024 * 1024;
 pub const MAX_METADATA: usize = 8 * 1024 * 1024;
 pub const DEFAULT_FRAGMENT: u16 = 8192;
@@ -154,6 +154,7 @@ pub enum Kind {
     Event = 2,
     End = 3,
     Heartbeat = 4,
+    Gap = 5,
 }
 
 impl TryFrom<u8> for Kind {
@@ -165,6 +166,7 @@ impl TryFrom<u8> for Kind {
             2 => Self::Event,
             3 => Self::End,
             4 => Self::Heartbeat,
+            5 => Self::Gap,
             _ => anyhow::bail!("unknown visibility message kind"),
         })
     }
@@ -294,4 +296,16 @@ pub fn decode_row(bytes: &[u8], cells: usize) -> Result<Row> {
         flags: read_le!(&bytes[count_end..end], u32, 4),
         provenance,
     })
+}
+
+impl Manifest {
+    pub fn recording(&self) -> bool {
+        self.contract.science["consumer_role"] != "bgcal" && self.contract.science["metadata"]["consumer_role"] != "bgcal"
+    }
+    pub fn cache_budget(&self, spectra:u64) -> u64 {
+        if !self.recording(){return 0}
+        let ticks=self.window().map_or(3_200_000_000,|(start,end)|end.saturating_sub(start).min(3_200_000_000));
+        let windows=ticks.div_ceil(self.contract.spectrum_stride().saturating_mul(spectra.max(1)));
+        (windows+2).saturating_mul(self.row_bytes() as u64+65536)
+    }
 }

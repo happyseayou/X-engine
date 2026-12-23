@@ -1,4 +1,5 @@
 //! Self-contained node products; no shared writer, sidecar manifest, or post-copy.
+pub const TRANSPORT_MISSING:u32=1<<30;
 use anyhow::{ensure, Context, Result};
 use hdf5::{H5Type, Hyperslab, SliceOrIndex};
 use ndarray::{ArrayViewD, IxDyn};
@@ -209,6 +210,10 @@ fn validate_row_indexed(c:&Contract,r:&Row,previous:u64,dump_index:u64)->Result<
         "product dimensions"
     );
     ensure!(r.provenance.is_object(), "missing execution provenance");
+    if r.provenance["schema"]=="xengine.transport-missing.v1" {
+        ensure!(r.flags.iter().all(|&f|f==TRANSPORT_MISSING) && r.count.iter().all(|&n|n==0)
+            && r.sum.iter().all(|&v|v==0) && r.provenance["valid_runs"]==json!([]),"invalid transport gap");
+    }
     if r.provenance["schema"] == "xengine.valid-runs.v1" {
         crate::node_pipeline::validate_coverage(c, r)?;
     }

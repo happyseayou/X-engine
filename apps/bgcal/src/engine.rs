@@ -157,7 +157,7 @@ pub(crate) mod tests {
                 node_id: "test".into(),
                 blocks: vec![12],
             }],
-            science: json!({"receiver_session_id":OBS,"receiver_observation_id":OBS,"spectrum_origin_sample0":"0"}),
+            science: json!({"consumer_role":"bgcal","receiver_session_id":OBS,"receiver_observation_id":OBS,"spectrum_origin_sample0":"0"}),
         };
         let manifest = Manifest {
             schema: xengine_output::visibility::SCHEMA.into(),
@@ -250,6 +250,24 @@ pub(crate) mod tests {
         .unwrap();
     }
     #[test]
+    fn gaps_abort_each_stage_and_allow_new_reference(){
+        for (n,stage) in [(0,"A"),(8,"B"),(12,"C")]{
+            let mut e=setup();arm(&mut e);
+            let mut r=e.reference.clone().unwrap();
+            e.reference.as_mut().unwrap().weight_end_sample0=Some(row(12,0,0).start.to_string());
+            let lost=row(n,0,0);
+            e.gap(lost.start,lost.end,"UDP").unwrap();
+            assert_eq!(e.state,"TRAINING_FAILED");
+            assert_eq!(e.status()["training_failure"]["stage"],stage);
+            e.row(row(n+1,100000,0)).unwrap();
+            r.template_id="e5100000-0000-4000-8000-000000000055".into();
+            r.start_sample0=row(20,0,0).start.to_string();
+            r.train_end_sample0=row(28,0,0).start.to_string();
+            r.validation_end_sample0=row(36,0,0).start.to_string();
+            e.reference(r).unwrap();assert_eq!(e.state,"REFERENCE_ARMED");
+        }
+    }
+    #[test]
     fn receiver_template_ignores_dac_changes_but_legacy_binding_stays_strict() {
         let mut e = setup();
         let runs = |epoch| serde_json::from_value::<Vec<ValidRun>>(
@@ -290,6 +308,21 @@ pub(crate) mod tests {
             changed[0].output_scales[0].as_mut().unwrap().scale_id ^= 1 << (4 * adc);
             assert_ne!(iq8, e.epoch(&changed).unwrap());
         }
+    }
+    #[test]
+    fn active_gap_hides_preview_and_keeps_template(){
+        let mut e=setup();arm(&mut e);
+        for n in 0..16 {e.row(row(n,100000,0)).unwrap();}
+        finish_evidence(&mut e);e.activate(TEMPLATE).unwrap();
+        let digest=e.status()["template_sha256"].clone();
+        let lost=row(16,0,0);
+        e.gap(lost.start,lost.end,"UDP").unwrap();
+        assert!(e.snapshot([0,1],3164,false).is_err());
+        e.row(row(17,100000,0)).unwrap();
+        assert!(e.active && e.frozen);
+        assert_eq!(e.status()["template_sha256"],digest);
+        assert!(e.snapshot([0,1],3164,false).is_ok());
+        std::fs::remove_dir_all(e.root).unwrap();
     }
     #[test]
     fn holdout_never_refits_and_dac_epoch_is_independent() {
@@ -768,6 +801,11 @@ pub struct Engine {
     pub error: Option<String>,
     pub rows: u64,
     pub latest: Option<Arc<Row>>,
+    last_received:Option<Instant>,
+    gap_end:Option<u64>,
+    gaps:u64,
+    last_gap:Value,
+    training_failure:Value,
     pub prediction: Vec<Option<C>>,
     pub rotation: Vec<Option<C>>,
     coarse: Vec<Option<State>>,
@@ -846,7 +884,7 @@ impl Engine {
             timing: Timing::default(),
             error: None,
             rows: 0,
-            latest: None,
+            latest: None,last_received:None,gap_end:None,gaps:0,last_gap:Value::Null,training_failure:Value::Null,
             prediction: vec![],
             rotation: vec![],
             coarse: vec![],
@@ -907,7 +945,7 @@ impl Engine {
             "template identity cannot be reused"
         );
         ensure!(
-            !self
+            !self.root.join("failures").join(format!("{}.json",r.template_id)).exists() && !self
                 .root
                 .join("templates")
                 .join(format!("{}.json", r.template_id))
@@ -921,6 +959,7 @@ impl Engine {
         self.first_holdout=None;self.excluded.clear();self.decisions.clear();self.review_revision=Value::Null;self.trial.clear();self.second=Grid::new();self.model=Default::default();
         self.auto_counts=std::array::from_fn(|_|vec![0;self.bins.len()*self.manifest.contract.inputs.len()]);
         self.power=std::array::from_fn(|_|vec![0.;self.bins.len()*self.manifest.contract.inputs.len()]);
+        self.training_failure=Value::Null;
         self.reference = Some(r);
         self.fits = Grid::new();
         self.cells = Grid::new();
@@ -1138,13 +1177,34 @@ impl Engine {
         }
         Ok(())
     }
+    fn fresh(&self)->bool {
+        let seconds=self.latest.as_ref().map_or(0.,|r|(r.end-r.start) as f64/320e6);
+        self.gap_end.is_none() && self.last_received.is_some_and(|t|t.elapsed().as_secs_f64()<(3.*seconds).max(2.))
+    }
+    pub fn gap(&mut self,start:u64,end:u64,reason:&str)->Result<()>{
+        ensure!(end>start && self.gap_end.or_else(||self.latest.as_ref().map(|r|r.end)).is_none_or(|p|p==start),"invalid gap boundary");
+        self.gap_end=Some(end);
+        self.gaps+=1;
+        self.last_gap=json!({"start_sample0":start.to_string(),"end_sample0":end.to_string(),"reason":reason});
+        if let Some(r)=&self.reference {
+            if start<decimal(&r.validation_end_sample0)? && end>decimal(&r.start_sample0)? && self.training_failure.is_null() && !self.active {
+                let stage=if start<decimal(&r.train_end_sample0)?{"A"}else if start<decimal(r.weight_end_sample0.as_ref().unwrap_or(&r.train_end_sample0))?{"B"}else{"C"};
+                self.training_failure=json!({"stage":stage,"template_id":r.template_id,"stream_id":self.manifest.stream_id,"gap":self.last_gap});
+                crate::atomic_json(&self.root.join("failures").join(format!("{}.json",r.template_id)),&self.training_failure)?;
+                self.invalidate(&format!("stage {stage}: {reason}, retrain required"));
+                self.state="TRAINING_FAILED".into();
+                self.frozen=false;
+                self.solver=None;
+                self.reference=None;
+            }
+        }
+        Ok(())
+    }
     pub fn row(&mut self, row: Row) -> Result<()> {
         let row_timer=Instant::now();
         self.poll_template_writer()?;
         ensure!(
-            self.latest
-                .as_ref()
-                .is_none_or(|last| row.start == last.end),
+            self.gap_end.or_else(||self.latest.as_ref().map(|r|r.end)).is_none_or(|end|row.start==end),
             "visibility integration gap"
         );
         xengine_output::node_pipeline::validate_coverage(&self.manifest.contract, &row)?;
@@ -1214,6 +1274,7 @@ impl Engine {
             self.model_rejected_rows += 1;
         }
         self.rows += 1;
+        self.last_received=Some(Instant::now());self.gap_end=None;
         self.latest = Some(Arc::new(row));
         if self.state == "VALIDATING"
             && self.reference.as_ref().is_some_and(|r| {
@@ -1320,7 +1381,7 @@ impl Engine {
             "retraining_suggested":self.reminder_due(),
             "template_sha256":self.template_written.as_ref().and_then(|v|v.as_ref().ok()),
             "validation_sha256":self.validation_sha256,"product_schema":SCHEMA,"state":self.state,
-            "error":self.error,"receiving":!self.stop && self.rows>0,"rows_received":self.rows.to_string(),
+            "error":self.error,"receiving":!self.stop && self.fresh(),"transport":{"missing":self.gaps.to_string(),"last_gap":self.last_gap,"preview_available":self.fresh() && !self.stop},"training_failure":self.training_failure,"rows_received":self.rows.to_string(),
             "stream_id":self.manifest.stream_id,"observation_id":self.manifest.observation_id,"receiver_session_id":self.manifest.receiver_session_id,"owner_id":self.manifest.owner_id,"owner_generation":self.manifest.contract.owner_generation,
             "manifest_sha256":self.manifest.sha256().ok(),"template_id":self.reference.as_ref().map(|r|&r.template_id),"reference":self.reference,"inspection_only":self.reference.as_ref().is_some_and(|r|r.inspection_only),
             "review_revision":self.review_revision,"last_applied_cells":self.applied_cells.filter(|_|self.active),"cross_cells":self.bins.len()*self.pairs.len(),
@@ -1356,6 +1417,7 @@ impl Engine {
             if (!waterfall && pair == primary_pair) || (waterfall && spectral_pairs.contains(&pair)) { selection.extend(&spectrum); }
             snapshots.push(self.snapshot_bins(pair, focus, true, Some(&selection))?);
         }
+        ensure!(self.fresh(),"preview unavailable: stale or missing visibility");
         let row = self.latest.as_ref().context("no visibility row yet")?;
         Ok(json!({"schema":"bgcal.display.v1","observation_id":self.manifest.observation_id,"receiver_session_id":self.manifest.receiver_session_id,"owner_generation":self.manifest.contract.owner_generation,
             "start_sample0":row.start.to_string(),"end_sample0":row.end.to_string(),"sequence":row.dump_index.to_string(),"state":self.state,"applied":self.active,
@@ -1368,6 +1430,7 @@ impl Engine {
         full: bool,
         selection: Option<&BTreeSet<u32>>,
     ) -> Result<Value> {
+        ensure!(self.fresh(),"preview unavailable: stale or missing visibility");
         let row = self.latest.as_ref().context("no visibility row yet")?;
         let n = self.manifest.contract.inputs.len();
         let [i, j] = pair;

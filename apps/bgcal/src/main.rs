@@ -160,6 +160,7 @@ impl App {
                 manifest_sha256: field(body, "manifest_sha256")?.into(),
             };
             saved.manifest.validate()?;
+            ensure!(!saved.manifest.recording(),"bgcal requires best-effort delivery");
             ensure!(
                 !self
                     .args
@@ -276,7 +277,22 @@ impl App {
                                             if matches!(message.kind, Kind::Heartbeat) { continue; }
                                             match tx.try_send((message,std::time::Instant::now())) {
                                                 Ok(())=>{},
-                                                Err(crossbeam_channel::TrySendError::Full((message,_)))=>bail!("bounded bgcal compute queue full: capacity={QUEUE_CAPACITY}, kind={:?}, bytes={}",message.kind,message.bytes.len()),
+                                                Err(crossbeam_channel::TrySendError::Full((mut message,at)))=>{
+                                                    if message.kind==Kind::Row{
+                                                        let row=visibility::decode_row(&message.bytes,rx_manifest.cells())?;
+                                                        let mut gap=udp::Gap::from_row(&row);
+                                                        gap.provenance["cause"]=json!("compute queue full");
+                                                        message=udp::Message{kind:Kind::Gap,bytes:serde_json::to_vec(&gap)?};
+                                                    }
+                                                    let mut item=(message,at);
+                                                    while !rx_stop.load(Ordering::Acquire){
+                                                        match tx.send_timeout(item,Duration::from_millis(20)){
+                                                            Ok(())=>break,
+                                                            Err(crossbeam_channel::SendTimeoutError::Timeout(v))=>item=v,
+                                                            Err(_)=>return Ok(())
+                                                        }
+                                                    }
+                                                },
                                                 Err(crossbeam_channel::TrySendError::Disconnected(_))=>bail!("bgcal compute consumer disconnected"),
                                             }
                                         }
@@ -306,6 +322,13 @@ impl App {
                                         engine.row(row)?;
                                         engine.timing.record(started.duration_since(queued_at),started.elapsed(),rx.len());
                                     }
+                                    Kind::Gap=>{
+                                        let g:udp::Gap=serde_json::from_slice(&m.bytes)?;
+                                        let reason=g.provenance["cause"].as_str().map(str::to_owned).unwrap_or_else(||match g.provenance["missing_fragments"].as_u64(){
+                                            Some(n)=>format!("missing {n} UDP fragments"),None=>"missing or corrupt UDP window".into()
+                                        });
+                                        shared.lock().gap(g.start,g.end,&reason)?;
+                                    }
                                     Kind::Event => {
                                         let event: Value = serde_json::from_slice(&m.bytes)?;
                                         if event["type"] == "model_loaded"
@@ -316,6 +339,8 @@ impl App {
                                     }
                                     Kind::End => {
                                         let mut e = shared.lock();
+                                        let end:visibility::End=serde_json::from_slice(&m.bytes)?;
+                                        ensure!(end.reason!=visibility::EndReason::ReceiverFault,"visibility source fault");
                                         e.invalidate("raw stream ended");
                                         e.stop = true;
                                         return Ok(());
@@ -408,7 +433,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
 }
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
-        json!({"schema":"bgcal.capabilities.v1","template_schema":"bgcal.template.v4","stages":["fit","weight","verify"],"managed_api":"/api/bgcal/v1","visibility_input":visibility::SCHEMA,"corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","policy_version":2,"age_policy":"reminder_only","max_retrain_after_seconds":604800,"offline_product":"bgcal.offline.v1","template_reuse_after_restart":false}),
+        json!({"schema":"bgcal.capabilities.v1","template_schema":"bgcal.template.v4","stages":["fit","weight","verify"],"managed_api":"/api/bgcal/v1","visibility_input":"xengine.visibility.v1","wire_schema":visibility::SCHEMA,"delivery":"best_effort","corrected_output":engine::SCHEMA,"data_bind":app.args.data_bind,"max_pairs":engine::MAX_REFERENCE_CELLS/256,"max_reference_cells":engine::MAX_REFERENCE_CELLS,"default_pairs":"all_cross_correlations","policy_version":2,"age_policy":"reminder_only","max_retrain_after_seconds":604800,"offline_product":"bgcal.offline.v1","template_reuse_after_restart":false}),
     )
 }
 async fn receipt(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
@@ -579,6 +604,53 @@ mod managed_tests {
         pending["evidence"]["model_transaction_complete"] = json!(false);
         assert!(model_payload(&pending).is_err());
     }
+    // Tests below always use fresh loopback endpoints.
+    #[test]
+    fn udp_hole_returns_descriptor_without_retransmitting_science() {
+        let (_,m,proxy,_)=managed_fixture();
+        let sink=udp::bind(m.destination).unwrap();
+        let mut rx=udp::Receiver::new(sink,&m).unwrap();
+        let tx=udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        tx.connect(m.source).unwrap();
+        // Relay through the original source port. Reverse feedback goes to X.
+        let tx_addr=tx.local_addr().unwrap();
+        let listen=udp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        tx.connect(listen.local_addr().unwrap()).unwrap();
+        proxy.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+        listen.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+        let relay=std::thread::spawn(move||{
+            let mut buf=[0;9000];
+            let start=std::time::Instant::now();
+            let mut dropped=0;
+            while start.elapsed()<Duration::from_secs(4){
+                while let Ok(n)=listen.recv(&mut buf){
+                    if buf[4]==Kind::Row as u8 && buf[56]==0 && buf[68]==1{
+                        dropped+=1;
+                    }else{proxy.send(&buf[..n]).unwrap();}
+                }
+                if let Ok(n)=proxy.recv(&mut buf){
+                    listen.send_to(&buf[..n],tx_addr).unwrap();
+                    if buf[56]==3{return dropped;}
+                }
+            }
+            panic!("terminal acknowledgement missing")
+        });
+        let publisher=udp::Publisher::start(tx,&m,vec![]).unwrap();
+        for n in 0..2{publisher.row(Arc::new(engine::tests::row(n,100000,0)));}
+        publisher.finish(visibility::EndReason::Stopped);
+        let now=std::time::Instant::now();
+        for expected in [Kind::Gap,Kind::Row,Kind::End]{
+            loop {
+                assert!(now.elapsed()<Duration::from_secs(5));
+                if let Some(message)=rx.poll(Duration::from_secs(1),Duration::from_secs(1)).unwrap(){
+                    assert_eq!(message.kind,expected);break
+                }
+            }
+        }
+        assert_eq!(relay.join().unwrap(),1);
+        assert_eq!(rx.gaps,1);
+        assert!(now.elapsed()>=Duration::from_millis(250));
+    }
     fn managed_fixture() -> (App, Manifest, UdpSocket, Value) {
         let base = engine::tests::setup();
         let mut manifest = base.manifest.clone();
@@ -628,7 +700,7 @@ mod managed_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let original = app.status();
-        assert!(original["error"].as_str().unwrap().contains("visibility source timed out"));
+        assert!(original["error"].as_str().unwrap().contains("visibility source fault"));
         body["reason"] = json!("operator invalidation");
         let invalidated = app.action("invalidate", &body).unwrap();
         assert_eq!(invalidated["state"], "FAILED");

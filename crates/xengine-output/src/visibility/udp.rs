@@ -17,9 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAGIC: &[u8; 4] = b"XV01";
+mod repair;
+pub use repair::Gap;
+use repair::*;
+const MAGIC: &[u8; 4] = b"XV02";
 pub const HEADER_BYTES: usize = 104;
-const MESSAGE_WINDOW: u64 = 16;
+
 const REASSEMBLY_BYTES: usize = 2 * MAX_MESSAGE;
 const HEARTBEAT: Duration = Duration::from_millis(500);
 const SOCKET_BUFFER: usize = 16 * 1024 * 1024;
@@ -66,12 +69,17 @@ impl Key {
 }
 
 fn send_datagram(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
-    ensure!(socket.send(packet)? == packet.len(), "short UDP datagram");
+    match socket.send(packet) {
+        Ok(n) => ensure!(n == packet.len(), "short UDP datagram"),
+        Err(e) if transient(&e) => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 
 enum Publish {
     Row(Arc<Row>),
+    Omitted(Gap),
     Event(Value),
     End(EndReason),
 }
@@ -79,6 +87,14 @@ enum Publish {
 #[derive(Default)]
 struct TxState {
     state: &'static str,
+    row_limit: usize,
+    high_water: usize,
+    omitted: u64,
+    repairs: u64,
+    expired: u64,
+    cached: u64,
+    pending: usize,
+    oldest_ms: u64,
     rows: u64,
     end: u64,
     error: Option<String>,
@@ -102,10 +118,28 @@ impl Publisher {
         let key = Key::new(manifest)?;
         let cells = manifest.cells();
         let (start, end) = manifest.window()?;
-        socket.set_write_timeout(Some(Duration::from_millis(250)))?;
-        let (tx, rx) = bounded((128 * 1024 * 1024 / manifest.row_bytes()).clamp(2, 16));
+        socket.set_nonblocking(true)?;
+        let budget = if manifest.recording() { 16u64 << 30 } else { 0 };
+        let mut ledger = Ledger::new(budget)?;
+        let (tx, rx) = bounded(1024);
         let state = Arc::new(Mutex::new(TxState {
             state: "SENDING",
+            // A recording can absorb a short burst before serialization. Keep
+            // the preview queue short, since stale preview work has low value.
+            row_limit: if manifest.recording() {
+                let n = manifest
+                    .contract
+                    .integration_spectra
+                    .as_ref()
+                    .unwrap()
+                    .parse::<u64>()?;
+                let per_second = 320_000_000u64.div_ceil(manifest.contract.spectrum_stride() * n);
+                (per_second as usize)
+                    .clamp(16, 128)
+                    .min(((1 << 30) / manifest.row_bytes()).max(2))
+            } else {
+                (128 * 1024 * 1024 / manifest.row_bytes()).clamp(2, 16)
+            },
             end: start,
             ..TxState::default()
         }));
@@ -114,7 +148,7 @@ impl Publisher {
             .name("visibility-tx".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let mut packet = Vec::with_capacity(HEADER_BYTES + key.fragment);
+                    let mut beat = Instant::now();
                     let mut sequence = 0u64;
                     let mut last = start;
                     let mut rows = 0u64;
@@ -123,12 +157,17 @@ impl Publisher {
                         if shared.lock().error.is_some() {
                             return Ok(());
                         }
+                        ledger.feedback(&socket, &key, &shared)?;
                         let message = if let Some(value) = initial_events.next() {
                             Publish::Event(value)
                         } else {
-                            match rx.recv_timeout(HEARTBEAT) {
+                            match rx.recv_timeout(Duration::from_millis(3)) {
                                 Ok(message) => message,
                                 Err(RecvTimeoutError::Timeout) => {
+                                    if beat.elapsed() < HEARTBEAT {
+                                        continue;
+                                    }
+                                    beat = Instant::now();
                                     send_datagram(
                                         &socket,
                                         &key.header(Kind::Heartbeat, sequence, &[]),
@@ -136,9 +175,14 @@ impl Publisher {
                                     continue;
                                 }
                                 Err(RecvTimeoutError::Disconnected) => {
-                                    bail!("X stopped before sending the terminal message")
+                                    Publish::End(EndReason::ReceiverFault)
                                 }
                             }
+                        };
+                        let gap = if let Publish::Row(row) = &message {
+                            Some(Gap::from_row(row))
+                        } else {
+                            None
                         };
                         let (kind, bytes) = match message {
                             Publish::Row(row) => {
@@ -149,6 +193,16 @@ impl Publisher {
                                 last = row.end;
                                 rows += 1;
                                 (Kind::Row, encode_row(&row, cells)?)
+                            }
+                            Publish::Omitted(mut gap) => {
+                                ensure!(
+                                    gap.start == last && gap.end <= end,
+                                    "invalid omitted window"
+                                );
+                                last = gap.end;
+                                rows += 1;
+                                gap.provenance["cause"] = json!("X outlet queue full");
+                                (Kind::Gap, serde_json::to_vec(&gap)?)
                             }
                             Publish::Event(event) => (Kind::Event, serde_json::to_vec(&event)?),
                             Publish::End(reason) => {
@@ -175,19 +229,35 @@ impl Publisher {
                                 },
                             "visibility message exceeds wire size limit"
                         );
-                        let mut header = key.header(kind, sequence, &bytes);
-                        for (ix, chunk) in bytes.chunks(key.fragment).enumerate() {
-                            header[68..72].copy_from_slice(&(ix as u32).to_le_bytes());
-                            packet.clear();
-                            packet.extend_from_slice(&header);
-                            packet.extend_from_slice(chunk);
-                            send_datagram(&socket, &packet)?;
-                        }
+                        let header = key.header(kind, sequence, &bytes);
+                        transmit(&socket, &key, header, &bytes, &[])?;
+                        ledger.insert(kind, header, bytes, gap)?;
                         sequence += 1;
                         let mut state = shared.lock();
                         state.rows = rows;
                         state.end = last;
                         if kind == Kind::End {
+                            drop(state);
+                            let wait = Instant::now();
+                            while !ledger.feedback(&socket, &key, &shared)? {
+                                if beat.elapsed() >= Duration::from_millis(100) {
+                                    send_datagram(
+                                        &socket,
+                                        &key.header(Kind::Heartbeat, sequence, &[]),
+                                    )?;
+                                    beat = Instant::now();
+                                }
+                                if Arc::strong_count(&shared) == 1
+                                    && wait.elapsed() > Duration::from_secs(12)
+                                {
+                                    bail!("terminal not acknowledged")
+                                }
+                                if budget == 0 && wait.elapsed() > Duration::from_secs(2) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(3));
+                            }
+                            let mut state = shared.lock();
                             if state.error.is_none() {
                                 state.state = "SENT";
                             }
@@ -219,7 +289,18 @@ impl Publisher {
     }
 
     pub fn row(&self, row: Arc<Row>) {
-        self.enqueue(Publish::Row(row));
+        let depth = self.tx.len();
+        let full = {
+            let mut state = self.state.lock();
+            state.high_water = state.high_water.max(depth);
+            depth >= state.row_limit
+        };
+        if full {
+            self.state.lock().omitted += 1;
+            self.enqueue(Publish::Omitted(Gap::from_row(&row)));
+        } else {
+            self.enqueue(Publish::Row(row));
+        }
     }
 
     pub fn event(&self, event: Value) {
@@ -237,7 +318,7 @@ impl Publisher {
 
     pub fn status(&self) -> Value {
         let s = self.state.lock();
-        json!({"state":s.state,"rows_sent":s.rows.to_string(),"sent_through_sample0":s.end.to_string(),"error":s.error})
+        json!({"transport":{"queue_peak":s.high_water,"row_limit":s.row_limit,"omitted":s.omitted.to_string(),"unacknowledged":s.pending,"cache_bytes":s.cached.to_string(),"oldest_ms":s.oldest_ms,"repair_fragments":s.repairs.to_string(),"gap_replies":s.expired.to_string()},"state":s.state,"rows_sent":s.rows.to_string(),"sent_through_sample0":s.end.to_string(),"error":s.error})
     }
 }
 
@@ -253,6 +334,9 @@ struct PartialMessage {
     bytes: Vec<u8>,
     fragments: Vec<bool>,
     missing: usize,
+    discarded: Option<usize>,
+    spool: Option<std::fs::File>,
+    since: Instant,
 }
 
 pub struct Message {
@@ -267,7 +351,6 @@ struct Reassembler {
     highest: u64,
     allocated: usize,
     pending: BTreeMap<u64, PartialMessage>,
-    recent: VecDeque<(u64, Identity)>,
 }
 
 impl Reassembler {
@@ -285,10 +368,6 @@ impl Reassembler {
         let size = u32::from_le_bytes(packet[64..68].try_into().unwrap()) as usize;
         let fragment = u32::from_le_bytes(packet[68..72].try_into().unwrap()) as usize;
         let data = &packet[HEADER_BYTES..];
-        ensure!(
-            sequence < self.next.saturating_add(MESSAGE_WINDOW),
-            "visibility reorder window exceeded"
-        );
         if kind == Kind::Heartbeat {
             ensure!(
                 size == 0 && fragment == 0 && data.is_empty() && packet[72..104] == [0; 32],
@@ -299,7 +378,7 @@ impl Reassembler {
         }
         let valid_length = match kind {
             Kind::Row => (self.row_bytes..=self.row_bytes + MAX_METADATA).contains(&size),
-            Kind::Event => (1..=MAX_METADATA).contains(&size),
+            Kind::Event | Kind::Gap => (1..=MAX_METADATA).contains(&size),
             Kind::End => (1..=512).contains(&size),
             Kind::Heartbeat => unreachable!(),
         };
@@ -320,27 +399,44 @@ impl Reassembler {
             digest: packet[72..104].try_into().unwrap(),
         };
         if sequence < self.next {
-            if let Some((_, prior)) = self.recent.iter().find(|(ix, _)| *ix == sequence) {
-                ensure!(
-                    *prior == identity,
-                    "conflicting duplicate visibility message"
-                );
-            }
             return Ok(true);
+        }
+        self.highest = self.highest.max(sequence.saturating_add(1));
+        if sequence - self.next >= 4096
+            || (self.pending.len() >= 256
+                && sequence != self.next
+                && !self.pending.contains_key(&sequence))
+        {
+            return Ok(true);
+        }
+        let mut discarded = None;
+        if let Some(prior) = self.pending.get(&sequence) {
+            if prior.spool.is_some() || prior.identity.kind == Kind::Gap && kind == Kind::Row {
+                return Ok(true);
+            }
+            if kind == Kind::Gap && prior.identity.kind == Kind::Row {
+                if prior.missing == 0 {
+                    return Ok(true);
+                }
+                discarded = Some(prior.missing);
+                self.allocated -= self.pending.remove(&sequence).unwrap().bytes.len();
+            }
         }
         let current = match self.pending.entry(sequence) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                ensure!(
-                    self.allocated + size <= REASSEMBLY_BYTES,
-                    "visibility reassembly memory budget exceeded"
-                );
+                if sequence != self.next && self.allocated + size > REASSEMBLY_BYTES - MAX_MESSAGE {
+                    return Ok(true);
+                }
                 self.allocated += size;
                 entry.insert(PartialMessage {
                     identity: identity.clone(),
                     bytes: vec![0; size],
                     fragments: vec![false; fragments],
                     missing: fragments,
+                    discarded,
+                    spool: None,
+                    since: Instant::now(),
                 })
             }
         };
@@ -355,6 +451,14 @@ impl Reassembler {
             slot.copy_from_slice(data);
             current.fragments[fragment] = true;
             current.missing -= 1;
+            if current.missing == 0 && sequence != self.next && self.allocated > 64 * 1024 * 1024 {
+                use std::io::Write;
+                let mut file = tempfile::tempfile()?;
+                file.write_all(&current.bytes)?;
+                self.allocated -= current.bytes.len();
+                current.bytes = Vec::new();
+                current.spool = Some(file);
+            }
         }
         Ok(true)
     }
@@ -363,22 +467,30 @@ impl Reassembler {
         if !self.pending.get(&self.next).is_some_and(|p| p.missing == 0) {
             return Ok(None);
         }
-        let p = self.pending.remove(&self.next).unwrap();
+        let mut p = self.pending.remove(&self.next).unwrap();
+        self.allocated -= p.bytes.len();
+        if let Some(mut file) = p.spool {
+            use std::io::{Read, Seek};
+            file.rewind()?;
+            file.read_to_end(&mut p.bytes)?;
+        }
         ensure!(
             Sha256::digest(&p.bytes)[..] == p.identity.digest,
             "visibility message SHA256 differs"
         );
-        self.allocated -= p.bytes.len();
+
         let kind = p.identity.kind;
+        if kind == Kind::Gap {
+            let mut gap: Gap = serde_json::from_slice(&p.bytes)?;
+            gap.provenance["missing_fragments"] = json!(p.discarded);
+            gap.provenance["wire_sequence"] = json!(self.next.to_string());
+            p.bytes = serde_json::to_vec(&gap)?;
+        }
         if kind == Kind::End {
             ensure!(
-                self.pending.is_empty() && self.highest <= self.next,
+                self.pending.is_empty() && self.highest <= self.next + 1,
                 "more messages after terminal sequence"
             );
-        }
-        self.recent.push_back((self.next, p.identity));
-        if self.recent.len() > MESSAGE_WINDOW as usize {
-            self.recent.pop_front();
         }
         self.next += 1;
         Ok(Some(Message {
@@ -394,7 +506,13 @@ pub struct Receiver {
     packet: Vec<u8>,
     last_packet: Instant,
     gap_since: Option<Instant>,
-    seen: bool,
+
+    recording: bool,
+    retry: Option<Instant>,
+    attempts: u32,
+    pub requests: u64,
+    pub recovered: u64,
+    pub gaps: u64,
 }
 
 impl Receiver {
@@ -402,7 +520,7 @@ impl Receiver {
         manifest.validate()?;
         let key = Key::new(manifest)?;
         socket.connect(manifest.source)?;
-        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        socket.set_read_timeout(Some(Duration::from_millis(5)))?;
         Ok(Self {
             packet: vec![0; HEADER_BYTES + key.fragment + 1],
             socket,
@@ -413,49 +531,92 @@ impl Receiver {
                 highest: 0,
                 allocated: 0,
                 pending: BTreeMap::new(),
-                recent: VecDeque::new(),
             },
             last_packet: Instant::now(),
             gap_since: None,
-            seen: false,
+
+            recording: manifest.recording(),
+            retry: None,
+            attempts: 0,
+            requests: 0,
+            recovered: 0,
+            gaps: 0,
         })
     }
 
     /// A heartbeat only advances the sender frontier. It cannot hide a lost
     /// product, including an entirely missing first message or final marker.
-    pub fn poll(&mut self, startup: Duration, idle: Duration) -> Result<Option<Message>> {
-        if let Some(message) = self.assembler.pop()? {
-            self.gap_since = None;
-            return Ok(Some(message));
+    pub fn waiting(&self) -> bool {
+        self.last_packet.elapsed() > Duration::from_secs(2)
+    }
+    pub fn poll(&mut self, _startup: Duration, _idle: Duration) -> Result<Option<Message>> {
+        match self.assembler.pop() {
+            Ok(Some(message)) => {
+                if message.kind == Kind::Gap {
+                    self.gaps += 1
+                } else if self.attempts > 0 {
+                    self.recovered += 1
+                }
+                self.retry = None;
+                self.attempts = 0;
+                if self.assembler.next >= self.assembler.highest {
+                    self.gap_since = None;
+                } else if let Some(p) = self.assembler.pending.get(&self.assembler.next) {
+                    self.gap_since = Some(p.since);
+                }
+                let ack = control(&self.assembler.key, self.assembler.next, false, None);
+                for _ in 0..if message.kind == Kind::End { 5 } else { 1 } {
+                    send_datagram(&self.socket, &ack)?;
+                }
+                return Ok(Some(message));
+            }
+            Err(e) if e.to_string().contains("SHA256") => {
+                self.retry = None;
+            }
+            Err(e) => return Err(e),
+            _ => {}
         }
         match self.socket.recv(&mut self.packet) {
-            Ok(n) if self.assembler.accept(&self.packet[..n])? => {
-                self.last_packet = Instant::now();
-                self.seen = true;
-            }
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
+            Ok(n) => match self.assembler.accept(&self.packet[..n]) {
+                Ok(true) => {
+                    self.last_packet = Instant::now();
+                }
+                Err(e) if e.to_string().contains("conflicting") => {
+                    let seq = u64::from_le_bytes(self.packet[56..64].try_into().unwrap());
+                    if let Some(p) = self.assembler.pending.remove(&seq) {
+                        self.assembler.allocated -= p.bytes.len();
+                    }
+                }
+                Err(e) => return Err(e),
+                _ => {}
+            },
+            Err(e) if transient(&e) => {}
             Err(e) => return Err(e).context("visibility receive"),
         }
-        if self.assembler.highest > self.assembler.next || !self.assembler.pending.is_empty() {
-            let since = self.gap_since.get_or_insert_with(Instant::now);
-            ensure!(
-                since.elapsed() < idle,
-                "missing visibility message or fragments at sequence {}",
-                self.assembler.next
-            );
+        let a = &self.assembler;
+        if a.highest > a.next {
+            let partial = a.pending.get(&a.next);
+            if partial.is_some_and(|p| p.missing == 0) {
+                return Ok(None);
+            }
+            let since = self.gap_since.get_or_insert_with(|| {
+                partial
+                    .or_else(|| a.pending.first_key_value().map(|(_, v)| v))
+                    .map_or_else(Instant::now, |p| p.since)
+            });
+            let delay = if self.recording { 20 } else { 250 };
+            let retry = (20u64 << self.attempts.min(4)).min(250);
+            if since.elapsed() >= Duration::from_millis(delay)
+                && self
+                    .retry
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(retry))
+            {
+                send_datagram(&self.socket, &control(&a.key, a.next, true, partial))?;
+                self.requests += 1;
+                self.attempts += 1;
+                self.retry = Some(Instant::now());
+            }
         }
-        ensure!(
-            self.last_packet.elapsed() < if self.seen { idle } else { startup },
-            "visibility source timed out before terminal message at sequence {}",
-            self.assembler.next
-        );
         Ok(None)
     }
 }
@@ -494,6 +655,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_row_nack_sends_only_the_requested_fragment() {
+        let key = fixture().key;
+        let tx = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let rx = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        rx.connect(tx.local_addr().unwrap()).unwrap();
+        tx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut ledger = Ledger::new(4096).unwrap();
+        let bytes = vec![7; 1536];
+        let header = key.header(Kind::Row, 0, &bytes);
+        ledger.insert(Kind::Row, header, bytes, Some(Gap {
+            start: 0, end: 1, dump: 0, provenance: json!({}),
+        })).unwrap();
+        let mut request = control(&key, 0, true, None);
+        request.extend_from_slice(&1u32.to_le_bytes());
+        let hash = Sha256::digest([&request[..72], &request[104..]].concat());
+        request[72..104].copy_from_slice(&hash);
+        rx.send(&request).unwrap();
+        let state = Mutex::new(TxState::default());
+        ledger.feedback(&tx, &key, &state).unwrap();
+        assert_eq!(state.lock().repairs, 1);
+        let mut buf = [0; 1024];
+        assert_eq!(rx.recv(&mut buf).unwrap(), HEADER_BYTES + 512);
+        assert_eq!(&buf[68..72], &1u32.to_le_bytes());
+    }
+
     fn fixture() -> Reassembler {
         Reassembler {
             key: Key {
@@ -506,7 +695,6 @@ mod tests {
             highest: 0,
             allocated: 0,
             pending: BTreeMap::new(),
-            recent: VecDeque::new(),
         }
     }
 
@@ -557,6 +745,19 @@ mod tests {
     }
 
     #[test]
+    fn stale_stream_and_large_hole_cannot_poison_the_prefix() {
+        let mut rx = fixture();
+        let mut old = rx.key.header(Kind::Heartbeat, 100, &[]);
+        old[8] ^= 1;
+        assert!(!rx.accept(&old).unwrap());
+        assert_eq!(rx.highest, 0);
+        assert!(rx
+            .accept(&rx.key.header(Kind::Heartbeat, 345, &[]))
+            .unwrap());
+        assert_eq!(rx.highest, 345);
+        assert_eq!(rx.next, 0);
+    }
+    #[test]
     fn missing_whole_first_message_surfaces_even_with_live_heartbeats() {
         let source = bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let sink = bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -571,16 +772,23 @@ mod tests {
             packet: vec![0; 1500],
             last_packet: timing,
             gap_since: None,
-            seen: false,
+
+            recording: true,
+            retry: None,
+            attempts: 0,
+            requests: 0,
+            recovered: 0,
+            gaps: 0,
         };
         for _ in 0..100 {
             source
                 .send_to(&rx.assembler.key.header(Kind::Heartbeat, 1, &[]), address)
                 .unwrap();
-            if let Err(error) = rx.poll(Duration::from_secs(1), Duration::from_millis(20)) {
-                assert!(error
-                    .to_string()
-                    .contains("missing visibility message or fragments at sequence 0"));
+            assert!(rx
+                .poll(Duration::from_secs(1), Duration::from_millis(20))
+                .unwrap()
+                .is_none());
+            if rx.requests > 0 {
                 return;
             }
             thread::sleep(Duration::from_millis(2));
