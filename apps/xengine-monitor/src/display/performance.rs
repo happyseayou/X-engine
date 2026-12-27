@@ -98,9 +98,16 @@ impl Snapshot {
         let routes = sample["route_depths"].as_array().map(Vec::len).unwrap_or(0);
         // Mapped mode allocates one equal-size IQ ring per route.
         let bytes = routes as u64 * xengine_protocol::PAYLOAD_BYTES as u64;
-        let slots = locked
-            .filter(|n| bytes > 0 && *n > 0 && n % bytes == 0)
-            .map(|n| n / bytes);
+        let verbs = b["receive_startup"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["rx_backend"] == "verbs_raw"));
+        let slots = num(&sample["route_capacity"])
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                locked
+                    .filter(|n| !verbs && bytes > 0 && *n > 0 && n % bytes == 0)
+                    .map(|n| n / bytes)
+            });
         let period = num(&b["sample_rate_hz"])
             .and_then(|rate| u32::try_from(rate).ok())
             .and_then(xengine_protocol::stage32_spectrum_rate_hz)
@@ -136,7 +143,7 @@ impl Snapshot {
             metrics["faults"] = sample["delta"]["process_minor"].clone();
         }
         let detail = json!({
-            "state":b["state"],"valid":real,"gpu_name":c["device_name"],"roles":roles,"batch":c["gpu_batch"],
+            "received":b["packets"],"verbs":verbs,"ring_drops":b["receive_integrity"]["user_ring_drops"],"state":b["state"],"valid":real,"gpu_name":c["device_name"],"roles":roles,"batch":c["gpu_batch"],
             "budget_ms":budget,"integration_ms":integration,"capacity":slots,"routes":routes,"ports":network.keys().collect::<Vec<_>>(),
             "high_water":p["maximum_route_high_water"],"coverage":c["coverage"],
             "gpu_max":d["max_gpu_ms"],"release_max":d["max_release_interval_ms"],
@@ -182,16 +189,39 @@ impl Snapshot {
                 }
             }
         }
-        let mut total = Some(0.);
-        for (name, v) in &self.net {
-            let prev = old.net.get(name);
-            let change = |key: &str| delta(num(&v[key]), prev.and_then(|p| num(&p[key])));
-            let gbps = divide(change("rx_bytes"), dt).map(|n| n * 8e-9);
-            row["ports"][name] = json!(gbps);
-            total = total.zip(gbps).map(|(a, b)| a + b);
+        let physical = self.detail["verbs"] == true;
+        if physical != (old.detail["verbs"] == true)
+            || self.net.is_empty()
+            || !self.net.keys().eq(old.net.keys())
+        {
+            return row;
         }
-        if !self.net.is_empty() && self.net.keys().eq(old.net.keys()) {
-            row["gbps"] = json!(total);
+        let change =
+            |name: &str, key: &str| delta(num(&self.net[name][key]), num(&old.net[name][key]));
+        let total = |key: &str| {
+            self.net
+                .keys()
+                .try_fold(0u64, |n, name| n.checked_add(change(name, key)?))
+        };
+        let (bytes, packets, drops) = if physical {
+            ("rx_bytes_phy", "rx_packets_phy", "rx_discards_phy")
+        } else {
+            ("rx_bytes", "rx_packets", "rx_dropped")
+        };
+        for name in self.net.keys() {
+            row["ports"][name] = json!(divide(change(name, bytes), dt).map(|n| n * 8e-9));
+            row["port_drops"][name] = json!(change(name, drops));
+        }
+        row["gbps"] = json!(divide(total(bytes), dt).map(|n| n * 8e-9));
+        row["port_pps"] = json!(divide(total(packets), dt));
+        row["port_discards"] = json!(total(drops));
+        row["ring_drops"] = json!(delta(
+            num(&self.detail["ring_drops"]),
+            num(&old.detail["ring_drops"])
+        ));
+        if physical {
+            row["crc_errors"] = json!(total("rx_crc_errors_phy"));
+            row["no_buffer"] = json!(total("rx_out_of_buffer"));
         }
         row
     }
@@ -398,13 +428,13 @@ pub(super) fn start() -> (mpsc::Sender<Snapshot>, Store) {
     tokio::spawn(async move {
         let mut prev = None;
         let mut host = Host::default();
-        while let Some(mut s) = rx.recv().await {
+        while let Some(s) = rx.recv().await {
             let mut row = s.point(prev.as_ref());
             let topology = host.topology.take();
             let next = tokio::task::spawn_blocking(move || Host::sample(topology))
                 .await
                 .unwrap_or_default();
-            let mut details = s.detail.take();
+            let mut details = s.detail.clone();
             next.fill(&host, &mut row, &mut details);
             host = next;
             if let Some((_, v)) = device
@@ -425,6 +455,34 @@ pub(super) fn start() -> (mpsc::Sender<Snapshot>, Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbs_counts_physical_ports_and_reports_gaps() {
+        let status = json!({"receive_startup":[{"rx_backend":"verbs_raw"}],
+            "compute":{"diagnostics":{"latest_sample":{"route_capacity":131072}}}});
+        let mut net = Map::new();
+        for name in ["a", "b"] {
+            net.insert(
+                name.into(),
+                json!({"rx_bytes":"0","rx_bytes_phy":"9007199254740993","rx_discards_phy":"120"}),
+            );
+        }
+        let a = Snapshot::new(&status, &net);
+        assert_eq!(a.detail["capacity"], 131072);
+        let mut b = Snapshot::new(&status, &net);
+        b.at = a.at + Duration::from_secs(1);
+        b.net.get_mut("b").unwrap()["rx_bytes_phy"] = json!("9007199379740993");
+        b.net.get_mut("a").unwrap()["rx_discards_phy"] = json!("123");
+        let row = b.point(Some(&a));
+        assert_eq!(row["gbps"], 1.);
+        assert_eq!(row["port_discards"], 3);
+        assert_eq!(row["port_drops"]["b"], 0);
+        assert!(row["no_buffer"].is_null());
+        b.net.get_mut("a").unwrap()["rx_discards_phy"] = json!("1");
+        b.net.get_mut("b").unwrap()["rx_bytes_phy"] = Value::Null;
+        let row = b.point(Some(&a));
+        assert!(row["gbps"].is_null() && row["port_discards"].is_null());
+    }
 
     fn fixture() -> Snapshot {
         let backend = json!({"state":"RECEIVING","valid_data":true,"running":true,

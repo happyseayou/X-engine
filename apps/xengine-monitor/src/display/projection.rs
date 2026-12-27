@@ -137,6 +137,13 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
             }
         }
     }
+    if source["receive_startup"].as_array().is_some_and(|rows| rows.iter().any(|r| r["rx_backend"] == "verbs_raw")) {
+        backend["receive_integrity"]["rx_backend"] = json!("verbs_raw");
+        let coverage = &source["compute"]["coverage"];
+        if source["valid_data"] == true && coverage["window_ready"] == true {
+            backend["receive_integrity"]["rolling_minimum"] = coverage["minimum_block_baseline_fraction"].clone();
+        }
+    }
     backend["block_count"] = json!(source["owned_blocks"].as_array().map(Vec::len));
     let boards = if f_view(selection) && !low(selection) {
         state

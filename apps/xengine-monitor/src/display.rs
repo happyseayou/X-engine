@@ -1,6 +1,7 @@
 //! Independent bounded display transport. Upstream GETs are allowlisted here;
 //! browser selections never become managed actions or Board hardware reads.
 mod projection;
+mod network;
 mod performance;
 mod calibrated;
 mod spur;
@@ -193,18 +194,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
                     .await
                 }
             };
-            let interfaces=value["receive_startup"].as_array().into_iter().flatten().filter_map(|r|r["interface"].as_str()).collect::<std::collections::BTreeSet<_>>();
-            let mut network=serde_json::Map::new();
-            for name in interfaces {
-                if name.is_empty() || !name.bytes().all(|c|c.is_ascii_alphanumeric()||b"_-.:".contains(&c)){continue;}
-                let mut fields=serde_json::Map::new();
-                for counter in ["rx_packets","rx_bytes","rx_dropped","rx_errors","rx_missed_errors"] {
-                    if let Ok(v)=tokio::fs::read_to_string(format!("/sys/class/net/{name}/statistics/{counter}")).await {
-                        if let Ok(n)=v.trim().parse::<u64>(){fields.insert(counter.into(),json!(n.to_string()));}
-                    }
-                }
-                fields.insert("scope".into(),json!("OS interface lifetime; includes unselected traffic"));network.insert(name.into(),Value::Object(fields));
-            }
+            let network = network::read(&value).await;
             // A slow system read must never hold up the shared display cache.
             if let Ok(slot) = samples.try_reserve() {
                 slot.send(performance::Snapshot::new(&value, &network));

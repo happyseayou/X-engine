@@ -13,6 +13,8 @@ const labels = {
   age_ms: '年龄 / ms', temperature_c: '温度 / °C', watchdog_healthy: '看门狗健康',
   watchdog_updated_at_unix_ms: '看门狗更新时间 / Unix ms', flags: '标志', quality: '质量',
   kernel_drops: '内核丢弃', user_ring_drops: '用户环丢弃', packets: '接收包数',
+  source: '计数来源', scope: '统计范围', rx_bytes_phy: '物理口接收字节', rx_packets_phy: '物理口接收包数',
+  rx_discards_phy: '物理口累计丢弃', rx_crc_errors_phy: '累计 CRC 错误', rx_out_of_buffer: '累计无缓冲',
   rx_packets: '接收包数', rx_bytes: '接收字节', rx_errors: '接收错误',
   rx_dropped: '接收丢弃', rx_missed_errors: '漏收', tx_packets: '发送包数',
   tx_bytes: '发送字节', latest_sample0: '最新 sample0', approved: '已批准', loaded: '已加载',

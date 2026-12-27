@@ -97,7 +97,18 @@ function descriptions(now) {
     net: {
       value:now.gbps, extra:'X 处理 '+fmt(finite(now.pps)?now.pps/1e6:null,3)+' Mpps',
       traces:[trace('gbps','总接收',teal),...ports.map((port,i)=>trace(r=>r.ports?.[port],port,colours[1+i%4],2,i%2===1))],
-      caption:[['数据口',ports.length || '—'],['统计范围','含未选频块'],['X 积分',fmt(details.integration_ms,2)+' ms']]
+      caption:[['计数来源',details.verbs?'网卡物理口':'系统接口'],['统计范围','含未选频块'],['X 积分',fmt(details.integration_ms,2)+' ms']]
+    },
+    loss: {
+      value:now.port_discards, extra:details.verbs?'物理口丢弃':'系统接口丢弃',
+      traces:[trace('port_discards','端口丢弃',rose,0), trace('ring_drops','用户环',amber,0),
+        ...(details.verbs?[trace('no_buffer','无缓冲',lilac,0),trace('crc_errors','CRC 错误',blue,0)]:[])],
+      caption:ports.map(port=>[port,count(now.port_drops?.[port])+' 包'])
+    },
+    packets: {
+      value:finite(now.pps)?now.pps/1e6:null, extra:'X 实收',
+      traces:[trace(r=>finite(r.port_pps)?r.port_pps/1e6:null,'端口全部',blue,3),trace(r=>finite(r.pps)?r.pps/1e6:null,'X 实收',teal,3,true)],
+      caption:[['X 累计收包',count(details.received)],['用户环累计丢弃',count(details.ring_drops)]]
     },
     timing: {
       value:now.gpu_mean, extra:count(details.batch)+' 谱 / 批',
@@ -124,7 +135,7 @@ function draw(card, spec, picked, stale) {
   const {ctx,w,h}=chart;
   const shown = picked || rows.at(-1);
   const label = card.querySelector('.perf-reading b');
-  text(label, fmt(stale ? null : spec.value,2));
+  text(label, fmt(stale ? null : spec.value,card.dataset.plot==='loss'?0:card.dataset.plot==='packets'?3:2));
   text(card.querySelector('.perf-extra'), stale ? '—' : spec.extra);
   card.querySelector('.perf-traces').replaceChildren(...spec.traces.map(tr=>{
     const el=node('span'), icon=node('i');
@@ -282,7 +293,7 @@ function renderHealth(d, now) {
     ['诊断漏批',count(d.missed),Number(d.missed)>0],
     ['UVM 轻缺页 / 周期',count(now.uvm)],
     ['X 轻缺页 / 周期',count(now.faults)],
-    ['内核冻结',count(d.freeze),Number(d.freeze)>0]
+    d.verbs?['无缓冲 / 周期',count(now.no_buffer),now.no_buffer>0]:['内核冻结',count(d.freeze),Number(d.freeze)>0]
   ];
   $('#perfHealth').replaceChildren(...values.map(([label,v,bad])=>{
     const el=node('div'); el.append(node('dt',label),node('dd',v,bad?'bad':'')); return el;
@@ -320,6 +331,9 @@ function paint() {
   if (d.valid && !d.telemetry_fresh) warnings.push('批次诊断未更新');
   if (d.error) warnings.push('诊断异常 '+d.error);
   if (d.coverage?.coverage_alert) warnings.push('滚动覆盖率不足');
+  if (d.verbs && rows.length>1 && !finite(now.gbps)) warnings.push('网卡物理带宽暂无连续读数');
+  if (d.verbs && rows.length>1 && !finite(now.port_discards)) warnings.push('物理口丢弃计数不可用');
+  if (rows.some(r=>r.port_discards>0 || r.ring_drops>0 || r.no_buffer>0 || r.crc_errors>0)) warnings.push('所选时段出现接收丢弃或硬件错误');
   if (ratio(now.peak)>25) warnings.push('队列峰值超过 25%');
   if (Number(d.missed)>0) warnings.push('诊断存在漏批');
   if (d.capturing) warnings.push('正在保存队列异常现场');
@@ -424,8 +438,9 @@ $('#perfExport').onclick=()=>{
   if (!rows.length) return;
   const ports=details.ports || [];
   const keys=['cpu','gpu','memory','write','gbps','pps','gpu_mean','gpu_last','prepare','integrate','lock','wait','release','depth','peak','uvm','faults','gpu_total_ms','batch_count'];
-  const fields=['unix_ms','valid','cpu_pct','gpu_pct','memory_pct','write_MiB_s','rx_Gbit_s','x_packets_s','mean_gpu_ms','last_gpu_ms','prepare_ms','integration_ms','view_lock_ms','wait_ms','release_ms','route_depth_packets','route_peak_packets','uvm_minor_delta','x_minor_delta','gpu_total_ms','batch_count',...ports.map(p=>'rx_Gbit_s_'+p)];
-  const lines=rows.map(r=>[r.t,r.valid,...keys.map(k=>r[k]),...ports.map(p=>r.ports?.[p])].join(','));
+  keys.push('port_pps','port_discards','ring_drops','no_buffer','crc_errors');
+  const fields=['unix_ms','valid','cpu_pct','gpu_pct','memory_pct','write_MiB_s','rx_Gbit_s','x_packets_s','mean_gpu_ms','last_gpu_ms','prepare_ms','integration_ms','view_lock_ms','wait_ms','release_ms','route_depth_packets','route_peak_packets','uvm_minor_delta','x_minor_delta','gpu_total_ms','batch_count','port_packets_s','port_discards_delta','user_ring_drops_delta','no_buffer_delta','crc_errors_delta',...ports.map(p=>'rx_Gbit_s_'+p),...ports.map(p=>'discards_delta_'+p)];
+  const lines=rows.map(r=>[r.t,r.valid,...keys.map(k=>r[k]),...ports.map(p=>r.ports?.[p]),...ports.map(p=>r.port_drops?.[p])].join(','));
   const href=URL.createObjectURL(new Blob([[fields.join(','),...lines].join('\n')],{type:'text/csv;charset=utf-8'}));
   const a=node('a');a.download='xengine-'+JSON.parse(identity)[1]+'-'+rows.at(-1).t+'.csv';a.href=href;a.click();
   setTimeout(()=>URL.revokeObjectURL(href),1000);

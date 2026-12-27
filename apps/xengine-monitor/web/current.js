@@ -1347,7 +1347,8 @@ function counters(id, rows) {
       box.append(name, document.createElement('b'));
     }
   }
-  rows.forEach(([, value, alarm], i) => {
+  rows.forEach(([label, value, alarm], i) => {
+    if (box.children[2*i].textContent !== label) box.children[2*i].textContent = label;
     const field = box.children[2*i+1];
     const text = String(value ?? '—');
     if (field.textContent !== text) field.textContent = text;
@@ -1388,11 +1389,18 @@ function health(value) {
   renderRecordingStatus();
   put('blocks', status?.owned_blocks?.join(', ') || (finite(status?.block_count) ? status.block_count + ' 频块' : '—'));
   const counts = receiveCounters(status);
-  put('kernel', counts.kernel ?? '—');
+  const integrity = status?.receive_integrity;
+  const verbs = integrity?.rx_backend === 'verbs_raw' || status?.receive_startup?.some(r => r.rx_backend === 'verbs_raw');
+  const minimum = integrity?.rolling_minimum;
+  const lossLabel = verbs ? '滚动最低覆盖率' : '内核丢弃';
+  const lossValue = verbs ? (finite(minimum) ? (minimum*100).toFixed(5)+'%' : '—') : counts.kernel;
+  put('kernelLabel', lossLabel);
+  put('kernel', lossValue ?? '—');
   put('ring', counts.ring ?? '—');
-  for (const key of ['kernel', 'ring']) $(key).classList.toggle('bad', Number(counts[key]) > 0);
+  $('kernel').classList.toggle('bad', verbs ? finite(minimum) && minimum < 1 : Number(counts.kernel)>0);
+  $('ring').classList.toggle('bad', Number(counts.ring)>0);
   $('receiveState').classList.toggle('healthy', state === 'RECEIVING' && !!status.valid_data);
-  counters('receiveLoss', [['接收包数', counts.received], ['内核丢弃', counts.kernel, true], ['用户环丢弃', counts.ring, true]]);
+  counters('receiveLoss', [['接收包数', counts.received], [lossLabel, lossValue, !verbs], ['用户环丢弃', counts.ring, true]]);
   put('integrity', `重复 / 迟到 ${counts.duplicates ?? '—'} · 隔离 ${counts.quarantined ?? '—'} · 预声明预滚动 ${counts.preroll ?? '—'}`);
   const display = status?.display;
   counters('displayLoss', [['产品丢弃', display?.dropped_products, true], ['预览包丢弃', display?.dropped_packets, true]]);

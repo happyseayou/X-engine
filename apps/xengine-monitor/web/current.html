@@ -41,7 +41,7 @@
     <div>接收 <b id="receiveState">—</b></div>
     <div>来源 <b id="origin">—</b></div>
     <div><span id="ageLabel">数据年龄</span> <b id="age">—</b></div>
-    <div>内核丢弃 <b id="kernel">—</b></div>
+    <div><span id="kernelLabel">内核丢弃</span> <b id="kernel">—</b></div>
     <div>用户环丢弃 <b id="ring">—</b></div>
   </div>
 </header>
@@ -545,9 +545,21 @@
       </article>
       <div class="perf-panels">
         <article class="perf-plot" data-plot="net">
-          <div class="perf-heading"><h3 title="数据网口的系统计数差分，包含未选频块。X 处理速率仅计实际消费的包。">数据口接收</h3><div class="perf-reading"><b>—</b> <span>Gbit/s</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-heading"><h3 title="数据网口字节计数差分，包含未选频块。X 处理速率仅计实际消费的包。">数据口接收</h3><div class="perf-reading"><b>—</b> <span>Gbit/s</span></div><span class="perf-extra muted"></span></div>
           <div class="perf-traces"></div>
           <canvas tabindex="0" role="img" aria-label="数据口接收趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="loss">
+          <div class="perf-heading"><h3 title="每个采样周期的计数增量。网卡丢弃、缓冲耗尽、CRC 错误与用户环丢弃分别统计，不能相加推算科学缺样。">接收丢弃</h3><div class="perf-reading"><b>—</b> <span>包 / 周期</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="接收丢弃趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="packets">
+          <div class="perf-heading"><h3 title="端口含未选频块，X 只统计接收器处理的包。两者之差不能作为丢包数。">接收包速率</h3><div class="perf-reading"><b>—</b> <span>Mpps</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="接收包速率趋势，左右方向键查看各秒读数"></canvas>
           <div class="perf-caption"></div>
         </article>
         <article class="perf-plot" data-plot="timing">
@@ -557,7 +569,7 @@
           <div class="perf-caption"></div>
         </article>
         <article class="perf-plot" data-plot="ring">
-          <div class="perf-heading"><h3 title="各路取最大值。峰值为诊断采样周期内的最高深度。占用按锁页 IQ 字节数、每包载荷和路由数换算。">用户态队列</h3><div class="perf-reading"><b>—</b> <span>%</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-heading"><h3 title="各路取最大值。峰值为诊断采样周期内的最高深度。容量取自接收器报告的单路包数。">用户态队列</h3><div class="perf-reading"><b>—</b> <span>%</span></div><span class="perf-extra muted"></span></div>
           <div class="perf-traces"></div>
           <canvas tabindex="0" role="img" aria-label="用户态队列趋势，左右方向键查看各秒读数"></canvas>
           <div class="perf-caption"></div>

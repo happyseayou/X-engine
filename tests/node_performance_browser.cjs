@@ -64,11 +64,13 @@ const base='http://127.0.0.1:18977';
         const stamp=t-n*1000;if(stamp<=after)continue;
         const j=stamp/1000, a=Math.sin(j*1.7), b=Math.cos(j*.3), v=(j%17===0?1:0);
         rows.push({t:String(stamp),valid:true,cpu:24+a*3,gpu:15+b*5,memory:34+a/15,write:v*200,
+          port_pps:1250000,port_discards:3,ring_drops:0,no_buffer:1,crc_errors:0,
+          port_drops:{enP2p1s0f1np1:1,enp1s0f0np0:2},
           gpu_last:6+a/4,gpu_mean:6+a/5,gbps:168+a,pps:1250000,ports:{enP2p1s0f1np1:84+a/2,enp1s0f0np0:84+a/2},
           depth:Math.round(2000+b*1100),peak:Math.round(5012+a*400),prepare:2+a/6,integrate:.3+a/10,
           release:52.4+v*3+b,wait:45+a,lock:.00014,uvm:0,faults:18});
       }
-      const latest={...history.latest,ports:['enP2p1s0f1np1','enp1s0f0np0'],gpu:{name:'Offline GPU',temperature:64,power:24},
+      const latest={...history.latest,verbs:true,ports:['enP2p1s0f1np1','enp1s0f0np0'],gpu:{name:'Offline GPU',temperature:64,power:24},
         disk_free:1290,disk_gib:3700,mem_available:82,mem_gib:122,gpu_max:14.5,release_max:63.6,
         incident_count:0,missed:'0',prepared:0,prepared_limit:8,freeze:'0',high_water:6700,roles:{5:'rx-0',6:'rx-1',17:'prepare',18:'compute'},
         cores:Object.fromEntries(Array.from({length:20},(_,i)=>[i,(i*13)%84])),
@@ -88,6 +90,10 @@ const base='http://127.0.0.1:18977';
     });
     await page.click('[data-duration="300"]');
     await page.waitForSelector('[data-kind=little] [data-cpu="12"] .core-pin');
+    assert.equal(await page.locator('[data-plot=loss] .perf-reading b').innerText(),'3');
+    assert.match(await page.locator('[data-plot=loss] .perf-caption').innerText(),/enp1s0f0np0 2 包/);
+    assert.match(await page.locator('#perfAlert').innerText(),/接收丢弃/);
+    assert.equal(await page.locator('[data-plot=packets] .perf-reading b').innerText(),'1.250');
     for(const kind of ['little','big']) assert.equal(await page.locator('[data-kind='+kind+'] [data-cpu]').count(),10);
     assert.match(await page.locator('[data-kind=little] header').innerText(),/Cortex-A725/);
     assert.match(await page.locator('[data-kind=big] header').innerText(),/Cortex-X925/);
@@ -108,6 +114,7 @@ const base='http://127.0.0.1:18977';
     assert.match(label,/已暂停/);
     const [download]=await Promise.all([page.waitForEvent('download'),page.click('#perfExport')]);
     const csv=fs.readFileSync(await download.path(),'utf8');
+    assert.match(csv,/port_discards_delta,user_ring_drops_delta/);
     assert.ok(csv.includes('mean_gpu_ms') && csv.split('\n').length>=300);
     await page.click('#pause');
     for (const width of [1280,1024,768,390]) {
