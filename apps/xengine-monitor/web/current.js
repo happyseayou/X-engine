@@ -1400,7 +1400,7 @@ function health(value) {
   $('kernel').classList.toggle('bad', verbs ? finite(minimum) && minimum < 1 : Number(counts.kernel)>0);
   $('ring').classList.toggle('bad', Number(counts.ring)>0);
   $('receiveState').classList.toggle('healthy', state === 'RECEIVING' && !!status.valid_data);
-  counters('receiveLoss', [['接收包数', counts.received], [lossLabel, lossValue, !verbs], ['用户环丢弃', counts.ring, true]]);
+  counters('receiveLoss', [['接收包数', counts.received], [lossLabel, lossValue, !verbs], ['用户环丢弃', counts.ring, true], ['异常包隔离', integrity?.anomalies?.total, true]]);
   put('integrity', `重复 / 迟到 ${counts.duplicates ?? '—'} · 隔离 ${counts.quarantined ?? '—'} · 预声明预滚动 ${counts.preroll ?? '—'}`);
   const display = status?.display;
   counters('displayLoss', [['产品丢弃', display?.dropped_products, true], ['预览包丢弃', display?.dropped_packets, true]]);

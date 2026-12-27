@@ -11,6 +11,9 @@ pub(super) struct RouteRing {
     pub route: xengine_config::node::Route,
     pub ring: Arc<Ring>,
     delta: i128,
+    pub(super) group_size: usize,
+    pub(super) anomalies: Option<Arc<anomaly::Anomalies>>,
+    rejected_until: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -397,6 +400,37 @@ mod tests {
         }
     }
     #[test]
+    fn bounded_isolation_keeps_other_routes_and_recovers_after_repeated_bad_models() {
+        let (c,a)=fixture(2,1,0,false);
+        let mut rings=allocate(&c,8192).unwrap();
+        let stats=Arc::new(anomaly::Anomalies::default());
+        let approved=approvals::PacketApprovals::new(&c,&a).unwrap();
+        for (i,r) in Arc::get_mut(&mut rings).unwrap().iter_mut().enumerate() {
+            r.anomalies=Some(stats.clone());
+            for t in 0..18 {
+                let p=packet(&c,&a[r.route.board_id as usize],r.route.block_index,3416+t*4096);
+                let (mut h,payload)=Header::decode_datagram(&p.bytes).unwrap();
+                if i==0 && t<16 {h.model_tag+=1;}
+                if i==0 && t==16 {h.correction_flags=2;}
+                r.ring.push(h,payload).unwrap();
+            }
+        }
+        let mut first=3416;
+        for n in [16,1,1] {
+            let batch=select_batch(&rings,4096,&c,&approved,first,18,3416+18*4096,&BTreeSet::new()).unwrap();
+            assert_eq!(batch.spectra,n);
+            for (i,h) in batch.headers.iter().enumerate() {
+                assert_eq!(h.is_none(),if n==16 {i==0} else {first==3416+16*4096 && i%2==0});
+                rings[i].ring.advance(batch.consumed[i]);
+            }
+            first+=4096*n as u64;
+        }
+        assert_eq!(stats.status()["by_reason"]["model"],"16");
+        assert_eq!(stats.status()["by_reason"]["block_context"],(rings.len()/2).to_string());
+        assert!(rings.iter().all(|r|r.ring.len()==0));
+    }
+
+    #[test]
     fn batch_rejects_frequency_identity_and_common_grid_disagreement() {
         for grid_error in [false, true] {
             let (c, a) = fixture(1, 1, 0, false);
@@ -460,6 +494,9 @@ fn allocate_routes(c:&Contract,slots:usize,dma:bool,format:impl Fn(u16)->Result<
                 .clone();
             rings.push(RouteRing {
                 route,
+                group_size:1usize<<format(b.board_id)?,
+                anomalies:None,
+                rejected_until:Default::default(),
                 ring: Arc::new(Ring::allocate(slots,format(b.board_id)?,dma)?),
                 delta: i128::from(decimal(&b.common_anchor_sample0)?)
                     - i128::from(decimal(&b.local_anchor_sample0)?),
@@ -530,6 +567,8 @@ fn continuous_tail(
     rings.iter().enumerate().all(|(i, r)| {
         let Some(first) = first_headers[i].as_ref() else { return false };
         let Some(end) = starts[i].checked_add(count as u64) else { return false };
+        // A packed packet crossing the end must also pass its remaining slots.
+        let end=end.next_multiple_of(r.group_size as u64);
         if r.ring.producer.load(Ordering::Acquire) < end { return false; }
         let expected = packet_context(first);
         let mut sample = first.sample0;
@@ -573,8 +612,10 @@ fn select_batch_from(
     // The reference context is fixed for the entire batch. Construct it once
     // per route instead of rebuilding its full identity for every spectrum.
     let mut first_context=vec![None;rings.len()];
+    let mut rejected=Vec::new();
     let origin=decimal(&c.start_sample0)?;
     for t in 0..maximum {
+        rejected.clear();
         let time = first
             .checked_add(t as u64 * stride)
             .context("batch time overflow")?;
@@ -599,17 +640,32 @@ fn select_batch_from(
                     return Ok(result);
                 }
                 if common == time {
-                    if t == 0 || Some(packet_context(&h)) != first_context[i] {
-                        approved.validate_packet(&h)?;
-                        changed = true;
-                    } else {
-                        // The first header established this exact identity and
-                        // immutable approved bounds. Check changing data time
-                        // without re-hashing both model histories per packet.
-                        ensure!(
-                            within_execution_bounds(&h),
-                            "packet leaves its approved execution bounds"
-                        );
+                    let index=starts[i]+result.consumed[i] as u64;
+                    let mut failure=None;
+                    if t == 0 || Some(packet_context(&h)) != first_context[i] || !within_execution_bounds(&h) {
+                        if let Err(e)=approved.validate_packet(&h) {failure=Some((h,e));}
+                        changed |= failure.is_none();
+                    }
+                    // Slow path only. Never credit an earlier subslot of a malformed group.
+                    if r.group_size>1 && (t==0 || h.time_index==0) && failure.is_none() {
+                        for offset in 1..r.group_size-h.time_index as usize {
+                            let sub=r.ring.header_at(index+offset as u64).context("partial published group")?;
+                            if let Err(e)=approved.validate_packet(&sub) {failure=Some((sub,e));break;}
+                        }
+                    }
+                    if let Some((bad,error))=failure {
+                        let Some(stats)=&r.anomalies else {return Err(error)};
+                        // Finish the valid prefix first. Consume the rejected cell without
+                        // ever mapping it into the GPU scatter list.
+                        changed |= result.headers[i].is_some();
+                        let skip=r.group_size-h.time_index as usize;
+                        let end=index+skip as u64;
+                        if r.rejected_until.swap(end,Ordering::Relaxed)<end {
+                            stats.reject(&c.observation_id,"model",Some(&bad),||
+                                anomaly::model_detail(approved,&bad,&error));
+                        }
+                        rejected.push((i,skip));
+                        continue;
                     }
                     current[i] = Some(h);
                 }
@@ -621,16 +677,31 @@ fn select_batch_from(
         }
         // Every observed block of a board must describe the same execution
         // at this common time. Missing blocks remain explicitly missing.
+        for &(i,skip) in &rejected {result.consumed[i]+=skip;}
         if t == 0 {
             for board in 0..c.boards.len() {
                 let mut reference = None;
                 for block in current.chunks(c.boards.len()) {
                     if let Some(h) = block[board] {
                         if let Some(previous) = reference {
-                            ensure!(
-                                same_context(Some(previous), Some(h)) && h.same_spectrum_group(&previous),
-                                "frequency blocks cross board execution identities/validity"
-                            );
+                            if !same_context(Some(previous), Some(h)) || !h.same_spectrum_group(&previous) {
+                                let Some(stats)=&rings[board].anomalies else {
+                                    anyhow::bail!("frequency blocks cross board execution identities/validity")
+                                };
+                                // There is no authoritative block. Mask just this board at
+                                // this time, retaining every other board's independent data.
+                                for i in (board..rings.len()).step_by(c.boards.len()) {
+                                    if let Some(slot)=current[i].take() {
+                                        let end=starts[i]+(rings[i].group_size-slot.time_index as usize) as u64;
+                                        if rings[i].rejected_until.swap(end,Ordering::Relaxed)<end {
+                                            stats.reject(&c.observation_id,"block_context",Some(&slot),||
+                                                format!("conflicting block {} vs {}; contexts {:?} vs {:?}",previous.block_index,h.block_index,packet_context(&previous),packet_context(&h)));
+                                        }
+                                        result.consumed[i]+=1;
+                                    }
+                                }
+                                break;
+                            }
                         }
                         reference = Some(h);
                     }

@@ -137,6 +137,9 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
             }
         }
     }
+    if let Some(total)=source["receive_integrity"]["anomalies"].get("total") {
+        backend["receive_integrity"]["anomalies"]["total"]=total.clone();
+    }
     if source["receive_startup"].as_array().is_some_and(|rows| rows.iter().any(|r| r["rx_backend"] == "verbs_raw")) {
         backend["receive_integrity"]["rx_backend"] = json!("verbs_raw");
         let coverage = &source["compute"]["coverage"];

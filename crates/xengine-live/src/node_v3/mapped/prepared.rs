@@ -274,6 +274,60 @@ mod tests {
         assert!(rings.iter().all(|r|r.ring.len()==0));
     }
     #[test]
+    fn rejected_model_group_is_one_packet_and_resumes_on_the_exact_grid() {
+        for format in 0..=2 {
+            let (c,_,mut a,mut config,view)=setup();
+            for b in &mut a {
+                b.payload_format=format;
+                if format!=0 {b.scale_id=0x76543210;b.scale_mode=0x101;}
+            }
+            let width=1usize<<format;
+            let mut rings=allocate_native(&c,8192,&a).unwrap();
+            let stats=view.lock().anomalies.clone();
+            config.gpu_batch=3;
+            for (i,r) in Arc::get_mut(&mut rings).unwrap().iter_mut().enumerate() {
+                r.anomalies=Some(stats.clone());
+                for t in (0..8).step_by(width) {
+                    let p=packet(&c,&a[r.route.board_id as usize],r.route.block_index,3416+t as u64*4096);
+                    let (mut h,payload)=Header::decode_datagram(&p.bytes).unwrap();
+                    h.payload_format=format;
+                    h.time_count=width as u16;
+                    h.product_id+=format;
+                    h.scale_id=a[0].scale_id;h.scale_mode=a[0].scale_mode;
+                    let headers=(0..width).map(|k|{
+                        let mut slot=h;slot.sample0+=k as u64*4096;slot.time_index=k as u16;
+                        if i==0 && t+k==3 {slot.effective_sample0=slot.sample0+4096;}
+                        slot
+                    }).collect::<Vec<_>>();
+                    r.ring.try_group(&headers,payload).unwrap();
+                }
+            }
+            let stage=Stage::start(c.clone(),rings.clone(),approvals::PacketApprovals::new(&c,&a).unwrap(),config,view).unwrap();
+            let mut samples=0;
+            while let Some(job)=stage.receive(true).unwrap() {
+                let group=job.group.as_ref().unwrap();
+                let mut index=0;
+                for part in &group.parts {
+                    for _ in 0..part.spectra {
+                        let missing=(4-width..4).contains(&samples);
+                        assert_eq!(part.headers[0].is_none(),missing);
+                        assert!(part.headers[1..].iter().all(Option::is_some));
+                        if let Some(slots)=&group.slots {
+                            assert_eq!(slots[index*rings.len()],if missing {u32::MAX} else {samples as u32});
+                        }
+                        samples+=1;index+=1;
+                    }
+                }
+                for (r,end) in rings.iter().zip(job.release_through){r.ring.release_through(end).unwrap();}
+            }
+            assert_eq!(samples,8);
+            assert_eq!(stats.status()["total"],"1");
+            assert!(stats.status()["last_warning"]["detail"].as_str().unwrap().contains("effective_sample0"));
+            assert!(rings.iter().all(|r|r.ring.len()==0));
+        }
+    }
+
+    #[test]
     fn dropping_a_full_prepared_queue_joins_the_waiting_worker() {
         let (c,rings,a,mut config,view)=setup();config.gpu_batch=1;
         for r in rings.iter() {

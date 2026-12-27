@@ -87,6 +87,10 @@ impl PacketApprovals {
         }
         Ok(Self { boards })
     }
+    /// Diagnostic only. The comparator below remains the sole authority.
+    pub fn expected_receiver(&self,h:&Header)->Option<(u64,u64,u64)> {
+        self.boards.get(&h.board_id)?.segments.get(&h.correction_id).copied()
+    }
     pub fn validate_packet(&self, h: &Header) -> Result<()> {
         let a = self.boards.get(&h.board_id).context("unapproved board")?;
         ensure!(

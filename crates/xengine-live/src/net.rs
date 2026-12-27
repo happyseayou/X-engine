@@ -35,7 +35,7 @@ impl Pool {
         if d/CELL>=self.packets || d%CELL!=768 || p.len()!=8192 {bail!("unexpected DMA payload layout");}
         Ok((d/CELL) as u32)
     }
-    fn release(&self,id:u32){self.recycle.try_send(id).expect("duplicate DMA release");}
+    pub(crate) fn release(&self,id:u32){self.recycle.try_send(id).expect("duplicate DMA release");}
 }
 pub struct Ring {
     pub(crate) pool: Option<Pool>,
@@ -305,6 +305,13 @@ impl Pending {
         }
     }
 }
+// Only errors before ownership transfers to pending/the ring may be recycled by RX.
+#[derive(Debug)]
+pub(crate) struct Rejected(pub &'static str);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for Rejected {}
 pub struct Reorder {
     next: Option<(u64, u64, u32)>,
     group_size: u64,
@@ -360,7 +367,7 @@ impl Reorder {
         if headers.len() != h.time_count as usize
             || (self.group_size != 0 && self.group_size != headers.len() as u64)
         {
-            bail!("packet grouping changed");
+            bail!(Rejected("packet grouping changed"));
         }
         self.group_size = headers.len() as u64;
         let step = stride * self.group_size;
@@ -372,17 +379,17 @@ impl Reorder {
             }
             if h.sample0 > sample {
                 if !(h.sample0 - sample).is_multiple_of(step) {
-                    bail!("off-grid packet in reorder window");
+                    bail!(Rejected("off-grid packet in reorder window"));
                 }
                 let missed = (h.sample0 - sample) / step;
                 if h.frame_id != frame.wrapping_add(missed * 16)
                     || h.seq_no != seq.wrapping_add((missed * 16) as u32)
                 {
-                    bail!("reordered frame/sequence identity mismatch");
+                    bail!(Rejected("reordered frame/sequence identity mismatch"));
                 }
                 if let Some((old_header, old_payload)) = self.pending.get(&h.sample0) {
                     if old_header != headers || old_payload.bytes(ring) != payload {
-                        bail!("conflicting duplicate SPEC packet");
+                        bail!(Rejected("conflicting duplicate SPEC packet"));
                     }
                     if let Some(pool)=&ring.pool {pool.release(pool.id(payload)?);}
                 self.duplicates += 1;
@@ -399,7 +406,7 @@ impl Reorder {
                 return self.expire(ring, stride);
             }
             if h.frame_id != frame || h.seq_no != seq {
-                bail!("frame/sequence mismatch on continuous sample0")
+                bail!(Rejected("frame/sequence mismatch on continuous sample0"))
             }
         }
         self.publish(headers, payload, ring, stride)?;
@@ -439,6 +446,7 @@ impl Reorder {
         self.next = Some((next, h.frame_id.wrapping_add(16), h.seq_no.wrapping_add(16)));
         Ok(())
     }
+    pub(crate) fn expected(&self)->Option<(u64,u64,u32)> {self.next}
     pub fn pending_headers(&self) -> Vec<Header> {
         self.pending
             .values()

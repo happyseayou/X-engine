@@ -12,6 +12,7 @@ const labels = {
   center_hz: '中心频率 / Hz', cache: '缓存', result: '读数', ams: '板载监测',
   age_ms: '年龄 / ms', temperature_c: '温度 / °C', watchdog_healthy: '看门狗健康',
   watchdog_updated_at_unix_ms: '看门狗更新时间 / Unix ms', flags: '标志', quality: '质量',
+  anomalies: '异常包隔离', by_reason: '按原因统计', last_warning: '最近告警',
   kernel_drops: '内核丢弃', user_ring_drops: '用户环丢弃', packets: '接收包数',
   source: '计数来源', scope: '统计范围', rx_bytes_phy: '物理口接收字节', rx_packets_phy: '物理口接收包数',
   rx_discards_phy: '物理口累计丢弃', rx_crc_errors_phy: '累计 CRC 错误', rx_out_of_buffer: '累计无缓冲',

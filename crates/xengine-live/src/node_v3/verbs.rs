@@ -67,7 +67,7 @@ impl Raw {
         }
         Ok(())
     }
-    fn drain(&mut self, mut cb: impl FnMut(&[u8]) -> Result<()>) -> Result<usize> {
+    fn drain(&mut self, mut cb: impl FnMut(&[u8], Option<(&Route,usize)>) -> Result<bool>) -> Result<usize> {
         if !self.active {
             return Ok(0);
         }
@@ -79,10 +79,10 @@ impl Raw {
         }
         self.last = Instant::now();
         for wc in &batch[..n as usize] {
-            let l = &mut self.lanes[wc.route as usize];
+            let l = self.lanes.get_mut(wc.route as usize).context("invalid completion route")?;
             let pool = l.ring.pool.as_ref().unwrap();
             ensure!(
-                (wc.id as usize) < pool.packets && wc.len as usize + pool.offset == 768 + 8192,
+                (wc.id as usize) < pool.packets && wc.len as usize + pool.offset <= CELL,
                 "invalid RAW_PACKET completion length {}",
                 wc.len
             );
@@ -95,7 +95,8 @@ impl Raw {
                     wc.len as usize,
                 )
             };
-            cb(wire)?;
+            // A rejected frame never reached Reorder, which otherwise owns the cell.
+            if !cb(wire,Some((&l.route,768+8192-pool.offset)))? { pool.release(wc.id); }
         }
         self.fill()?;
         Ok(n as usize)
@@ -168,9 +169,9 @@ impl Socket {
             }
         }
     }
-    pub fn drain_available(&mut self, cb: impl FnMut(&[u8]) -> Result<()>) -> Result<usize> {
+    pub fn drain_available(&mut self, mut cb: impl FnMut(&[u8], Option<(&Route,usize)>) -> Result<bool>) -> Result<usize> {
         match self {
-            Self::Kernel(k) => k.drain_available(cb),
+            Self::Kernel(k) => k.drain_available(|wire|cb(wire,None).map(|_|())),
             Self::Verbs(v) => v.drain(cb),
         }
     }

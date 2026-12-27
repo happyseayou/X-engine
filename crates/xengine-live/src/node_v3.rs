@@ -91,6 +91,7 @@ mod capacity;
 mod diagnostics;
 mod mapped;
 mod verbs;
+mod anomaly;
 mod quality;
 mod monitor;
 mod visibility;
@@ -169,6 +170,7 @@ struct View {
     discarded_preroll: u64,
     user_ring_drops: u64,
     packet_loss_policy: String,
+    anomalies: Arc<anomaly::Anomalies>,
     quarantined_packets: u64,
     board_high: BTreeMap<u16, u64>,
     board_seen: BTreeMap<u16, Instant>,
@@ -210,6 +212,7 @@ impl Default for View {
             discarded_preroll: 0,
             user_ring_drops: 0,
             packet_loss_policy: "strict".into(),
+            anomalies: Default::default(),
             quarantined_packets: 0,
             board_high: BTreeMap::new(),
             board_seen: BTreeMap::new(),
@@ -472,7 +475,7 @@ impl Engine {
                     "scale_mode":a.scale_mode,"scale_id":a.scale_id})).collect::<Vec<_>>(),
             "sky_time_mapping_id":own.contract.as_ref().and_then(Contract::sky_time_mapping_id),
             "visibility_phase_center":v.product.as_ref().map(|r|&r.provenance["visibility_phase_center"]),
-            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -682,6 +685,7 @@ impl Pipeline {
         if let Some(h)=self.observer.take() {
             h.join().map_err(|_| anyhow!("diagnostic worker panicked"))?;
         }
+        self.view.lock().anomalies.finish();
         result
     }
     fn command(&self, op: &str, body: Value) -> Result<Value> {
@@ -739,7 +743,12 @@ impl Pipeline {
         ports.dedup();
         let raw=config.rx_backend=="verbs_raw";
         ensure!(raw || config.rx_backend=="packet_mmap","invalid RX backend");
-        let rings = mapped::allocate_rx(&c, config.ring_slots, &a,raw)?;
+        let mut rings = mapped::allocate_rx(&c, config.ring_slots, &a,raw)?;
+        let anomalies=view.lock().anomalies.clone();
+        let observation=c.observation_id.clone();
+        if config.packet_loss_policy=="bounded_missing" {
+            for r in Arc::get_mut(&mut rings).unwrap() {r.anomalies=Some(anomalies.clone());}
+        }
         let route_keys = rings
             .iter()
             .map(|r| (r.route.board_id, r.route.block_index))
@@ -793,7 +802,7 @@ impl Pipeline {
             for (interface, _, socket) in ingresses {
                 let mut discarded = 0;
                 loop {
-                    let count = socket.drain_available(|_| Ok(()))?;
+                    let count = socket.drain_available(|_,_| Ok(false))?;
                     discarded += count;
                     if count == 0 { break; }
                 }
@@ -881,6 +890,8 @@ impl Pipeline {
             let cpu = config.rx_cpus[index % config.rx_cpus.len()];
             let role = format!("rx-{index}");
             let drop_on_full=config.packet_loss_policy=="bounded_missing";
+            let anomalies=anomalies.clone();
+            let observation=observation.clone();
             let display=view.lock().display.clone();
 
             threads
@@ -923,28 +934,43 @@ impl Pipeline {
                             let report_due = read_statistics && report_at.elapsed() >= Duration::from_secs(1);
                             for (interface, ingress_boards, socket) in &mut sockets {
                                 let mut failure = None;
-                                let result = socket.drain_available(|wire| {
+                                let result = socket.drain_available(|wire,lane| {
                                     if failure.is_some() {
-                                        return Ok(());
+                                        return Ok(false);
                                     }
-                                    let parsed = (|| -> Result<()> {
+                                    let mut decoded=None;
+                                    let mut category="wire";
+                                    let parsed = (|| -> Result<bool> {
+                                        if let Some((_,expected))=lane {
+                                            ensure!(wire.len()==expected,"frame length expected={expected} actual={}",wire.len());
+                                        }
                                         let p = udp_packet(wire)?;
                                         let (group,payload)=xengine_protocol::SpecGroup::datagram(p.payload)?;
                                         let headers=group.headers();
                                         let h=headers[0];
+                                        decoded=Some(h);
+                                        category="route";
+                                        if let Some((route,_))=lane {
+                                            ensure!((h.board_id,h.block_index)==(route.board_id,route.block_index),"unexpected board/block");
+                                        }
                                         ensure!(h.version==7,"live receive requires SPEC7");
                                         ensure!(
                                             ingress_boards.contains(&h.board_id),
                                             "board arrived on unapproved ingress {interface}"
                                         );
                                         if !selected.contains(&h.block_index) {
-                                            return Ok(());
+                                            return Ok(false);
                                         }
                                         let i = *indices
                                             .get(&(h.board_id, h.block_index))
                                             .context("unapproved route or RX ownership mismatch")?;
                                         let r = &rx_rings[i];
-                                        if !science_seen && r.common(*headers.last().unwrap())? >= science_start {science_seen=true;}
+                                        category="format";
+                                        ensure!(headers.len()==r.group_size,"expected {} spectra, got {}",r.group_size,headers.len());
+                                        let common=r.common(h)?;
+                                        ensure!(common%stride==science_start%stride,"sample grid expected={} actual={}",science_start%stride,common%stride);
+                                        ensure!(h.sample0.checked_add(stride*headers.len() as u64).is_some(),"packet time overflow");
+                                        category="route";
                                         ensure!(
                                             r.route.source_ip == p.source_ip
                                                 && r.route.source_port == p.source_port
@@ -955,7 +981,15 @@ impl Pipeline {
                                         let q = reorder.get_mut(&i).unwrap();
                                         let duplicates_before = q.duplicates;
                                         let drops_before=q.overflow_drops;
-                                        q.push_group(headers, payload, &r.ring, stride)?;
+                                        if let Err(e)=q.push_group(headers, payload, &r.ring, stride) {
+                                            if e.is::<crate::net::Rejected>() {
+                                                category="sequence";
+                                                return Err(e.context(format!("expected next (sample,frame,seq)={:?}",q.expected())));
+                                            }
+                                            category="internal";
+                                            return Err(e);
+                                        }
+                                        if !science_seen && common+stride*(headers.len()-1) as u64 >= science_start {science_seen=true;}
                                         selected_packets+=1;
                                         if let Some(display)=&display {
                                             if display.wants_raw(i%board_count) {
@@ -974,12 +1008,16 @@ impl Pipeline {
                                         // Reorder rejects conflicting duplicates. Identical
                                         // pending packets and closed-window late packets do
                                         // not enter the science ring a second time.
-                                        Ok(())
+                                        Ok(true)
                                     })();
-                                    if let Err(e) = parsed {
-                                        failure = Some(format!("packet receive: {e:#}"));
+                                    match parsed {
+                                        Ok(owned)=>Ok(owned),
+                                        Err(e) if drop_on_full && category!="internal" => {
+                                            anomalies.reject(&observation,category,decoded.as_ref(),||format!("{interface} route={:?} {e:#}",lane.map(|(r,_)|(r.board_id,r.block_index))));
+                                            Ok(false)
+                                        }
+                                        Err(e)=>{failure=Some(format!("packet receive: {e:#}")); Ok(false)}
                                     }
-                                    Ok(())
                                 });
                                 match result {
                                     Ok(n) => received += n,
