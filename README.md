@@ -53,3 +53,17 @@ bash scripts/build_native_node.sh /绝对路径/冻结的Center-HUB /绝对路�
 旧科学文件只读兼容：`xengine --current-review 实验目录`。
 新文件复核：`xengine --review-node FILE`和`--review-node-set FILE...`。
 内容完整性、采集结果、科学资格分别报告；文件SHA通过不会自动变成科学PASS。
+
+### 受管接收器停止对账
+
+停止指令进入计算线程后，X 等待排空回执直至线程返回。Hub 请求超时时，先用原操作 ID 对账，禁止重放。旧版若在线程已退出后仍显示 DRAINING，先核对 Hub 停止请求、板卡停发、接收和计算线程已退出、无录制和在用输出。由维护人员停止 xengine 服务，再使用 current 版本执行以下命令。参数取自该节点的原始停止步骤。
+
+```sh
+/opt/xengine/current/bin/xengine --current-config /opt/xengine/current/configs/current-managed.yaml --reconcile-offline-stop "$X_STOP_OPERATION_ID"
+```
+
+仅当进程锁可独占、原回执为工作线程等待超时的 UNKNOWN、请求摘要与持久化观测 ID 和所有者代次完全匹配时才释放活动标志。保留原回执和身份，证据写入数据目录 managed-stop-reconciliation.json。启动服务后，使用 Hub 原操作对账并核验 IDLE。离线释放不能证明尾部排空成功。
+
+### 只收数据的交换机端口
+
+受管接收器启动时及运行期间每 60 秒，为本节点实际入口上的每个本机单播 IPv4 目的地址发送一次 ARP 通告。交换机可据此学习源 MAC。接口来自主入口及 additional_ingresses，地址来自本节点路由，发送前再次核对地址归属。接收线程停止时同步退出，不修改网络配置。运行状态 mac_refresh 给出每个入口的发送计数、错误数和最近结果。发送成功仅说明本机接受发送，现场还需检查交换机动态表、非目标端口流量和接收覆盖率。交换机老化时间须长于刷新间隔。

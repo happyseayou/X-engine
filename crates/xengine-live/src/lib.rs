@@ -1704,3 +1704,5 @@ mod integrity_tests {
         }
     }
 }
+
+pub use node_v3::reconcile_offline_stop;

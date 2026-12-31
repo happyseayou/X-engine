@@ -1,6 +1,7 @@
 //! Current Hub-owned node runtime. Independent processors own their recordings.
 //! Control receipts are durable before actions execute.
 use crate::Config;
+use std::os::fd::AsRawFd;
 
 fn receive_ingresses(c: &Contract, config: &Config) -> Result<Vec<(String, BTreeSet<u16>)>> {
     let mut remaining: BTreeSet<u16> = c.boards.iter().map(|b| b.board_id).collect();
@@ -89,6 +90,7 @@ use xengine_xdp::{
 mod affinity;
 mod capacity;
 mod diagnostics;
+mod mac_refresh;
 mod mapped;
 mod verbs;
 mod anomaly;
@@ -160,6 +162,7 @@ struct View {
     missing_boards: BTreeSet<u16>,
     rejected_probe_packets: u64,
     receive_startup: Value,
+    mac_refresh: Value,
     verbs: Value,
     late_packets: u64,
     reorder_duplicates_or_late: u64,
@@ -202,6 +205,7 @@ impl Default for View {
             missing_boards: BTreeSet::new(),
             rejected_probe_packets: 0,
             receive_startup: json!([]),
+            mac_refresh: json!([]),
             verbs:json!({}),
             late_packets: 0,
             reorder_duplicates_or_late: 0,
@@ -475,7 +479,7 @@ impl Engine {
                     "scale_mode":a.scale_mode,"scale_id":a.scale_id})).collect::<Vec<_>>(),
             "sky_time_mapping_id":own.contract.as_ref().and_then(Contract::sky_time_mapping_id),
             "visibility_phase_center":v.product.as_ref().map(|r|&r.provenance["visibility_phase_center"]),
-            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"late_packets":v.late_packets,"receive_integrity":{"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"mac_refresh":v.mac_refresh,"late_packets":v.late_packets,"receive_integrity":{"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -663,6 +667,23 @@ fn product_progress_stalled(now: Instant, last: Instant, first_deadline: Option<
         None => now.saturating_duration_since(last) > Duration::from_secs(3),
     }
 }
+const UNKNOWN_WORKER: &str = "worker outcome unknown; reconcile operation receipt before any retry";
+
+fn worker_reply(
+    op: &str,
+    rx: Receiver<std::result::Result<Value, String>>,
+    timeout: Duration,
+) -> Result<Value> {
+    // shutdown must join this worker anyway. Keep its reply channel alive
+    // throughout the drain, even if the HTTP caller has already disconnected.
+    let result = if op == "stop" {
+        rx.recv().map_err(|_| anyhow!(UNKNOWN_WORKER))?
+    } else {
+        rx.recv_timeout(timeout).map_err(|_| anyhow!(UNKNOWN_WORKER))?
+    };
+    result.map_err(|e| anyhow!(e))
+}
+
 impl Pipeline {
     fn shutdown(&mut self, body: Value) -> Result<Value> {
         self.rx_stop.store(true, Ordering::Release);
@@ -700,11 +721,7 @@ impl Pipeline {
                 Duration::from_secs(2),
             )
             .map_err(|_| anyhow!("worker command queue unavailable"))?;
-        rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| {
-                anyhow!("worker outcome unknown; reconcile operation receipt before any retry")
-            })?
-            .map_err(|e| anyhow!(e))
+        worker_reply(op, rx, Duration::from_secs(15))
     }
     fn start(
         config: &Config,
@@ -756,6 +773,7 @@ impl Pipeline {
         let workers = receive_workers(config, rings.len())?;
         let group = (std::process::id() % 60000 + 1000) as u16;
         let ingresses = receive_ingresses(&c, config)?;
+        let refresh = mac_refresh::ports(&c, &ingresses);
         let ingress_owners=ingresses.iter().map(|(_,boards)|ingress_fanout(&route_keys,boards,workers)).collect::<Vec<_>>();
         let mut sockets = Vec::new();
         for worker in 0..workers {
@@ -1086,6 +1104,9 @@ impl Pipeline {
             !stop.load(Ordering::Acquire) && !rx_stop.load(Ordering::Acquire),
             "worker failed during receiver startup"
         );
+        if !refresh.is_empty() {
+            threads.handles.push(mac_refresh::start(refresh, view.clone(), rx_stop.clone(), stop.clone())?);
+        }
         admission.store(true,Ordering::Release);
         // The observer exits when compute drops its sender. Joining either
         // alongside RX workers would block the compute stop command.
@@ -1974,18 +1995,57 @@ pub fn run(path: &Path, validate: bool) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(serve_managed(c))
 }
 
-async fn serve_managed(c: Config) -> Result<()> {
+fn current_lock(c: &Config) -> Result<fs::File> {
     fs::create_dir_all(&c.data_root)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(c.data_root.join("current.lock"))?;
-    use std::os::fd::AsRawFd;
     ensure!(
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "another current process owns this data root"
     );
+    Ok(lock)
+}
+
+// With the receiver absent we can attest inactivity, never a successful drain.
+// Do not replay the request, rewrite its receipt or discard the owner fence.
+pub fn reconcile_offline_stop(path: &Path, id: &str) -> Result<()> {
+    let config: Config = serde_yaml::from_slice(&fs::read(path)?)?;
+    ensure!(config.control_mode == "managed", "managed config required");
+    let _lock = current_lock(&config)?;
+    let evidence = release_timed_out_stop(&config, id)?;
+    println!("{evidence}");
+    Ok(())
+}
+
+fn release_timed_out_stop(config: &Config, id: &str) -> Result<Value> {
+    ensure!(!id.is_empty() && id.len() <= 128, "invalid operation ID");
+    let path = config.data_root.join("managed-v3-state.json");
+    let mut owner: Ownership = serde_json::from_slice(&fs::read(&path)?)?;
+    let c = owner.contract.as_ref().context("missing contract")?;
+    ensure!(owner.active, "receiver already released");
+    let file = format!("{}.json", hex::encode(Sha256::digest(id.as_bytes())));
+    let receipt: Value = serde_json::from_slice(&fs::read(
+        config.data_root.join("managed-v3-operations").join(file)
+    )?)?;
+    let body = json!({"operation_id":id,"observation_id":c.observation_id,
+                      "owner_generation":c.owner_generation});
+    ensure!(receipt["operation_id"] == id && receipt["state"] == "UNKNOWN"
+        && receipt["result"]["error"] == UNKNOWN_WORKER
+        && receipt["request_sha256"] == digest(&json!({"operation":"stop","body":body})),
+        "no matching timed-out stop for current owner");
+    let evidence = json!({"request":body,"original_receipt":receipt,"drain_confirmed":false,
+                          "evidence":"exclusive_offline_receiver_lock"});
+    durable(&config.data_root.join("managed-stop-reconciliation.json"), &evidence)?;
+    owner.active = false;
+    durable(&path, &owner)?;
+    Ok(evidence)
+}
+
+async fn serve_managed(c: Config) -> Result<()> {
+    let lock = current_lock(&c)?;
     fs::create_dir_all("/run/xengine")?;
     let mut resource_locks = Vec::new();
     let mut names = vec![format!("gpu-{}.lock", c.gpu_device)];
@@ -2835,6 +2895,49 @@ mod tests {
         assert!(old.extend(changed, &c).is_err());
         let _ = a;
     }
+    #[test]
+    fn terminal_reply_survives_command_timeout() {
+        let (tx, rx) = bounded(1);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            tx.send(Ok(json!({"drained":true}))).unwrap();
+        });
+        assert_eq!(worker_reply("stop", rx, Duration::ZERO).unwrap()["drained"], true);
+        worker.join().unwrap();
+        let (tx, rx) = bounded(1);
+        assert!(worker_reply("approve", rx.clone(), Duration::ZERO).is_err());
+        tx.send(Err("drain failed".into())).unwrap();
+        assert_eq!(worker_reply("stop", rx.clone(), Duration::ZERO).unwrap_err().to_string(), "drain failed");
+        drop(tx);
+        assert!(worker_reply("stop", rx, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn offline_stop_requires_exact_owner_and_final_unknown_receipt() {
+        let dir = root("offline-stop");
+        let e = Engine::new(Config { data_root: dir.clone(), ..Default::default() }).unwrap();
+        let (c, approvals) = fixture(1, 1, 0, true);
+        let body = json!({"operation_id":"s","observation_id":c.observation_id,"owner_generation":c.owner_generation});
+        let path = dir.join("managed-v3-state.json");
+        durable(&path, &Ownership { contract:Some(c), approvals, active:true }).unwrap();
+        let lock = current_lock(&e.config).unwrap();
+        assert!(current_lock(&e.config).is_err());
+        let mut r = json!({"operation_id":"s","state":"UNKNOWN","result":{"error":UNKNOWN_WORKER}});
+        for op in ["approve", "stop"] {
+            r["request_sha256"] = json!(digest(&json!({"operation":op,"body":body})));
+            r["state"] = json!(if op == "stop" {"PENDING"} else {"UNKNOWN"});
+            durable(&e.operation_path("s"), &r).unwrap();
+            assert!(release_timed_out_stop(&e.config, "s").is_err());
+        }
+        r["state"] = json!("UNKNOWN");
+        durable(&e.operation_path("s"), &r).unwrap();
+        assert_eq!(release_timed_out_stop(&e.config, "s").unwrap()["drain_confirmed"], false);
+        assert_eq!(e.receipt("s").unwrap(), r);
+        assert!(release_timed_out_stop(&e.config, "s").is_err());
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn durable_unknown_operations_never_replay() {
         let dir = root("receipts");

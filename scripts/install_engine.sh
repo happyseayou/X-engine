@@ -34,6 +34,11 @@ elif gate['schema']=='xengine.window-order-gate.v1':
     assert {(x['inputs'],x['channels']) for x in profiles}=={(1,4096),(8,4096),(16,2048),(32,1024),(64,512),(128,256)}
     assert len(profiles)==6
     assert all(x['realtime_multiple']>=1.5 and x['relative_to_baseline']>=0.9 for x in profiles if x['inputs']<=64)
+elif gate['schema']=='xengine.node-gpu-gate.v2':
+    profiles=gate['profiles']
+    assert {(x['inputs'],x['blocks_per_node']) for x in profiles}=={(1,16),(8,16),(32,4),(64,2),(128,1)} and len(profiles)==5
+    assert all(x['exact_integer_oracle']=='PASS' for x in profiles)
+    assert all(x['required'] and x['status']=='PASS' and x['realtime_multiple']>=1.2 for x in profiles if x['inputs']<=64)
 else:
     assert gate['schema']=='xengine.node-gpu-gate.v1'
 p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
@@ -86,6 +91,10 @@ elif gate['schema']=='xengine.window-order-gate.v1':
   'sha256':sha,'scope':'CUDA window metadata/carry ordering and first count mismatch diagnostics',
   'global_device_barrier_in_hot_path':False,'batch_and_integration_settings':'unchanged',
   'science_qualification':'not_assessed','gate':gate}
+elif gate['schema']=='xengine.node-gpu-gate.v2':
+ m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+  'sha256':sha,'managed_contract_version':m['managed_contract_version'],'science_schema':m['science_schema'],
+  'science_qualification':'not_assessed','gpu_gate':gate}
 else:
  m['engine_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
  'sha256':sha,'scope':'managed-v3-node','science_schema':'xengine.node-observation.v1',

@@ -27,6 +27,9 @@ struct Args {
     current_config: Option<PathBuf>,
     #[arg(long)]
     current_gpu_check: bool,
+    /// Reconcile a timed-out Hub stop by its operation ID with the receiver offline.
+    #[arg(long, requires="current_config", conflicts_with_all=["validate_config","dry_run","current_gpu_check"])]
+    reconcile_offline_stop: Option<String>,
     #[arg(long)]
     current_review: Option<PathBuf>,
     /// Independently review a self-contained node candidate file.
@@ -94,6 +97,9 @@ fn main() -> Result<()> {
         return xengine_live::gpu_check();
     }
     if let Some(path) = args.current_config {
+        if let Some(id) = args.reconcile_offline_stop {
+            return xengine_live::reconcile_offline_stop(&path, &id);
+        }
         return xengine_live::run(&path, args.validate_config || args.dry_run);
     }
     if args.validate_config || args.dry_run {
