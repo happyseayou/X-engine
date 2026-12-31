@@ -104,6 +104,9 @@ impl Selection {
         if self.chart.as_deref()!=Some("fastWaterfall") {
             if let Some(v)=&self.view{q.push(("view",v.clone()));}
         }
+        if let Some(c) = &self.chart {
+            q.push(("chart", c.clone()));
+        }
         if let Some(pairs) = &self.baselines {
             q.push(("baselines", serde_json::json!(pairs).to_string()));
         }
@@ -500,6 +503,10 @@ async fn session(socket: WebSocket, guard: Slot) {
                             if v.bin.is_none() && selection.as_ref().is_some_and(|old|old.bin.is_some()) {
                                 previous_catalog=Value::Null;
                             }
+                            // Sample the latest 30 Hz quicklook twice per period to tolerate clock skew.
+                            let period = if v.view.as_deref() == Some("cluster_fast") { DISPLAY_TICK / 2 } else { DISPLAY_TICK };
+                            tick = tokio::time::interval(period);
+                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             selection=Some(v);
                             ready=true;
                             sent_at=None;

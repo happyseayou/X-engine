@@ -15,7 +15,7 @@
         <path d="M2 23h5L16 7l5 9 5-9h7" stroke="#879fff"/>
         <path d="M2 10h5l9 15 5-9 5 9h7" stroke="#48e0c7"/>
       </svg>
-      <h1>X-engine</h1>
+      <h1>X-engine</h1><a id="clusterLink" class="badge" hidden target="_blank" rel="noopener noreferrer">全频监控 ↗</a>
       <span class="badge muted">只读监控</span>
     </div>
     <nav aria-label="工作区">
@@ -509,7 +509,6 @@
         </div>
       </div>
       <div id="perfAlert" role="status" hidden></div>
-      <details id="rawQueues" hidden><summary id="rawTitle"></summary><div id="rawTable"></div></details>
       <div class="perf-resources">
         <article class="perf-resource cpu" data-resource="cpu">
           <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9 9h6v6H9zM8 1v3m8-3v3M8 20v3m8-3v3M1 8h3m-3 8h3M20 8h3m-3 8h3"/></svg>CPU 利用率</h3>
@@ -586,6 +585,10 @@
           <div class="perf-heading"><h3>接收质量与诊断</h3><span class="perf-extra" id="perfCoverage">—</span></div>
           <dl id="perfHealth"></dl>
           <div id="perfIncident" hidden></div>
+          <details id="rawQueues" class="raw-queues-inline" hidden>
+            <summary id="rawTitle"></summary>
+            <div id="rawTable"></div>
+          </details>
         </article>
       </div>
     </div>

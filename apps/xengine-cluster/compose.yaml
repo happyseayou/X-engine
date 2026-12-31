@@ -1,0 +1,17 @@
+name: xengine-cluster
+services:
+  monitor:
+    image: xengine/cluster:current
+    build: .
+    environment:
+      HUB_URL: ${HUB_URL:?Hub HTTP origin required}
+    ports:
+      - "8081:8081"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 2
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options: { max-size: "10m", max-file: "3" }

@@ -116,10 +116,12 @@ calibration or scientific qualification.
 ## Isolation and budgets
 
 The producer uses `try_send`, and keeps at most one queued plus one in-flight
-immutable product. A conservative product/provenance estimate caps each retained
-row at 32 MiB. The worker has at most four 2 MiB cached replies, a fixed 1024
-packet pool, two short-window buckets and a four-request queue. Oversized
-products/replies disable that preview instead of affecting science.
+immutable product. Each is a shared reference to an already completed integration.
+The queue accepts all observation geometries. A full-band 32-input integration
+has 4096 × 528 cells, or 57.75 MiB before provenance. The worker projects the
+selected baseline before encoding a response. It has four 4 MiB reply caches,
+a fixed 1024 packet pool, two short-window buckets and a four-request queue.
+Slow displays skip products without blocking the producer.
 
 All decoding, approval checks, derived arrays and serialization run in an
 optional `SCHED_IDLE` worker, restricted to allowed CPUs excluding RX, preparation,

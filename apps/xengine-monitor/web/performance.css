@@ -121,9 +121,24 @@
   .perf-traces, .perf-caption { gap: 3px 10px; }
   .perf-heading .perf-extra { margin-left: 0; width:100%; }
 }
-#rawQueues { padding: 10px 16px; background: var(--panel); border: 1px solid #284057; border-radius: 6px; }
-#rawQueues summary { cursor:pointer; font-size:13px; }
-#rawTable { overflow:auto; max-height: 340px; }
-#rawTable table { width:100%; font-size:12px; font-variant-numeric:tabular-nums; }
-#rawTable td,#rawTable th { padding:4px 8px; text-align:right; }
-#rawTable th { position:sticky; top:0; background:#112030; }
+#rawQueues {
+  margin-top: 12px;
+  padding: 10px 0 0;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+#rawQueues summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: #c2d7ee;
+  font-family: var(--mono);
+  padding: 2px 0;
+}
+#rawQueues[open] summary { color: var(--teal); margin-bottom: 8px; }
+#rawTable { overflow: auto; max-height: 320px; border: 1px solid var(--line); border-radius: 5px; background: #0b141f; }
+#rawTable table { width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; border-collapse: collapse; }
+#rawTable td, #rawTable th { padding: 5px 10px; text-align: right; border-bottom: 1px solid var(--line); }
+#rawTable td:first-child, #rawTable th:first-child { text-align: left; color: var(--teal); font-family: var(--mono); }
+#rawTable th { position: sticky; top: 0; background: #14212e; color: var(--muted); }

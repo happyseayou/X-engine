@@ -1085,6 +1085,17 @@ function configure(c) {
   if (!c?.inputs?.length || !c.raw_bins?.length) return;
   const key = JSON.stringify([c.observation_id, c.receiver_session_id, c.source_session_id, c.context_hash, c.sky_time?.mapping_id, c.raw_sample0_offsets, c.inputs, c.raw_bins]);
   catalog = c;
+  const clusterLink = document.getElementById('clusterLink');
+  clusterLink.hidden = true;
+  if (c.hub_base_url && c.observation_id) {
+    const url = new URL('/', c.hub_base_url);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      url.port = '8081';
+      url.searchParams.set('run', c.observation_id);
+      clusterLink.href = url.href;
+      clusterLink.hidden = false;
+    }
+  }
   if (c.observation_geometry || c.array) {
     mergeObservationGeometry({
       ...(c.observation_geometry || {}),
@@ -1712,6 +1723,9 @@ function scienceBinGrouping(science) {
   const key = [catalogGeneration, selected.from, selected.to].join('|');
   if (key !== groupCache?.key) {
     groupCache = { key, ...spectrumGroups(catalog.raw_bins, selected.from, selected.to) };
+  }
+  if ((science?.bins?.length || 0) >= groupCache.rawCount) {
+    return { baseWidth: 1, rawCount: groupCache.rawCount };
   }
   return groupCache;
 }

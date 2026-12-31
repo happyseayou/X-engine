@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>X-engine · 全频集群监控</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="console">
+  <div class="header">
+    <div class="brand">
+      <svg class="logo" aria-hidden="true" viewBox="0 0 36 32" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 23h5L16 7l5 9 5-9h7" stroke="#879fff"/>
+        <path d="M2 10h5l9 15 5-9 5 9h7" stroke="#48e0c7"/>
+      </svg>
+      <h1>X-engine</h1>
+      <span class="badge cluster-badge">全频集群</span>
+      <span class="badge muted">只读监控</span>
+    </div>
+    <nav aria-label="工作区">
+      <button data-tab="science" class="active" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M2 13h4l3-9 5 16 3-11 2 4h3"/></svg>全频干涉</button>
+      <button data-tab="fast" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 17V7m5 14V3m6 13V8m5 6v-4"/></svg>快速预览</button>
+      <button data-tab="overview" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>集群总览</button>
+    </nav>
+    <div class="header-actions">
+      <select id="run" aria-label="观测" title="选择正在观测的受管 X 管线"></select>
+      <button id="pause" aria-label="暂停或恢复视图" aria-pressed="false">暂停视图</button>
+      <button id="helpBtn" class="icon-btn" type="button" title="快捷键与交互说明 (?)" aria-label="快捷键与交互说明">?</button>
+      <a id="hubLink" class="button" href="/" target="_blank" rel="noopener noreferrer">Center-HUB ↗</a>
+    </div>
+  </div>
+  <div class="status-strip">
+    <div>观测 <b id="stripRun">—</b></div>
+    <div>节点 <b id="stripNodes">—</b></div>
+    <div>范围 <b id="stripScope">—</b></div>
+    <div>最低覆盖 <b id="stripCoverage">—</b></div>
+    <div>内核丢弃 <b id="stripKernel">—</b></div>
+    <div>用户环丢弃 <b id="stripRing">—</b></div>
+    <div>显示帧率 <b id="stripRate">连接中</b></div>
+  </div>
+</header>
+
+<main>
+  <section id="selection" class="selection-bar" aria-label="范围与显示选择">
+    <div class="scope-ribbon">
+      <div id="scopePills" class="scope-pills" role="group" aria-label="节点范围筛选"></div>
+      <div id="blocks" class="block-strip" role="group" aria-label="16 频块归属（按合同频率排列）"></div>
+      <span id="rangeSummary" class="range-summary">—</span>
+    </div>
+    <div id="selectionControls" class="selection">
+      <label id="sourceField">
+        <span title="切换预览数据源，不改变原始录制">干涉预览</span>
+        <select id="scienceSource" aria-label="干涉数据源">
+          <option value="science">X 原始输出</option>
+          <option value="bgcal">验证通过 · 扣除预览</option>
+          <option value="bgcal_candidate">候选扣除 · 仅查看</option>
+        </select>
+      </label>
+      <label class="sel-ref">
+        <span id="refLabel">参考</span>
+        <select id="refInput"></select>
+      </label>
+      <div id="tgtField" class="sel-tgt-wrap">
+        <label class="sel-tgt">
+          <span>目标</span>
+          <select id="tgtInput"></select>
+        </label>
+        <button id="swapPair" type="button" title="互换参考与目标（反转相位方向）" aria-label="互换参考与目标">⇄</button>
+      </div>
+      <div class="sel-bin-wrap">
+        <label class="sel-bin">
+          <span>聚焦 bin</span>
+          <input id="focusInput" type="number" min="0" max="4095" value="0" inputmode="numeric">
+        </label>
+        <button id="locate" type="button" title="按原始 bin 或合同 MHz 定位 (G)">定位 <kbd>G</kbd></button>
+        <div class="bin-stepper">
+          <button id="binPrev" type="button" title="上一频点 (← / Shift+← 步进 16)" aria-label="上一频点">‹</button>
+          <button id="binNext" type="button" title="下一频点 (→ / Shift+→ 步进 16)" aria-label="下一频点">›</button>
+          <button id="jumpPeak" type="button" title="跳转到当前谱峰值 bin (P)">峰值</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="view-status">
+    <span class="conn-pill"><i id="statusDot" class="status-dot" aria-hidden="true"></i><span id="connection" role="status">连接中</span></span>
+    <span id="notice" class="notice" title="显示状态">等待观测拓扑</span>
+    <span id="scienceSourceStatus" class="source-status">X 原始输出</span>
+    <span id="windowSummary">—</span>
+    <span id="activeCadence" class="live-rate">0 Hz</span>
+  </div>
+
+  <section id="science" class="workspace">
+    <div class="view-grid">
+      <article class="chart">
+        <div class="plot-title">
+          <nav aria-label="X 图表">
+            <button data-chart="spectrum" class="active" aria-pressed="true">频谱</button>
+            <button data-chart="trend" aria-pressed="false">相位趋势</button>
+            <button data-chart="waterfall" aria-pressed="false">瀑布</button>
+          </nav>
+          <div class="controls">
+            <button type="button" class="expand icon-btn" aria-pressed="false" aria-label="展开图表" title="展开图表 (F)"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+            <button id="exportPng" type="button" class="ghost" title="导出当前图表 PNG">PNG</button>
+            <button id="exportCsv" type="button" class="ghost" title="导出当前频谱 CSV">CSV</button>
+            <label class="unit">
+              <span class="sr-only">频轴单位</span>
+              <select id="frequencyUnit" aria-label="频轴单位">
+                <option value="mhz">MHz</option>
+                <option value="fft">FFT bin</option>
+                <option value="raw">原始 bin</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="spectrumView" class="chart-body spectrum-view">
+          <div class="plot-title sub">
+            <h2>相关幅度 <span id="resolutionBadge" class="downsample-badge native" hidden>1× 源分辨率</span></h2>
+            <div class="controls">
+              <button id="resetZoom" type="button" hidden title="重置缩放 (R / 双击)">重置缩放</button>
+              <button id="peakHold" type="button" aria-pressed="false" title="保持各频点历史峰值包络">峰值保持</button>
+              <button id="scale" type="button" aria-pressed="false">锁定量程</button>
+              <select id="amplitudeUnit" aria-label="相关幅度显示量">
+                <option value="db">dB(SPEC²)</option>
+                <option value="linear">SPEC²</option>
+                <option value="re">实部 Re</option>
+                <option value="im">虚部 Im</option>
+              </select>
+            </div>
+          </div>
+          <canvas id="amplitude" tabindex="0" aria-label="全频相关幅度谱，点击聚焦频点，拖拽框选缩放"></canvas>
+          <div class="plot-title sub">
+            <h2>相对相位</h2>
+            <div class="controls">
+              <span class="hint muted">拖拽框选 · 悬停纵轴滚轮调范围 · 点击选 bin</span>
+              <select id="phaseUnit" aria-label="相位单位">
+                <option value="deg">°</option>
+                <option value="rad">rad</option>
+              </select>
+            </div>
+          </div>
+          <canvas id="spectrumPhase" tabindex="0" aria-label="全频相对相位谱，点击聚焦频点，拖拽框选缩放"></canvas>
+        </div>
+
+        <div id="trendView" class="chart-body single-view" hidden>
+          <div class="plot-title sub">
+            <h2>聚焦通道 · 相位时间趋势</h2>
+            <div class="controls">
+              <button id="resetTrendZoom" type="button" hidden>重置缩放</button>
+              <select id="timeUnit" aria-label="相对时间单位">
+                <option value="s">s</option>
+                <option value="ms">ms</option>
+              </select>
+              <label class="check-label"><input id="unwrap" type="checkbox"> 展开相位</label>
+            </div>
+          </div>
+          <div id="trendStats" class="stats-strip" hidden></div>
+          <canvas id="trend" aria-label="聚焦通道相位时间趋势"></canvas>
+        </div>
+
+        <div id="waterfallView" class="chart-body single-view" hidden>
+          <div class="plot-title sub">
+            <h2>相关瀑布</h2>
+            <div class="controls">
+              <select id="fallDepth" aria-label="瀑布历史行数">
+                <option value="60">60 行</option>
+                <option value="240" selected>240 行</option>
+                <option value="600">600 行</option>
+              </select>
+              <button id="fallLock" type="button" aria-pressed="false">锁定色阶</button>
+              <button id="fallDb" type="button" aria-pressed="true" title="切换幅度瀑布对数 dB / 线性标度">dB 标度</button>
+              <select id="fallColormap" aria-label="瀑布色表">
+                <option value="inferno">Inferno</option>
+                <option value="viridis">Viridis</option>
+                <option value="teal">Teal</option>
+                <option value="gray">Gray</option>
+              </select>
+              <select id="fallMode" aria-label="瀑布显示量">
+                <option value="amplitude">幅度</option>
+                <option value="phase">相位</option>
+              </select>
+            </div>
+          </div>
+          <div class="waterfall-stage">
+            <canvas id="amplitudeWaterfall" aria-label="相关幅度瀑布"></canvas>
+            <canvas id="phaseWaterfall" aria-label="相位瀑布" hidden></canvas>
+            <canvas id="scienceFallOverlay" class="waterfall-overlay" aria-hidden="true"></canvas>
+          </div>
+          <div class="fall-scale">
+            <span id="fallSpan" class="fall-span">等待谱数据</span>
+            <span id="fallScaleMin">—</span>
+            <span id="fallColorbar" class="scale-color inferno"></span>
+            <span id="fallScaleMax">—</span>
+            <span class="muted">新谱在下 · 灰色缺测</span>
+          </div>
+        </div>
+
+        <footer>
+          <span id="legend">基线</span>
+          <output id="cursor">—</output>
+          <span>X 更新 <b id="productHz">0 Hz</b></span>
+        </footer>
+      </article>
+
+      <aside class="inspector">
+        <article class="readout">
+          <div class="plot-title">
+            <h2>聚焦读数</h2>
+            <select id="coherenceUnit" aria-label="相干幅度单位">
+              <option value="ratio">0–1</option>
+              <option value="percent">%</option>
+            </select>
+          </div>
+          <div class="readout-hero">
+            <div class="hero-main">
+              <div id="frequency" class="frequency">—</div>
+              <div class="hero-sub">基线 · <span id="readoutPair">—</span> <span id="integrationTime"></span></div>
+            </div>
+            <svg id="phaseDial" class="phase-dial empty" viewBox="0 0 64 64" width="56" height="56" aria-hidden="true">
+              <circle cx="32" cy="32" r="26" class="dial-ring"></circle>
+              <line x1="6" y1="32" x2="58" y2="32" class="dial-axis"></line>
+              <line x1="32" y1="6" x2="32" y2="58" class="dial-axis"></line>
+              <g id="phaseDialNeedle" transform="rotate(0 32 32)">
+                <line x1="32" y1="32" x2="54" y2="32" class="dial-needle"></line>
+                <circle cx="54" cy="32" r="2.6" class="dial-tip"></circle>
+              </g>
+              <circle cx="32" cy="32" r="2.8" class="dial-hub"></circle>
+            </svg>
+          </div>
+          <dl>
+            <dt>相对相位</dt>
+            <dd id="phase">—</dd>
+            <dt>相干幅度</dt>
+            <dd>
+              <span id="coherence">—</span>
+              <span class="gauge-track" aria-hidden="true"><i id="coherenceBar" class="gauge-fill"></i></span>
+            </dd>
+            <dt>有效谱数</dt>
+            <dd>
+              <span id="count">—</span>
+              <span class="gauge-track" aria-hidden="true"><i id="countBar" class="gauge-fill"></i></span>
+            </dd>
+            <dt>相关幅度</dt>
+            <dd id="focusAmp">—</dd>
+          </dl>
+        </article>
+
+        <article class="matrix-panel">
+          <div class="plot-title">
+            <h2 id="matrixTitle">基线矩阵</h2>
+            <select id="matrixMode" aria-label="矩阵显示量">
+              <option value="phase">相位</option>
+              <option value="coherence">相干幅度</option>
+              <option value="coverage">有效覆盖率</option>
+            </select>
+          </div>
+          <div id="matrixColumns" class="matrix-columns" aria-hidden="true"></div>
+          <div class="matrix-wrap">
+            <div id="matrixRows" class="matrix-rows" aria-hidden="true"></div>
+            <canvas id="matrix" aria-label="聚焦通道基线矩阵，相位为列减行"></canvas>
+            <span id="matrixSelection" hidden></span>
+            <span id="matrixHover" hidden></span>
+          </div>
+          <div class="matrix-scale">
+            <span id="matrixScaleMin">−180°</span>
+            <span class="scale-color" id="matrixColor"></span>
+            <span id="matrixScaleMax">+180°</span>
+          </div>
+          <div class="muted clip" id="matrixLegend">点击选择基线 · 相位为列减行</div>
+        </article>
+
+        <details id="phasorPanel" class="inspector-detail" open>
+          <summary>复相关相量</summary>
+          <div class="detail-body">
+            <canvas id="phasor" aria-label="聚焦基线复相关相量"></canvas>
+          </div>
+        </details>
+
+        <details class="inspector-detail">
+          <summary>积分与质量详情</summary>
+          <div class="detail-body">
+            <dl>
+              <dt>所属节点</dt><dd id="detailNode">—</dd>
+              <dt>积分</dt><dd id="detailIntegration">—</dd>
+              <dt>质量标志</dt><dd id="detailFlags">—</dd>
+              <dt>sample0 窗</dt><dd id="detailWindow">—</dd>
+              <dt>背景模板</dt><dd id="detailTemplate">—</dd>
+              <dt>节点齐全度</dt><dd id="detailCompleteness">—</dd>
+              <dt>有效显示点</dt><dd id="detailValidPoints">—</dd>
+            </dl>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </section>
+
+  <section id="fengine" data-workspace="fast" class="workspace" hidden>
+    <div class="view-grid">
+      <article class="chart">
+        <div class="plot-title">
+          <nav aria-label="快速预览图表">
+            <button data-chart="fastSpectrum" class="active" aria-pressed="true">频谱</button>
+            <button data-chart="fastWaterfall" aria-pressed="false">瀑布</button>
+          </nav>
+          <div class="controls">
+            <button type="button" class="expand icon-btn" aria-pressed="false" aria-label="展开图表" title="展开图表 (F)"><svg aria-hidden="true" viewBox="0 0 24 24" class="glyph"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg></button>
+            <button id="exportFastPng" type="button" class="ghost" title="导出当前图表 PNG">PNG</button>
+            <button id="exportFastCsv" type="button" class="ghost" title="导出当前快速功率 CSV">CSV</button>
+            <button id="resetFastZoom" type="button" hidden>重置缩放</button>
+            <button id="fastPeakHold" type="button" aria-pressed="false">峰值保持</button>
+            <select id="frequencyUnitF" aria-label="频轴单位">
+              <option value="mhz">MHz</option>
+              <option value="fft">FFT bin</option>
+              <option value="raw">原始 bin</option>
+            </select>
+            <select id="powerUnit" aria-label="功率单位">
+              <option value="db">dB(SPEC²)</option>
+              <option value="linear">SPEC²</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="chart-body single-view">
+          <canvas id="fastSpectrum" tabindex="0" aria-label="快速短窗功率频谱"></canvas>
+          <div id="fastWaterfallWrap" class="waterfall-stage" hidden>
+            <canvas id="fastWaterfall" aria-label="快速短窗功率瀑布"></canvas>
+            <canvas id="fastFallOverlay" class="waterfall-overlay" aria-hidden="true"></canvas>
+          </div>
+        </div>
+
+        <div id="fastFallBar" class="fall-scale" hidden>
+          <span id="fastFallSpan" class="fall-span">等待谱数据</span>
+          <select id="fastFallDepth" aria-label="快速瀑布历史行数">
+            <option value="60">60 行</option>
+            <option value="240" selected>240 行</option>
+            <option value="600">600 行</option>
+          </select>
+          <button id="fastFallLock" type="button" aria-pressed="false">锁定色阶</button>
+          <select id="fastFallColormap" aria-label="快速瀑布色表">
+            <option value="inferno">Inferno</option>
+            <option value="viridis">Viridis</option>
+            <option value="teal">Teal</option>
+            <option value="gray">Gray</option>
+          </select>
+          <span id="fastFallScaleMin">—</span>
+          <span id="fastFallColorbar" class="scale-color inferno"></span>
+          <span id="fastFallScaleMax">—</span>
+          <span class="muted">新谱在下 · 灰色缺测</span>
+        </div>
+
+        <footer>
+          <span id="fastLegend">F 输出 SPEC · 8 谱抽样 · ≤15 Hz</span>
+          <output id="fastCursor">—</output>
+          <span>F 更新 <b id="fastHz">0 Hz</b></span>
+        </footer>
+      </article>
+
+      <aside class="inspector">
+        <article id="fastReadout">
+          <h2>短窗读数</h2>
+          <div id="fastFocus" class="frequency">—</div>
+          <div class="muted" id="fastWindow">等待共同 sample0 的 8 谱短窗</div>
+          <dl style="margin-top:8px;">
+            <dt>所属节点</dt><dd id="fastDetailNode">—</dd>
+            <dt>短窗功率</dt><dd id="fastDetailPower">—</dd>
+            <dt>短窗相位</dt><dd id="fastDetailPhase">—</dd>
+            <dt>短窗相干</dt><dd id="fastDetailCoh">—</dd>
+            <dt>抽稀 / 窗谱</dt><dd id="fastDetailMeta">—</dd>
+          </dl>
+        </article>
+
+        <article>
+          <div class="plot-title">
+            <h2>节点帧到达状态</h2>
+            <span id="fastNodesSummary" class="muted hint">—</span>
+          </div>
+          <div id="fastNodesStatus" class="fast-node-list"></div>
+        </article>
+
+        <details class="inspector-detail" open>
+          <summary>F 短窗相量</summary>
+          <div class="detail-body">
+            <canvas id="fastPhasor" aria-label="F 短窗相量"></canvas>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </section>
+
+  <section id="overview" class="workspace" hidden>
+    <div class="overview-metrics">
+      <div class="metric-card"><span>观测节点</span><b id="kpiNodes">—</b><small id="kpiNodesSub">等待拓扑</small></div>
+      <div class="metric-card"><span>最低覆盖率</span><b id="kpiCoverage">—</b><small id="kpiCoverageSub">按频块基线最小比例</small></div>
+      <div class="metric-card"><span>聚合打流带宽</span><b id="kpiBandwidth">—</b><small id="kpiBandwidthSub">数据口接收合计</small></div>
+      <div class="metric-card"><span>聚合包速率</span><b id="kpiPps">—</b><small id="kpiPpsSub">受管接收器合计</small></div>
+      <div class="metric-card"><span>丢包计数</span><b id="kpiDrops">—</b><small id="kpiDropsSub">内核 / 用户环</small></div>
+    </div>
+
+    <article>
+      <div class="plot-title">
+        <h2>16 频块归属与频率映射</h2>
+        <span class="muted hint">按合同频率排列 · 点击频块切换至对应节点全频干涉</span>
+      </div>
+      <div id="overviewBlocks" class="block-overview"></div>
+    </article>
+
+    <article>
+      <div class="plot-title">
+        <h2>受管计算节点健康</h2>
+        <span id="overviewHealthTime" class="muted hint">每秒自动更新 · 不占用实时显示槽</span>
+      </div>
+      <div id="overviewNodes" class="node-grid"></div>
+    </article>
+
+    <div id="clusterPerf">
+      <div class="perf-toolbar">
+        <h2>节点性能详情</h2>
+        <div id="perfNodeTabs" class="perf-node-tabs" role="group" aria-label="选择性能详情节点"></div>
+        <span id="perfTime" class="muted" role="status">等待采样</span>
+        <div class="perf-tools">
+          <div class="perf-ranges" role="group" aria-label="性能趋势时间范围">
+            <button type="button" data-duration="60" aria-pressed="true">1 分钟</button>
+            <button type="button" data-duration="300" aria-pressed="false">5 分钟</button>
+            <button type="button" data-duration="900" aria-pressed="false">15 分钟</button>
+          </div>
+          <button id="perfExport" type="button" disabled title="导出当前节点时间范围的采样数据">导出 CSV</button>
+        </div>
+      </div>
+      <div id="perfAlert" role="status" hidden></div>
+      <div class="perf-resources">
+        <article class="perf-resource cpu" data-resource="cpu">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9 9h6v6H9zM8 1v3m8-3v3M8 20v3m8-3v3M1 8h3m-3 8h3M20 8h3m-3 8h3"/></svg>CPU 利用率</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="CPU 利用率趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource gpu" data-resource="gpu">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h19v13H2zM6 18v3h10v-3M6 10v4m4-6v6m4-4v4m4-6v6"/></svg>GPU 利用率</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="GPU 利用率趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource memory" data-resource="memory">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v13H2zM5 9v5m4-5v5m4-5v5m4-5v5M6 18v3m4-3v3m4-3v3m4-3v3"/></svg>内存占用</h3>
+          <div class="perf-reading"><b>—</b> <span>%</span></div>
+          <canvas role="img" aria-label="内存占用趋势"></canvas><p class="muted">—</p>
+        </article>
+        <article class="perf-resource write" data-resource="write">
+          <h3><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14l3 10v5H2v-5zM2 13h20M6 16h2m3 0h1"/></svg>磁盘写入</h3>
+          <div class="perf-reading"><b>—</b> <span>MiB/s</span></div>
+          <canvas role="img" aria-label="磁盘写入趋势"></canvas><p class="muted">—</p>
+        </article>
+      </div>
+      <article class="perf-placement" aria-label="CPU 负载与绑核">
+        <div class="perf-heading">
+          <h3>CPU 负载与绑核</h3>
+          <span class="perf-extra muted">整核占用 · 核下标注固定线程 · 点击查看明细</span>
+          <span class="core-irq-key">其中软中断</span>
+        </div>
+        <div id="perfCores">等待采样</div>
+        <div id="perfCoreDetail" hidden></div>
+        <div id="perfDynamic" hidden></div>
+        <div id="perfAffinityNote" class="muted" hidden></div>
+      </article>
+      <div class="perf-panels">
+        <article class="perf-plot" data-plot="net">
+          <div class="perf-heading"><h3 title="数据网口字节计数差分，包含未选频块。X 处理速率仅计实际消费的包。">数据口接收</h3><div class="perf-reading"><b>—</b> <span>Gbit/s</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="数据口接收趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="loss">
+          <div class="perf-heading"><h3 title="每个采样周期的计数增量。网卡丢弃、缓冲耗尽、CRC 错误与用户环丢弃分别统计。">接收丢弃</h3><div class="perf-reading"><b>—</b> <span>包 / 周期</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="接收丢弃趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="packets">
+          <div class="perf-heading"><h3 title="端口含未选频块，X 只统计接收器处理的包。">接收包速率</h3><div class="perf-reading"><b>—</b> <span>Mpps</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="接收包速率趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="timing">
+          <div class="perf-heading"><h3 title="GPU 批均值由累计同步耗时增量除以新增批数。准备和积分是最新一批的采样。">批次处理耗时</h3><div class="perf-reading"><b>—</b> <span>ms</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="批次处理耗时趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="ring">
+          <div class="perf-heading"><h3 title="各路取最大值。峰值为诊断采样周期内的最高深度。">用户态队列</h3><div class="perf-reading"><b>—</b> <span>%</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="用户态队列趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+        <article class="perf-plot" data-plot="cadence">
+          <div class="perf-heading"><h3 title="最新采样批次与前一批的归还间隔。">槽位归还间隔</h3><div class="perf-reading"><b>—</b> <span>ms</span></div><span class="perf-extra muted"></span></div>
+          <div class="perf-traces"></div>
+          <canvas tabindex="0" role="img" aria-label="槽位归还间隔趋势，左右方向键查看各秒读数"></canvas>
+          <div class="perf-caption"></div>
+        </article>
+      </div>
+      <div class="perf-panels">
+        <article class="perf-info">
+          <div class="perf-heading"><h3>接收质量与诊断</h3><span class="perf-extra" id="perfCoverage">—</span></div>
+          <dl id="perfHealth"></dl>
+          <div id="perfIncident" hidden></div>
+        </article>
+      </div>
+    </div>
+
+    <article>
+      <div class="plot-title">
+        <h2>集群其他 X 节点</h2>
+        <span id="fleetSummary" class="muted hint">Hub 已审批但未参与当前观测</span>
+      </div>
+      <div id="fleetList" class="fleet-list"></div>
+    </article>
+
+    <details class="inspector-detail" id="inputDetails">
+      <summary><span>输入映射 · <span id="inputCount">—</span></span></summary>
+      <div class="detail-body">
+        <div class="controls table-toolbar">
+          <input id="inputFilter" type="search" placeholder="筛选天线 / 极化 / 板卡 / ADC" aria-label="筛选输入映射">
+        </div>
+        <div class="table-wrap mapping">
+          <table>
+            <thead><tr><th>输入</th><th>天线 / 极化</th><th>板卡</th><th>ADC</th></tr></thead>
+            <tbody id="inputsTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  </section>
+</main>
+
+<div id="plotTooltip" class="plot-tooltip" role="tooltip" hidden></div>
+
+<dialog id="locateDialog" class="help-dialog" aria-labelledby="locateTitle">
+  <form id="locateForm" class="dialog-body">
+    <div class="plot-title"><h2 id="locateTitle">定位频点</h2><button type="button" id="locateCancel" aria-label="关闭">×</button></div>
+    <div class="locate-fields">
+      <input id="locateValue" aria-label="频点值" inputmode="decimal" autocomplete="off" required>
+      <select id="locateUnit" aria-label="定位单位">
+        <option value="bin">原始 bin (0–4095)</option>
+        <option value="mhz">合同 MHz</option>
+      </select>
+    </div>
+    <output id="locateMatch" aria-live="polite"></output>
+    <button id="locateGo" class="primary" type="submit">切换聚焦频点</button>
+  </form>
+</dialog>
+
+<dialog id="helpDialog" class="help-dialog">
+  <div class="dialog-head">
+    <h2>交互与快捷键</h2>
+    <button id="closeHelp" type="button" aria-label="关闭">×</button>
+  </div>
+  <div class="dialog-body">
+    <dl>
+      <dt>频谱 / 趋势图拖拽</dt><dd>左右框选区间缩放；Shift+拖拽平移；滚轮以光标为中心缩放；双击重置</dd>
+      <dt>纵坐标轴交互</dt><dd>悬停左侧纵轴刻度区域，滚轮缩放纵轴范围（Shift+滚轮或拖拽纵轴平移），双击重置</dd>
+      <dt>频谱 / 瀑布图点击</dt><dd>切换聚焦 bin（仅更新聚焦标记并异步刷新矩阵，不清空瀑布历史）</dd>
+      <dt>基线矩阵点击</dt><dd>点击任意非对角格子直接切换参考与目标基线（相位为列减行）</dd>
+      <dt>频块条 / 节点筛选</dt><dd>点击顶部频块或节点徽标筛选对应节点的频段，点击「全频带」恢复合并视图</dd>
+      <dt>缺失与窗口对齐</dt><dd>公共采样窗按 sample0 严格对齐；缺失节点或频段留空显示为缺测，不沿用旧积分</dd>
+      <dt>G</dt><dd>按原始 bin 或合同 MHz 定位频点</dd>
+      <dt>F / Esc</dt><dd>展开主图表 / 还原布局</dd>
+      <dt>Space</dt><dd>暂停 / 恢复视图（暂停会释放上游订阅槽位）</dd>
+      <dt>← / → (Shift)</dt><dd>步进聚焦 bin（Shift 每次步进 16）</dd>
+      <dt>P / R</dt><dd>P 跳转到当前谱峰值 bin · R 重置当前图表缩放</dd>
+      <dt>1 / 2 / 3</dt><dd>切换 全频干涉 / 快速预览 / 集群总览</dd>
+      <dt>?</dt><dd>打开或关闭本说明</dd>
+    </dl>
+  </div>
+</dialog>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

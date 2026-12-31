@@ -6,9 +6,9 @@ use tokio::sync::oneshot;
 use xengine_core::approvals::PacketApprovals;
 use xengine_output::node_pipeline::ValidRun;
 
-const ROW_LIMIT: usize = 32 * 1024 * 1024;
+const QUEUED_PRODUCTS: usize = 1;
 const POOL: usize = 1024;
-const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_REPLY: usize = 4 * 1024 * 1024;
 const LEASE: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +23,7 @@ pub struct Selection {
     pub to: Option<u32>,
     pub spectrum_target: Option<usize>,
     pub view: Option<String>,
+    pub chart: Option<String>,
 }
 impl Default for Selection {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for Selection {
             to: None,
             spectrum_target: None,
             view: None,
+            chart: None,
         }
     }
 }
@@ -99,8 +101,6 @@ pub struct Display {
     approvals: Sender<PacketApprovals>,
     prior_approvals: Receiver<PacketApprovals>,
     stride: u64,
-    row_bytes: usize,
-    run_bytes: usize,
 }
 impl Display {
     pub fn start(c: Contract, approvals: PacketApprovals, config: &Config) -> Option<Arc<Self>> {
@@ -113,11 +113,6 @@ impl Display {
         } else {
             8192
         };
-        let row_bytes = c
-            .bins()
-            .len()
-            .checked_mul(c.pairs().len())?
-            .checked_mul(28)?;
         // A separate optional affinity; never move any science/IRQ thread.
         let reserved = config
             .rx_cpus
@@ -127,8 +122,7 @@ impl Display {
             .chain(config.prepare_cpu)
             .chain([config.writer_cpu])
             .collect::<BTreeSet<_>>();
-        let run_bytes = 4096 + c.boards.len() * 8192 + c.inputs.len() * 128;
-        let (rows, rx) = bounded::<(Arc<Row>, Instant)>(1);
+        let (rows, rx) = bounded::<(Arc<Row>, Instant)>(QUEUED_PRODUCTS);
         let (requests, commands) = bounded::<Request>(4);
         let (samples, packets) = bounded::<Sample>(POOL);
         let (returned, free) = bounded(POOL);
@@ -184,6 +178,7 @@ impl Display {
                         let selected_fast=fast.iter().next_back().filter(|(_,p)|p.len()>=expected && expected>0)
                             .or_else(||if fast.len()>1{fast.iter().next()}else{None})
                             .or_else(||fast.iter().next_back().filter(|(_,p)|p.values().map(|p|p.at).min().is_some_and(|at|at.elapsed()>=Duration::from_millis(34))));
+                        let selected_fast = selected_fast.filter(|_| r.selection.view.as_deref() != Some("cluster"));
                         let fast_window=selected_fast.map(|(w,_)|*w);
                         // Include data generation in cache; age is supplied separately.
                         let key=format!("{}:{:?}:{}",current.as_ref().map(|(v,_)|v.start).unwrap_or(0),fast_window,selected_fast.map(|(_,p)|p.len()).unwrap_or(0));
@@ -191,10 +186,10 @@ impl Display {
                             let age=current.as_ref().map(|(_,at)|at.elapsed().as_millis() as u64);
                             let cached=cache[slot].as_ref().filter(|(s,k,_)|s==&r.selection && k==&key).map(|(_,_,v)|v.clone());
                             let body=if let Some(v)=cached {v} else {
-                                let science=current.as_ref().map(|(row,_)|science(&c,row,&r.selection)).transpose()?;
+                                let science=current.as_ref().filter(|_| r.selection.view.as_deref() != Some("cluster_fast")).map(|(row,_)|science(&c,row,&r.selection)).transpose()?;
                                 let preview=selected_fast.map(|(window,p)|preview(&c,*window,p,&r.selection,grid.load(Ordering::Relaxed),stride)).transpose()?;
                                 let v=serde_json::to_vec(&json!({"schema":"xengine.monitor.frame.v1","catalog":catalog(&c),"science":science,"fast":preview}))?;
-                                ensure!(v.len()<=MAX_REPLY,"display reply exceeds 2 MiB budget");
+                                ensure!(v.len()<=MAX_REPLY,"display reply exceeds {} bytes",MAX_REPLY);
                                 cache[slot]=Some((r.selection.clone(),key,v.clone()));v
                             };
                             let mut v:Value=serde_json::from_slice(&body)?;
@@ -245,8 +240,6 @@ impl Display {
             approvals: approval_tx,
             prior_approvals,
             stride,
-            row_bytes,
-            run_bytes,
         }))
     }
     pub fn bind(&self, origin: u64) {
@@ -260,18 +253,8 @@ impl Display {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        // Retain at most two rows; size includes variable provenance.
-        if self.row_bytes.saturating_add(
-            row.provenance["valid_runs"]
-                .as_array()
-                .map(|v| v.len())
-                .unwrap_or(0)
-                .saturating_mul(self.run_bytes),
-        ) > ROW_LIMIT
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+        // Share the completed row regardless of geometry. Only the current row
+        // and one pending Arc can be retained by the display worker.
         if self.rows.try_send((row.clone(), Instant::now())).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -332,7 +315,7 @@ impl Display {
             .context("display worker busy")??
     }
     pub fn stats(&self) -> Value {
-        json!({"dropped_products":self.dropped.load(Ordering::Relaxed).to_string(),"dropped_packets":self.dropped_packets.load(Ordering::Relaxed).to_string(),"active_clients":self.clients.load(Ordering::Relaxed),"enabled":self.enabled.load(Ordering::Relaxed),"fast_suspended":self.pressure.load(Ordering::Relaxed),"policy":"lossy_no_backpressure","row_limit_bytes":ROW_LIMIT})
+        json!({"dropped_products":self.dropped.load(Ordering::Relaxed).to_string(),"dropped_packets":self.dropped_packets.load(Ordering::Relaxed).to_string(),"active_clients":self.clients.load(Ordering::Relaxed),"enabled":self.enabled.load(Ordering::Relaxed),"fast_suspended":self.pressure.load(Ordering::Relaxed),"policy":"lossy_no_backpressure","product_queue_capacity":QUEUED_PRODUCTS,"queued_products":self.rows.len()})
     }
 }
 pub async fn get_catalog(State(e): State<Arc<Engine>>) -> Json<Value> {
@@ -398,7 +381,11 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
         }
     }
     let mut bins = Vec::new();
-    let mut autos = vec![Vec::<Option<f64>>::new(); n];
+    // The cluster requests one baseline at native resolution. Avoid serializing
+    // the full inputs × bins auto-power cube for every preview tick.
+    let cluster = s.view.as_deref() == Some("cluster");
+    let need_autos = s.chart.as_deref() == Some("autos") || (s.view.is_none() && s.chart.is_none());
+    let mut autos = vec![Vec::<Option<f64>>::new(); if need_autos && !cluster { n } else { 0 }];
     let spectrum_targets = s.baselines(n)?.unwrap_or_else(|| {
         s.spectrum_target.map(|t| vec![t]).unwrap_or_else(|| targets.clone())
             .into_iter().map(|t| [s.reference, t]).collect()
@@ -407,15 +394,17 @@ fn science(c: &Contract, row: &Row, s: &Selection) -> Result<Value> {
         .iter()
         .map(|[r,t]| json!({"reference":r,"target":t,"real":[],"imag":[],"count":[],"flags":[]}))
         .collect::<Vec<_>>();
+    ensure!(!cluster || spectrum_targets.len() == 1, "one cluster baseline required");
+    let index: BTreeMap<_,_> = all.iter().copied().enumerate().map(|(i,b)|(b,i)).collect();
     // Never average across a frequency gap or a SPEC block boundary.
     let isolated=s.split_bins.as_deref().unwrap_or_default().split(',').filter_map(|x|x.parse::<u32>().ok()).collect::<std::collections::BTreeSet<_>>();
     for chunk in selected.chunk_by(|a, b| *b == *a + 1 && a / 256 == b / 256 && !isolated.contains(a) && !isolated.contains(b)) {
-        let width = selected.len().div_ceil(512).max(1);
+        let width = 1;
         for group in chunk.chunks(width) {
             bins.push(group[group.len() / 2]);
             let indices = group
                 .iter()
-                .map(|b| all.iter().position(|x| x == b).unwrap())
+                .map(|b| index[b])
                 .collect::<Vec<_>>();
             for (i, values) in autos.iter_mut().enumerate() {
                 let (mut sum, mut count) = (0i128, 0u128);
@@ -696,6 +685,17 @@ mod tests {
             ..Selection::default()
         };
         let result = science(&c, &row, &selection).unwrap();
+        let cluster = Selection {
+            view: Some("cluster".into()),
+            spectrum_target: Some(1),
+            targets: "1".into(),
+            ..selection.clone()
+        };
+        let native = science(&c, &row, &cluster).unwrap();
+        assert_eq!(native["bins"], json!(bins));
+        assert_eq!(native["auto_db"], json!([]));
+        assert_eq!(native["traces"][0]["count"].as_array().unwrap().len(), bins.len());
+        assert_eq!(result["bins"], json!(bins));
         let cell = &result["matrix"][pair(n, 0, 1)];
         assert_eq!(cell["coherence"], 1.0);
         assert_eq!(cell["count"], "10");
@@ -788,8 +788,6 @@ mod tests {
             approvals: bounded(1).0,
             prior_approvals: bounded(1).1,
             stride: 4096,
-            row_bytes: 28,
-            run_bytes: 1,
         };
         let row = Arc::new(Row {
             start: 0,
@@ -870,6 +868,48 @@ mod tests {
         }
         assert!(found, "worker did not publish bound-grid samples");
     }
+    #[tokio::test]
+    async fn full_band_single_node_shares_large_row_and_projects_one_baseline() {
+        let (mut c, approvals) = super::super::tests::fixture(4, 1, 0, false);
+        c.selected_blocks = (0..16).collect();
+        c.assignments[0].blocks = c.selected_blocks.clone();
+        let cells = c.bins().len() * c.pairs().len();
+        assert_eq!(cells, 4096 * 528);
+        let display = Display::start(
+            c.clone(),
+            PacketApprovals::new(&c, &approvals).unwrap(),
+            &Config::default(),
+        ).unwrap();
+        let selection = Selection {
+            view: Some("cluster".into()),
+            targets: "1".into(),
+            spectrum_target: Some(1),
+            ..Selection::default()
+        };
+        display.snapshot(selection.clone()).await.unwrap();
+        for _ in 0..100 {
+            if display.enabled.load(Ordering::Acquire) { break; }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let row = Arc::new(Row {
+            start: 3416, end: 32771416, dump_index: 0,
+            sum: vec![0; cells * 2], count: vec![8000; cells], flags: vec![0; cells],
+            provenance: json!({"expected_spectra":8000,"valid_runs":[]}),
+        });
+        display.offer(&row);
+        assert_eq!(display.dropped.load(Ordering::Relaxed), 0);
+        for _ in 0..50 {
+            let bytes = display.snapshot(selection.clone()).await.unwrap();
+            let frame: Value = serde_json::from_slice(&bytes).unwrap();
+            if frame["science"].is_null() { continue; }
+            assert_eq!(frame["science"]["bins"], json!(c.bins()));
+            assert_eq!(frame["science"]["traces"][0]["real"].as_array().unwrap().len(), 4096);
+            assert_eq!(Arc::strong_count(&row), 2);
+            return;
+        }
+        panic!("full-band display row was not published");
+    }
+
     #[test]
     fn catalog_includes_array_and_observation_geometry() {
         let (mut c, _) = super::super::tests::fixture(1, 1, 0, false);
