@@ -85,10 +85,13 @@ def time_anchor(contract):
             offsets = model.get("raw_sample0_offsets") or {}
         if model.get("raw_sample0_offsets") is not None:
             require(model["raw_sample0_offsets"] == offsets, "receiver and writer PPS offsets disagree")
+        local = ((science.get("environment") or {}).get("sky_time") or {}).get("label_policy") == "local_unverified"
+        if local:
+            require(sky.get("clock_status", {}).get("externally_verified") is False and sky.get("hardware_utc_qualified") is False, "local UTC must remain unverified")
         for board in contract["boards"]:
             name = str(board["board_id"])
             evidence = sky.get("boards", {}).get(name, {})
-            require(evidence.get("utc_label_source") == "synchronized_system_clock",
+            require(evidence.get("utc_label_source") == ("local_unverified" if local else "synchronized_system_clock"),
                     f"board {name} lacks qualified PPS UTC labels")
             require(len(contract["boards"]) == 1 or name in offsets,
                     f"board {name} lacks a committed PPS epoch offset")
@@ -99,7 +102,7 @@ def time_anchor(contract):
                       - unsigned(board["local_anchor_sample0"])
                       + unsigned(board["common_anchor_sample0"]))
             anchors.append((common, pps_utc_to_tai(utc_ns)))
-        origin = "system_pps"
+        origin = "local_unverified_pps" if local else "system_pps"
     else:
         declared = {row["board_id"]: row["time"] for row in model.get("board_times", [])}
         origin = contract["time_kind"]

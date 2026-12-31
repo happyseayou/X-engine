@@ -44,7 +44,13 @@ impl Contract {
             let key = board.board_id.to_string();
             let anchor = &sky["boards"][&key];
             ensure!(
-                anchor["utc_label_source"] == "synchronized_system_clock",
+                if science["environment"]["sky_time"]["label_policy"] == "local_unverified" {
+                    anchor["utc_label_source"] == "local_unverified"
+                        && sky["clock_status"]["externally_verified"] == false
+                        && sky["hardware_utc_qualified"] == false
+                } else {
+                    anchor["utc_label_source"] == "synchronized_system_clock"
+                },
                 "board {key} has no synchronized PPS label"
             );
             let utc_ns = number(&anchor["anchor_utc_ns"])?;
@@ -118,6 +124,22 @@ mod tests {
                 .push(json!({"board_id":board,"actual_epoch_raw_sample0":offset}));
         }
         c
+    }
+
+    #[test]
+    fn local_pps_requires_explicit_policy_and_unverified_evidence() {
+        let mut c = contract();
+        for key in ["1", "130"] {
+            c.science["sky_time"]["boards"][key]["utc_label_source"] = json!("local_unverified");
+        }
+        assert!(c.validate_sky_time().is_err());
+        c.science["environment"]["sky_time"]["label_policy"] = json!("local_unverified");
+        assert!(c.validate_sky_time().is_err());
+        c.science["sky_time"]["hardware_utc_qualified"] = json!(false);
+        c.science["sky_time"]["clock_status"] = json!({"externally_verified":false});
+        c.validate_sky_time().unwrap();
+        c.science["sky_time"]["clock_status"]["externally_verified"] = json!(true);
+        assert!(c.validate_sky_time().is_err());
     }
 
     #[test]
