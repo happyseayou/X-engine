@@ -5,7 +5,8 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use xengine_config::node::Contract;
-use xengine_core::node::{INVALID, MISSING};
+use xengine_core::node::{INVALID, MISSING, FIR_SATURATION, FFT_OVERFLOW, QUANT_CLIP};
+const NUMERIC: u32 = FIR_SATURATION | FFT_OVERFLOW | QUANT_CLIP;
 use xengine_protocol::CorrectionIdentity;
 
 type Key = (u16, u64, u64, u64); // board, receiver session, revision, segment
@@ -123,6 +124,7 @@ pub struct Quality {
     valid: u64,
     guard: u64,
     missing: u64,
+    numeric: u64,
     invalid: u64,
     rejected: u64,
     affected_rows: u64,
@@ -140,6 +142,7 @@ impl Quality {
             valid: 0,
             guard: 0,
             missing: 0,
+            numeric: 0,
             invalid: 0,
             rejected: 0,
             affected_rows: 0,
@@ -296,13 +299,15 @@ impl Quality {
                         continue;
                     }
                     if ids.iter().any(|&i| {
-                        run.flags[i] & !MISSING != 0
-                            && !(run.flags[i] == INVALID && protected.contains(&boards[i]))
+                        run.flags[i] & !(MISSING | NUMERIC) != 0
+                            && !(run.flags[i] & !NUMERIC == INVALID && protected.contains(&boards[i]))
                     }) {
                         hard[pi] = true;
                         self.invalid += run.spectra;
                     } else if flags & MISSING != 0 {
                         self.missing += run.spectra
+                    } else if flags & NUMERIC != 0 {
+                        self.numeric += run.spectra
                     } else {
                         self.guard += run.spectra
                     }
@@ -326,7 +331,7 @@ impl Quality {
             "FAIL"
         } else if self.rejected > 0 {
             "DEGRADED"
-        } else if self.missing > 0 {
+        } else if self.missing > 0 || self.numeric > 0 {
             "WARN"
         } else {
             "PASS"
@@ -346,7 +351,7 @@ impl Quality {
         "schema":"xengine.acquisition-quality.v1","grade":self.grade(),"min_valid_percent":self.minimum,
         "unit":"block_baseline_spectrum","expected":self.expected.to_string(),"valid":self.valid.to_string(),
         "valid_fraction":(self.expected>0).then(||self.valid as f64/self.expected as f64),
-        "expected_guard_loss":self.guard.to_string(),"missing":self.missing.to_string(),"unexpected_invalid":self.invalid.to_string(),
+        "numeric_exclusions":self.numeric.to_string(),"expected_guard_loss":self.guard.to_string(),"missing":self.missing.to_string(),"unexpected_invalid":self.invalid.to_string(),
         "affected_rows":self.affected_rows,"rejected_block_pairs":self.rejected,"unclassified_flags":self.unknown});
         if self.transport_missing>0{report["transport_missing_rows"]=json!(self.transport_missing.to_string());}
         report

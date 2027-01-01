@@ -173,6 +173,7 @@ struct View {
     discarded_preroll: u64,
     user_ring_drops: u64,
     packet_loss_policy: String,
+    pfb_history: anomaly::PfbHistory,
     anomalies: Arc<anomaly::Anomalies>,
     quarantined_packets: u64,
     board_high: BTreeMap<u16, u64>,
@@ -216,6 +217,7 @@ impl Default for View {
             discarded_preroll: 0,
             user_ring_drops: 0,
             packet_loss_policy: "strict".into(),
+            pfb_history: Default::default(),
             anomalies: Default::default(),
             quarantined_packets: 0,
             board_high: BTreeMap::new(),
@@ -479,7 +481,7 @@ impl Engine {
                     "scale_mode":a.scale_mode,"scale_id":a.scale_id})).collect::<Vec<_>>(),
             "sky_time_mapping_id":own.contract.as_ref().and_then(Contract::sky_time_mapping_id),
             "visibility_phase_center":v.product.as_ref().map(|r|&r.provenance["visibility_phase_center"]),
-            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"mac_refresh":v.mac_refresh,"late_packets":v.late_packets,"receive_integrity":{"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"mac_refresh":v.mac_refresh,"late_packets":v.late_packets,"receive_integrity":{"first_numeric_exclusion":v.pfb_history.boards,"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config
@@ -928,6 +930,9 @@ impl Pipeline {
                         let mut last_affinity_check = Instant::now();
                         let mut last_statistics = Instant::now();
                         let mut science_seen=false;
+                        // The sticky bit can stay high at line rate. Only the
+                        // first flagged packet per board/worker takes the lock.
+                        let mut warned_boards = BTreeSet::new();
                         let mut report_at=Instant::now();
                         let indices = rx_rings
                             .iter()
@@ -971,7 +976,7 @@ impl Pipeline {
                                         if let Some((route,_))=lane {
                                             ensure!((h.board_id,h.block_index)==(route.board_id,route.block_index),"unexpected board/block");
                                         }
-                                        ensure!(h.version==7,"live receive requires SPEC7");
+                                        ensure!(h.version==8,"live receive requires SPEC8");
                                         ensure!(
                                             ingress_boards.contains(&h.board_id),
                                             "board arrived on unapproved ingress {interface}"
@@ -996,6 +1001,11 @@ impl Pipeline {
                                                 && r.route.destination_port == p.destination_port,
                                             "unapproved packet route"
                                         );
+                                        if let Some(slot) = anomaly::overflow_slot(headers) {
+                                            if warned_boards.insert(slot.board_id) {
+                                                view.lock().pfb_history.observe(&observation, slot, "rx");
+                                            }
+                                        }
                                         let q = reorder.get_mut(&i).unwrap();
                                         let duplicates_before = q.duplicates;
                                         let drops_before=q.overflow_drops;
@@ -1238,6 +1248,9 @@ fn publish_rows(live: &mut Recorder, view: &Arc<Mutex<View>>) -> Result<()> {
         if !phase.is_null() {
             row.provenance["visibility_phase_center"] = phase;
         }
+        if !v.pfb_history.boards.is_empty() {
+            row.provenance["first_numeric_exclusion"] = json!(v.pfb_history.boards);
+        }
         let row = Arc::new(row);
         v.outputs.row(&row);
         #[cfg(all(test, feature = "cuda"))]
@@ -1318,6 +1331,17 @@ where
     let mut packet_approvals = approvals::PacketApprovals::new(&c, &approved)?;
     {
         let mut v = view.lock();
+        if let Some(proof) = c.science.get("common_pps_commissioning") {
+            let proof: xengine_config::common_pps::Proof = serde_json::from_value(proof.clone())?;
+            for board in proof.boards {
+                for packet in board.headers {
+                    let group = xengine_protocol::SpecGroup::decode(&packet)?;
+                    if let Some(slot) = anomaly::overflow_slot(group.headers()) {
+                        v.pfb_history.observe(&c.observation_id, slot, "pps");
+                    }
+                }
+            }
+        }
         v.model_tails = approvals::approval_tails(&approved)?;
         v.phases.initialize(&c.science["model"]);
         if c.science["initial_evidence"]["stage"] == "diagnostic_bootstrap_loaded" {
@@ -1697,6 +1721,9 @@ where
     }
     {
         let mut v = view.lock();
+        if let Some(slot) = anomaly::overflow_slot(group.headers()) {
+            v.pfb_history.observe(&c.observation_id, slot, "rx");
+        }
         v.latest = v.latest.max(t);
         v.packets += 1;
         v.board_seen.insert(h.board_id, Instant::now());
@@ -1830,11 +1857,14 @@ async fn status(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(e.status())
 }
 async fn capabilities() -> Json<Value> {
+    let registry: Value = serde_json::from_str(include_str!("../../../config/contracts/current.json"))
+        .expect("compiled contract");
     Json(json!({
         "schema":"xengine.capabilities.v1",
         "managed_api":"/api/managed/v4",
         "contract_version":4,
-        "spec_input":"t510.spec.v7",
+        "spec_input":"t510.spec.v8",
+        "spectrum_quality":registry["data"]["spectrum_quality"],
         "spec_quantization":{"bits":[16,8,4],"time_count_by_bits":{"16":1,"8":2,"4":4},"scope":"per_board","visibility_units":"wire_counts_squared"},
         "visibility_output":"xengine.visibility.v1","wire_schema":"xengine.visibility.v2","delivery":["best_effort","selective_retransmit"],
         "recording_processor":"mswriter",
@@ -1984,7 +2014,7 @@ pub fn run(path: &Path, validate: bool) -> Result<()> {
     affinity::validate_service_pool(&c)?;
     if validate {
         let mut report =
-            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":7,"visibility_schema":"xengine.visibility.v2","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"rx_backend":c.rx_backend,"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
+            json!({"status":"PASS","control_mode":"managed","contract_version":4,"protocol_version":8,"visibility_schema":"xengine.visibility.v2","science_schema":"xengine.node-observation.v2","recording_processor":"mswriter","component_contracts_sha256":hex::encode(Sha256::digest(include_bytes!("../../../config/contracts/current.json"))),"rx_backend":c.rx_backend,"requested_affinity":{"rx_cpus":c.rx_cpus,"rx_workers_per_cpu":c.rx_workers_per_cpu,"prepare_cpu":c.prepare_cpu,"gpu_cpu":c.gpu_cpu},"gpu_batch":c.gpu_batch,"prepared_batches":c.prepared_batches,"pipeline_lag_ms":c.pipeline_lag_ms,"packet_loss_policy":c.packet_loss_policy,"gpu_device":c.gpu_device,"gpu_memory_mode":c.gpu_memory_mode,"writer_cpu":c.writer_cpu,"host_affinity_checked":false,"capture_started":false,"device_writes":false});
         if !c.service_cpus.is_empty() {
             report["requested_affinity"]["service_cpus"] = json!(c.service_cpus);
         }
@@ -2312,8 +2342,8 @@ mod tests {
             boards: (0..boards)
                 .map(|b| Board {
                     board_id: b as u16,
-                    protocol_version: 7,
-                    core_version: "0x0001003a".into(),
+                    protocol_version: 8,
+                    core_version: "0x0001003b".into(),
                     local_anchor_sample0: (3416 + b as u64 * 4096).to_string(),
                     common_anchor_sample0: "3416".into(),
                     synchronization_id: "offline-common-grid".into(),
@@ -2403,7 +2433,7 @@ mod tests {
         let b = c.boards.iter().find(|b| b.board_id == a.board_id).unwrap();
         let local = common + decimal(&b.local_anchor_sample0).unwrap() - 3416;
         let mut h = Header::new_with_sample_rate(a.board_id, block, 0, c.sample_rate_hz).unwrap();
-        h.version = 7;
+        h.version = 8; h.spec_status_flags |= 1<<27;
         h.sample0 = local;
         h.model_tag = 1;
         h.correction_id = 1;
@@ -2662,7 +2692,7 @@ mod tests {
             let elapsed = began.elapsed().as_secs_f64();
             assert_eq!(view.lock().packets, count as u64);
             assert_eq!(probe.frozen.as_ref().unwrap()["ready"], true);
-            eprintln!("simulated SPEC7 probe, {history} approved segments: {count} packets in {elapsed:.6}s, {:.3} Mpps, {:.3}x 8-input full-band packet rate", count as f64/elapsed/1e6, count as f64/elapsed/1_250_000.);
+            eprintln!("simulated SPEC8 probe, {history} approved segments: {count} packets in {elapsed:.6}s, {:.3} Mpps, {:.3}x 8-input full-band packet rate", count as f64/elapsed/1e6, count as f64/elapsed/1_250_000.);
         }
     }
 
@@ -3016,6 +3046,15 @@ mod tests {
 
     #[test]
     fn continuous_worker_reserves_two_outlets_and_keeps_integrating() {
+        exercise_outlets(false);
+    }
+
+    #[test]
+    fn fft_mask_allows_probe_integration_both_outlets_and_stop() {
+        exercise_outlets(true);
+    }
+
+    fn exercise_outlets(overflow: bool) {
         use xengine_output::visibility::{self, decode_row, udp, Kind, Manifest};
 
         let (mut c, a) = fixture(1, 1, 0, true);
@@ -3049,9 +3088,15 @@ mod tests {
         };
         let origin = 7512;
         let step = 4096;
+        let board = a[0].board_id.to_string();
+        let bg_board = board.clone();
         let feed = |common| {
             for block in &c.selected_blocks {
-                tx.send(packet(&c, &a[0], *block, common)).unwrap();
+                let mut p = packet(&c, &a[0], *block, common);
+                if overflow && common == origin {
+                    p.bytes[82] |= 8;
+                }
+                tx.send(p).unwrap();
             }
         };
         feed(3416);
@@ -3098,6 +3143,7 @@ mod tests {
                         Kind::Event => windows.push(serde_json::from_slice::<Value>(&m.bytes).unwrap()),
                         Kind::Row => {
                             let row=decode_row(&m.bytes,bg_manifest.cells()).unwrap();
+                            assert_eq!(row.provenance["first_numeric_exclusion"][&bg_board].is_object(), overflow);
                             spans.push((row.start,row.end));
                         }
                         Kind::End=>return (windows,spans),
@@ -3117,7 +3163,8 @@ mod tests {
                         return (terminal, spans);
                     }
                     let row = decode_row(&message.bytes, manifest.cells()).unwrap();
-                    assert!(row.count.iter().all(|&n| n == (row.end-row.start)/step));
+                    assert_eq!(row.provenance["first_numeric_exclusion"][&board].is_object(), overflow);
+                    assert!(row.count.iter().all(|&n| n == (row.end-row.start)/step - u64::from(overflow && row.start==origin)));
                     spans.push((row.start,row.end));
                 }
             }

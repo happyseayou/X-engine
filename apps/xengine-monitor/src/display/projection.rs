@@ -122,6 +122,7 @@ pub(super) fn status(state: &Shared, selection: &Selection, failures: u32) -> St
         (
             "receive_integrity",
             &[
+                "first_numeric_exclusion",
                 "kernel_drops",
                 "user_ring_drops",
                 "duplicates_or_late",

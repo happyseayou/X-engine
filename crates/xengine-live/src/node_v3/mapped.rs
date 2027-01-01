@@ -2,7 +2,7 @@
 //! RX copies native payloads. GPU decodes each route when loading shared memory.
 use super::*;
 use crate::net::Ring;
-use xengine_core::node::{INVALID, MISSING};
+use xengine_core::node::{input_flags, MISSING};
 use xengine_gpu::{MappedHostRegion, RingInput};
 use xengine_output::node_pipeline::{OutputScale, ValidRun};
 mod prepared;
@@ -130,7 +130,9 @@ mod tests {
             &BTreeSet::new(),
         )
         .unwrap();
-        assert_eq!(batch.spectra, 2);
+        assert_eq!(batch.spectra, 1);
+        let slots=prepared::scatter(std::slice::from_ref(&batch), &rings, &vec![0;rings.len()], 1).unwrap().unwrap();
+        assert!(slots.iter().all(|&s|s==0x8100_0000));
         // The IQ4 packet spans this window edge. Its T2 alone is invalid.
         let starts = vec![2; rings.len()];
         let second = select_batch_from(
@@ -160,20 +162,24 @@ mod tests {
             assert_eq!(b.valid, [1; 16]);
         }
         assert_eq!(frames.len(), 2);
-        for frame in frames {
+        for (t,frame) in frames.into_iter().enumerate() {
             for b in frame.blocks {
-                assert_eq!(b.valid, [1; 16]);
+                for i in 0..16 {
+                    let lost=t==0 && matches!(i%8,0|7);
+                    assert_eq!(b.valid[i],u8::from(!lost));
+                    assert_eq!(b.flags[i],if lost {xengine_core::node::QUANT_CLIP} else {0});
+                }
                 let (sums, counts) =
                     xengine_core::node::correlate_exact(&b.iq, &b.valid, 1, 256, 16).unwrap();
                 verify(&b.iq, &b.valid, &sums, &counts);
-                assert_eq!(counts[8], 1);
-                assert_eq!(&sums[16..18], &[1913, -120]);
+                assert_eq!(counts[8], t as u64);
+                assert_eq!(&sums[16..18], if t==0 {&[0,0]} else {&[1913, -120]});
             }
         }
     }
     #[test]
     fn fragmented_coverage_counts_joint_validity_in_input_order() {
-        let pairs = [[1,1], [1,0], [1,1], [0,0], [0,1], [1,1]];
+        let pairs = [[8,8], [8,0], [8,8], [0,0], [0,8], [8,8]];
         let mut valid = Header::new_with_sample_rate(0, 0, 0, 320_000_000).unwrap();
         valid.version = 4;
         valid.correction_flags = 1;
@@ -536,14 +542,14 @@ fn same_context(a: Option<Header>, b: Option<Header>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            packet_context(&a)==packet_context(&b)
+            a.correction_identity()==b.correction_identity() && a.contract()==b.contract() && a.correction_flags==b.correction_flags
         }
         _ => false,
     }
 }
 #[inline]
-fn packet_context(h:&Header)->(xengine_protocol::CorrectionIdentity,xengine_protocol::StreamContract,u32) {
-    (h.correction_identity(),h.contract(),h.correction_flags)
+fn packet_context(h:&Header)->(xengine_protocol::CorrectionIdentity,xengine_protocol::StreamContract,u32,[u8;3]) {
+    (h.correction_identity(),h.contract(),h.correction_flags,h.quality_masks())
 }
 #[inline]
 fn within_execution_bounds(h: &Header) -> bool {
@@ -745,18 +751,18 @@ struct Batch {
 impl Batch {
     // Counts follow the actual board associated with each input, including
     // arbitrary input permutations. Never infer joint validity from marginal totals.
-    fn add_coverage(&self, boards: usize, pair_boards: &[[usize; 2]], counts: &mut [u64]) {
-        debug_assert_eq!(counts.len() * boards, self.headers.len() * pair_boards.len());
+    fn add_coverage(&self, boards: usize, pair_lanes: &[[usize; 2]], counts: &mut [u64]) {
+        debug_assert_eq!(counts.len() * boards, self.headers.len() * pair_lanes.len());
         for (headers, block) in self.headers.chunks_exact(boards)
-            .zip(counts.chunks_exact_mut(pair_boards.len()))
+            .zip(counts.chunks_exact_mut(pair_lanes.len()))
         {
-            let valid = |i: usize| headers[i].as_ref().is_some_and(|h| h.correction_valid());
-            if (0..boards).all(valid) {
+            let valid = |i: usize| headers[i / 8].is_some_and(|h| h.input_valid((i % 8) as u8));
+            if headers.iter().all(|h| h.is_some_and(|h| h.correction_valid() && h.invalid_lanes()==0)) {
                 for count in block {
                     *count += self.spectra as u64;
                 }
             } else {
-                for (&[left, right], count) in pair_boards.iter().zip(block) {
+                for (&[left, right], count) in pair_lanes.iter().zip(block) {
                     if valid(left) && valid(right) {
                         *count += self.spectra as u64;
                     }
@@ -773,7 +779,7 @@ pub(super) struct DataPlane {
     mapped: Vec<MappedHostRegion>,
     pub rings: Rings,
     inputs: Vec<RingInput>,
-    pair_boards: Vec<[usize; 2]>,
+    pair_lanes: Vec<[usize; 2]>,
     route_valid: Vec<u8>,
     seen_producer: Vec<u64>,
     next: Option<u64>,
@@ -832,8 +838,8 @@ impl DataPlane {
         Ok(Self {
             gpu,
             mapped,
-            pair_boards: c.pairs().into_iter()
-                .map(|pair| pair.map(|i| inputs[i as usize].board as usize))
+            pair_lanes: c.pairs().into_iter()
+                .map(|pair| pair.map(|i| inputs[i as usize].board as usize * 8 + inputs[i as usize].lane as usize))
                 .collect(),
             route_valid: vec![0; rings.len()],
             seen_producer: vec![0; rings.len()],
@@ -982,7 +988,7 @@ impl DataPlane {
                     .iter()
                     .map(|input| {
                         u8::from(
-                            headers[input.board as usize].is_some_and(|h| h.correction_valid()),
+                            headers[input.board as usize].is_some_and(|h| h.input_valid(input.lane as u8)),
                         )
                     })
                     .collect();
@@ -991,8 +997,7 @@ impl DataPlane {
                     .iter()
                     .map(|input| match headers[input.board as usize] {
                         None => MISSING,
-                        Some(h) if !h.correction_valid() => INVALID,
-                        _ => 0,
+                        Some(h) => input_flags(&h, input.lane as u8),
                     })
                     .collect();
                 ValidRun {
@@ -1155,7 +1160,10 @@ impl DataPlane {
                 v
             })
             .collect::<Vec<_>>();
-        let frame_slots=group.as_ref().and_then(|g|g.slots.as_deref());
+        let single = if group.is_none() {
+            prepared::scatter(std::slice::from_ref(&batch), &self.rings, starts, batch.spectra)?
+        } else { None };
+        let frame_slots=group.as_ref().and_then(|g|g.slots.as_deref()).or(single.as_deref());
         self.route_valid.fill(0);
         let parts = group.as_ref().map(|g| g.parts.as_slice()).unwrap_or(std::slice::from_ref(&batch));
         for part in parts {
@@ -1303,9 +1311,9 @@ impl DataPlane {
         // correlate_node_impl has synchronized the CUDA stream. All remaining
         // work uses owned headers and device products, never the RX payload.
         self.release(release, &mut timing)?;
-        let mut coverage_counts = vec![0; self.rings.len() / c.boards.len() * self.pair_boards.len()];
+        let mut coverage_counts = vec![0; self.rings.len() / c.boards.len() * self.pair_lanes.len()];
         for part in parts {
-            part.add_coverage(c.boards.len(), &self.pair_boards, &mut coverage_counts);
+            part.add_coverage(c.boards.len(), &self.pair_lanes, &mut coverage_counts);
         }
         {let mut v=timing.lock(view);if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
         for (output,(cursor,end,n,revision,closed,reason)) in plan.into_iter().enumerate() {

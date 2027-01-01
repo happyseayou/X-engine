@@ -94,6 +94,8 @@ impl WriterProcess {
                 "--root",
                 self.root.to_str().unwrap(),
             ])
+            .arg("--python")
+            .arg(std::env::var("MSWRITER_TEST_PYTHON").unwrap_or_else(|_|"python3".into()))
             .spawn()
             .unwrap();
     }
@@ -784,6 +786,19 @@ fn quality_requires_actual_matching_guard_and_applies_threshold_per_block() {
         (q.grade(),reject)
     };
     assert_eq!(assess(&row).0,"PASS");
+    for flag in [16,32,64,112] {
+        let mut numeric = row.clone();
+        numeric.provenance["valid_runs"][1]["packet_correction_flags"] = json!([1]);
+        numeric.provenance["valid_runs"][1]["flags"] = json!([flag,flag,flag,flag]);
+        numeric.flags[..2560].fill(flag);
+        let mut quality=Quality::new(&m.contract).unwrap();
+        assert!(quality.observe(&m.contract,&numeric).unwrap().is_empty());
+        assert_eq!(quality.grade(),"WARN");
+        assert_eq!(quality.report()["numeric_exclusions"],"80"); // 8 spectra × 10 pairs, block 15 only
+        assert_eq!(quality.report()["expected_guard_loss"],"80");
+        numeric.count[..2560].fill(7599);
+        assert_eq!(assess(&numeric).0,"DEGRADED");
+    }
     for flag in [0,1,4,32,64,66] {
         let mut bad = row.clone();
         bad.provenance["valid_runs"][1]["packet_correction_flags"] = json!([flag]);

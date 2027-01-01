@@ -1,6 +1,6 @@
 //! Bounded commissioning admission, never UTC or scientific qualification.
 //! Physical PPS bracketing and original scheduled-start readbacks are checked
-//! alongside two actual SPEC7 packets per board. Packet identity stays fenced.
+//! alongside two actual SPEC8 packets per board. Packet identity stays fenced.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,7 +99,7 @@ impl Proof {
                 && a.block_index==z.block_index && a.sample0>=origin && (a.sample0-origin)%stride==0,
                 "output does not prove consecutive common-grid spectra");
             for h in first.headers().iter().chain(next.headers()) {
-                ensure!(h.board_id==b.board_id && h.version==7 && h.correction_valid() && h.epoch_mode==2
+                ensure!(h.board_id==b.board_id && h.version==8 && h.correction_valid() && h.epoch_mode==2
                     && h.sync_status as u32 & xengine_protocol::REQUIRED_STAGE32_SYNC == xengine_protocol::REQUIRED_STAGE32_SYNC
                     && h.sync_generation==generation && h.sync_observation_tag==tag && h.independent.time_anchor_sample0==0
                     && h.independent.time_anchor_tai_seconds==0 && h.independent.time_anchor_tai_fraction_ns==0
@@ -132,7 +132,7 @@ mod tests {
         let mut rows=Vec::new();
         for id in [1,130] {
             let mut h=Header::new_with_sample_rate(id,15,8,320_000_000).unwrap();
-            h.version=7;
+            h.version=8;h.spec_status_flags |= 1<<27;
             h.independent.receive_session_id=id as u64+1;
             h.independent.time_mapping_id=9;
             h.independent.independent_quality=4u64<<32;
@@ -141,6 +141,17 @@ mod tests {
         }
         (Proof {schema:"common-pps-commissioning.v1".into(),absolute_time_qualified:false,science_qualified:false,generation:"1".into(),observation_tag:"1".into(),sample_rate_hz:None,spectrum_stride_raw_ticks:None,boards:rows},json!({"data_origin":"hardware","time_kind":"relative","sample_rate_hz":320000000,"start_sample0":"3200000000","end_sample0":"99200000000","boards":[{"board_id":1,"time_qualified":false,"local_anchor_sample0":"0","common_anchor_sample0":"0"},{"board_id":130,"time_qualified":false,"local_anchor_sample0":"0","common_anchor_sample0":"0"}]}))
     }
+    #[test]
+    fn spec8_numeric_mask_does_not_block_pps_or_weaken_identity() {
+        let (mut proof, contract) = fixture();
+        for i in [1, 0] {
+            proof.boards[0].headers[i][82] |= 8;
+            proof.validate(&contract).unwrap();
+        }
+        proof.boards[0].headers[1][80] |= xengine_protocol::SPEC_PFB_DATA_HALT_FLAG as u8;
+        assert!(proof.validate(&contract).is_err());
+    }
+
     #[test] fn measured_commissioning_admission_and_fail_closed_mutations() {
         let (p,c)=fixture();p.validate(&c).unwrap();
         let mut wrong=c.clone();wrong["time_kind"]=json!("tai");assert!(p.validate(&wrong).is_err());
@@ -199,7 +210,7 @@ mod tests {
         c["start_sample0"]=json!("32788");c["end_sample0"]=json!((32788u64+60*320_000_000).to_string());
         for b in &mut p.boards {
             let mut h=Header::new_with_sample_rate(b.board_id,14,4,160_000_000).unwrap();
-            h.version=7;h.sample0=32788;
+            h.version=8;h.spec_status_flags |= 1<<27;h.sample0=32788;
             h.independent.receive_session_id=b.board_id as u64+1;
             h.independent.time_mapping_id=9;h.independent.independent_quality=4u64<<32;
             let mut z=h;z.frame_id+=16;z.seq_no+=16;z.sample0+=8192;

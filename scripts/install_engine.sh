@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Hub maintenance must already own the board and have stopped the receiver.
-# Replace only the current engine; leave the independent panel available.
+# Replace the current engine and its verified wire contract; leave the independent panel available.
 set -euo pipefail
 binary="${1:?usage: install_engine.sh BINARY EXPECTED_SHA256 GPU_GATE EVIDENCE_DIRECTORY}"
 expected="${2:?expected SHA256 required}"
 gpu="${3:?GPU gate required}"
 evidence="${4:?evidence directory required}"
+contract="${5:-/opt/xengine/current/config/contracts/current.json}"
 current=/opt/xengine/current
 test -d "$current"
 test ! -L "$current"
@@ -42,17 +43,20 @@ elif gate['schema']=='xengine.node-gpu-gate.v2':
 else:
     assert gate['schema']=='xengine.node-gpu-gate.v1'
 p=pathlib.Path(sys.argv[2]);m=json.loads((p/'release.json').read_text())
-assert m['control_mode']=='managed' and m['protocol_version']==7 and m['managed_contract_version'] in (3,4)
+assert m['control_mode']=='managed' and m['protocol_version'] in (7,8) and m['managed_contract_version'] in (3,4)
 assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
 for name,sha in m['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==sha,name
 PY
 mkdir -p "$evidence"
 test ! -e "$evidence/install-complete.json"
 "$binary" --current-config "$current/configs/current-managed.yaml" --validate-config > "$evidence/config-validation.json"
-python3 - "$evidence/config-validation.json" "$current/release.json" <<'PYTHON'
-import json,pathlib,sys
-v,m=[json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]]
-assert v['component_contracts_sha256']==m['component_contracts_sha256'] and v['contract_version']==m['managed_contract_version']
+python3 - "$evidence/config-validation.json" "$current/release.json" "$contract" <<'PYTHON'
+import hashlib,json,pathlib,sys
+v,m=[json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:3]]
+raw=pathlib.Path(sys.argv[3]).read_bytes()
+data=json.loads(raw)['data']
+assert v['protocol_version']==data['spec_version']==8 and data['core_version']=='0x0001003b'
+assert v['component_contracts_sha256']==hashlib.sha256(raw).hexdigest() and v['contract_version']==m['managed_contract_version']
 PYTHON
 cp "$current/release.json" "$evidence/release-before.json"
 sha256sum "$current/bin/xengine-monitor" > "$evidence/monitor-before.sha256"
@@ -68,11 +72,19 @@ trap failed ERR
 published=1
 sudo -n install -m 0755 "$binary" "$current/bin/.xengine.next"
 sudo -n mv "$current/bin/.xengine.next" "$current/bin/xengine"
-sudo -n python3 - "$current" "$expected" "$gpu" <<'PY'
+sudo -n install -m 0644 "$contract" "$current/config/contracts/.current.next"
+sudo -n mv "$current/config/contracts/.current.next" "$current/config/contracts/current.json"
+sudo -n python3 - "$current" "$expected" "$gpu" "$evidence/config-validation.json" <<'PY'
 import datetime,hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]);sha=sys.argv[2]
 assert hashlib.sha256((p/'bin/xengine').read_bytes()).hexdigest()==sha
 path=p/'release.json';m=json.loads(path.read_text());m['files']['bin/xengine']=sha
+v=json.loads(pathlib.Path(sys.argv[4]).read_text())
+name='config/contracts/current.json'
+assert hashlib.sha256((p/name).read_bytes()).hexdigest()==v['component_contracts_sha256']
+m['files'][name]=m['component_contracts_sha256']=v['component_contracts_sha256']
+m['protocol_version']=v['protocol_version']
+m['supported_protocol_versions']=[v['protocol_version']]
 gate=json.loads(pathlib.Path(sys.argv[3]).read_text())
 if gate['schema']=='xengine.ring-residency-gate.v1' and gate.get('full_band_windows')=='PASS':
  m['full_band_update']={'updated_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),

@@ -394,8 +394,8 @@ impl GpuCorrelator {
             return Err(GpuError::Shape("mapped node ring geometry".into()));
         }
         if let Some(slots)=frame_slots {
-            if slots.len()!=spectra*rings.len() || slots.iter().enumerate().any(|(i,&slot)|
-                slot!=u32::MAX && (valid[i%rings.len()]==0 || u64::from(slot)>=rings[i%rings.len()].slots)) {
+            if rings.iter().any(|r|r.slots>=1<<24) || slots.len()!=spectra*rings.len() || slots.iter().enumerate().any(|(i,&slot)|
+                slot!=u32::MAX && (valid[i%rings.len()]==0 || u64::from(slot & 0x00ff_ffff)>=rings[i%rings.len()].slots)) {
                 return Err(GpuError::Shape("per-spectrum ring slot map".into()));
             }
         }

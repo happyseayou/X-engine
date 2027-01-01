@@ -92,3 +92,51 @@ pub(super) fn model_detail(
     };
     format!("{error:#}; field={field} expected revision={revision} reference={start} until={end} reference <= effective <= sample < until")
 }
+
+/// One observation-local warning per board, independent of rejected packets.
+/// The sample identifies where we first saw the bit, not when the fault occurred.
+#[derive(Default)]
+pub(super) struct PfbHistory {
+    pub(super) boards: BTreeMap<u16, Value>,
+}
+
+#[inline]
+pub(super) fn overflow_slot(headers: &[Header]) -> Option<&Header> {
+    headers.iter().find(|h| h.invalid_lanes() != 0)
+}
+
+impl PfbHistory {
+    pub(super) fn observe(&mut self, obs: &str, h: &Header, source: &str) {
+        self.boards.entry(h.board_id).or_insert_with(|| {
+            let event = json!({
+                "first_seen_sample0": h.sample0.to_string(),
+                "first_seen_block": h.block_index,
+                "source": source, "spec_status_flags": h.spec_status_flags,
+                "fir_fft_quant_masks": h.quality_masks()
+            });
+            tracing::warn!(observation_id = obs, board = h.board_id, %event,
+                "SPEC8 numeric saturation, excluding affected input samples");
+            event
+        });
+    }
+}
+
+#[test]
+fn numeric_overflow_is_observation_local_and_preserves_first_sighting() {
+    let mut h = Header::new(1, 0, 0);
+    h.version = 8;
+    let mut flagged = h;
+    flagged.spec_status_flags |= 1<<19;
+    flagged.sample0 = 4096;
+    assert!(overflow_slot(&[h]).is_none());
+    let mut history = PfbHistory::default();
+    history.observe("obs", overflow_slot(&[h, flagged]).unwrap(), "pps");
+    flagged.sample0 += 4096;
+    history.observe("obs", &flagged, "rx");
+    flagged.board_id = 130;
+    history.observe("obs", &flagged, "rx");
+    assert_eq!(history.boards.len(), 2);
+    assert_eq!(history.boards[&1]["first_seen_sample0"], "4096");
+    assert_eq!(history.boards[&1]["source"], "pps");
+    assert!(PfbHistory::default().boards.is_empty());
+}

@@ -36,7 +36,7 @@ assert all(x['realtime_multiple']>=1.5 for x in pipeline['profiles'] if x['input
 assert cfg['gpu_memory_mode']=='auto' or cfg['gpu_memory_mode']==gate['memory_mode']
 assert gate['device']['index']==cfg['gpu_device']
 assert gate['thread_affinity']['requested_cpu']==cfg['requested_affinity']['gpu_cpu'] and gate['thread_affinity']['actual_cpus']==[cfg['requested_affinity']['gpu_cpu']]
-assert m['control_mode']=='managed' and m['protocol_version']==7 and m['managed_contract_version']==3
+assert m['control_mode']=='managed' and m['protocol_version']==8 and m['managed_contract_version']==3
 assert hashlib.sha256((p/'config/contracts/current.json').read_bytes()).hexdigest()==m['component_contracts_sha256']
 for n,h in m['files'].items():assert hashlib.sha256((p/n).read_bytes()).hexdigest()==h,n
 PY

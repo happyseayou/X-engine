@@ -231,6 +231,8 @@ fn run(
         let next = Faults::read(faults.uvm_tid);
         let clips: Vec<_> = rings.iter().map(|r| json!({
             "board_id":r.route.board_id, "block":r.route.block_index,
+            "fir_saturated_spectra_by_adc":r.ring.fir_saturated.each_ref().map(|v|v.load(Ordering::Relaxed).to_string()),
+            "fft_overflow_spectra_by_adc":r.ring.fft_overflow.each_ref().map(|v|v.load(Ordering::Relaxed).to_string()),
             "packets_by_adc":r.ring.quant_clip_packets.each_ref().map(|v|v.load(Ordering::Relaxed).to_string())
         })).collect();
         let sample = json!({"quant_clip_packets":clips,"unix_ms":epoch_ms().to_string(),"elapsed_ms":ms(now.duration_since(last)),

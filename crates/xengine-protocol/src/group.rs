@@ -39,7 +39,7 @@ impl SpecGroup {
                 words[10..12].copy_from_slice(&d[3..5]);
                 words[16..24].copy_from_slice(&d[5..13]);
                 words[29..32].copy_from_slice(&d[13..]);
-                let mut h = T510SpecHeader::from_words(&words, 7)?;
+                let mut h = T510SpecHeader::from_words(&words, base.version)?;
                 h.time_index = (i + 1) as u16;
                 if h.spec_sample_rate_hz != base.spec_sample_rate_hz
                     || h.fft_shift != base.fft_shift
@@ -76,7 +76,7 @@ impl SpecGroup {
         }
         let mut bytes = first.encode();
         for h in &headers[1..] {
-            if h.version != 7 {
+            if h.version < 7 || h.version != first.version {
                 return Err(ProtocolError::PayloadShape);
             }
             let b = h.encode();
@@ -102,7 +102,8 @@ impl T510SpecHeader {
     /// Compare two blocks of the same board at the same science time.
     #[inline]
     pub fn same_spectrum_group(&self, other: &Self) -> bool {
-        self.version != 7
+        if self.version != other.version || self.quality_masks()[..2] != other.quality_masks()[..2] { return false; }
+        self.version < 7
             || (self.time_index == other.time_index
                 && self.frame_id / u64::from(BLOCK_COUNT)
                     == other.frame_id / u64::from(BLOCK_COUNT)

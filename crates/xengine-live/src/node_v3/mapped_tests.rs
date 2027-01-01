@@ -620,7 +620,7 @@ fn integer_windows_gpu_exact_oracle() {
         let mut gpu=GpuCorrelator::new(129,256,16).unwrap();
         for (begin,end) in [(0,17),(17,89),(89,129)] {
             let views=rings.iter().zip(&mapped).map(|(r,m)|{let mut v=r.ring.gpu_view_at(m,begin as u64);if memory==RingMemory::Staged{v.base=m.host_address();}v}).collect::<Vec<_>>();
-            let slots=(begin..end).flat_map(|t|[t as u32,if t==7 {u32::MAX}else{t as u32}]).collect::<Vec<_>>();
+            let slots=(begin..end).flat_map(|t|[t as u32 | if t==16 || t==90 {0x8100_0000} else {0},if t==7 {u32::MAX}else{t as u32}]).collect::<Vec<_>>();
             let mut descriptors=Vec::new();let mut cursor=begin;
             while cursor<end {let next=end.min((cursor/n+1)*n);descriptors.push([(cursor-begin) as u32,(next-cursor) as u32]);cursor=next;}
             unsafe{gpu.accumulate_windows(&views,&[1,1],2,&inputs,end-begin,memory,begin%n==0,Some(&slots),&descriptors).unwrap();}
@@ -630,6 +630,7 @@ fn integer_windows_gpu_exact_oracle() {
                 for (p,[a,b]) in c.pairs().into_iter().enumerate() {let a=inputs[a as usize];let b=inputs[b as usize];
                     for ch in 0..256 {let mut expected=[0i64;2];let mut valid=0;
                         for t in first..last {if t==7 && (a.board==1 || b.board==1){continue;}
+                            if (t==16 || t==90) && [a,b].iter().any(|x|x.board==0 && matches!(x.lane,0|7)){continue;}
                             let ar=i64::from(value(t,0,a.board as usize,a.lane as usize,ch,0));let ai=i64::from(value(t,0,a.board as usize,a.lane as usize,ch,1));
                             let br=i64::from(value(t,0,b.board as usize,b.lane as usize,ch,0));let bi=i64::from(value(t,0,b.board as usize,b.lane as usize,ch,1));
                             expected[0]+=ar*br+ai*bi;expected[1]+=ai*br-ar*bi;valid+=1;
@@ -642,7 +643,7 @@ fn integer_windows_gpu_exact_oracle() {
     }}
 }
 #[test]
-#[ignore = "local CUDA native SPEC7 ring, synthetic input, no NIC"]
+#[ignore = "local CUDA native SPEC8 ring, synthetic input, no NIC"]
 fn native_ring_gpu_exact_oracle() {
     // Eight logical spectra per route, different physical capacities. Start
     // inside a packet and wrap all three rings during the same GPU batch.
@@ -658,7 +659,7 @@ fn native_ring_gpu_exact_oracle() {
                     let mut h =
                         Header::new_with_sample_rate(fmt, 0, (first + i) as u64, 320_000_000)
                             .unwrap();
-                    h.version = 7;
+                    h.version = 8; h.spec_status_flags |= 1<<27;
                     h.payload_format = fmt;
                     h.product_id += fmt;
                     h.scale_mode = if fmt == 0 { 0 } else { 257 };

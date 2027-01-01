@@ -44,7 +44,7 @@ pub fn write_wire_packet(out: &mut [u8], spec: &WireSpec<'_>) -> Result<(), Pack
 
 /// Local wire replay with the additional SPEC7 descriptors in time order.
 pub fn write_wire_group(out: &mut [u8], spec: &WireSpec<'_>, additional: &[Stage1Header]) -> Result<(), PacketError> {
-    if spec.header.version != 7 || additional.len() + 1 != usize::from(spec.header.time_count) {
+    if !matches!(spec.header.version, 7 | 8) || additional.len() + 1 != usize::from(spec.header.time_count) {
         return Err(PacketError::MissingDescriptors);
     }
     let headers: Vec<_> = std::iter::once(spec.header).chain(additional.iter().copied()).collect();

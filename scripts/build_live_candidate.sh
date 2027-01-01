@@ -30,7 +30,7 @@ unit=p/'deploy/xengine.service';unit.write_text(unit.read_text().replace('config
 shutil.copy2(r/'config/contracts/current.json',p/'config/contracts/current.json')
 shutil.copytree(e,p/'evidence',dirs_exist_ok=True)
 files={str(f.relative_to(p)):hashlib.sha256(f.read_bytes()).hexdigest() for f in p.rglob('*') if f.is_file()}
-m={'product':'xengine-current','build_machine':platform.machine(),'protocol_version':7,'managed_contract_version':4,'science_schema':'xengine.node-observation.v2','control_mode':'managed','component_contracts_sha256':files['config/contracts/current.json'],'validation':{'profile':'live_preview','status':'PASS','scope':'short segmented GPU/CPU integer oracle plus synthetic archive; no capacity, soak or hardware scientific qualification','tests':['integer-gpu.log','integer-archive.log']},'files':files}
+m={'product':'xengine-current','build_machine':platform.machine(),'protocol_version':8,'managed_contract_version':4,'science_schema':'xengine.node-observation.v2','control_mode':'managed','component_contracts_sha256':files['config/contracts/current.json'],'validation':{'profile':'live_preview','status':'PASS','scope':'short segmented GPU/CPU integer oracle plus synthetic archive; no capacity, soak or hardware scientific qualification','tests':['integer-gpu.log','integer-archive.log']},'files':files}
 (p/'release.json').write_text(json.dumps(m,indent=2)+'\n')
 print(json.dumps({'status':'PASS','package':str(p),'validation':m['validation']}))
 PY

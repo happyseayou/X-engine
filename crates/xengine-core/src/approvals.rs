@@ -99,7 +99,7 @@ impl PacketApprovals {
         );
         let i = h.independent;
         ensure!(
-            matches!(h.version,6|7)
+            matches!(h.version,6..=8)
                 && h.configuration_crc32 == a.configuration_crc32
                 && h.payload_format == a.payload_format
                 && h.scale_id == a.scale_id
@@ -337,7 +337,7 @@ impl Approval {
     pub fn matches(&self, h: &Header) -> bool {
         let i = h.independent;
         if h.board_id != self.board_id
-            || !matches!(h.version,6|7)
+            || !matches!(h.version,6..=8)
             || h.configuration_crc32 != self.configuration_crc32
             || h.payload_format != self.payload_format
             || h.scale_id != self.scale_id

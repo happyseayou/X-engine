@@ -274,7 +274,7 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
                 if constexpr(GATHER)slot=frame_slots[(offset+first+t)*routes+route];
                 else {slot=r.first+offset+first+t;if(slot>=r.slots)slot-=r.slots;}
                 if(!GATHER || slot!=UINT32_MAX){
-                    load_iq(r,slot,(ch%256)*8+mapping.lane,re0,im0);
+                    load_iq(r,GATHER ? slot & 0x00ffffffu : slot,(ch%256)*8+mapping.lane,re0,im0);
                 }
             }
             tile[q*2]=re0;tile[q*2+1]=im0;
@@ -283,8 +283,8 @@ __global__ void cmac_node_rings_kernel(const xengine_spec_ring *rings,
         if(active && pair_valid)for(uint32_t t=0;t<nt;t++){
             if constexpr(GATHER){
                 const uint32_t block=channel/256;
-                if(frame_slots[(offset+first+t)*routes+block*boards+inputs[a].board]==UINT32_MAX
-                   ||frame_slots[(offset+first+t)*routes+block*boards+inputs[b].board]==UINT32_MAX)continue;
+                if(frame_slots[(offset+first+t)*routes+block*boards+inputs[a].board] & (1u << (24+inputs[a].lane))
+                   ||frame_slots[(offset+first+t)*routes+block*boards+inputs[b].board] & (1u << (24+inputs[b].lane)))continue;
             }
             const auto *v=tile+(t*C+local)*n*2;
             const int64_t ar=v[a*2],ai=v[a*2+1],br=v[b*2],bi=v[b*2+1];
@@ -526,8 +526,10 @@ static int correlate_node_impl(void *opaque,
         if((staged && rings[r].dma_cell_bytes) || valid[r]>1 || rings[r].payload_format>2 || (valid[r] && !valid_ring(rings[r],spectra)))return -1;
     }
     if(frame_slots)for(uint32_t t=0;t<spectra;t++)for(uint32_t r=0;r<routes;r++){
-        const auto slot=frame_slots[t*routes+r];
-        if(slot!=UINT32_MAX && (!valid[r] || slot>=rings[r].slots
+        const auto packed=frame_slots[t*routes+r];
+        const auto slot=packed & 0x00ffffffu;
+        if(rings[r].slots >= (1u<<24))return -1;
+        if(packed!=UINT32_MAX && (!valid[r] || slot>=rings[r].slots
             || (slot+rings[r].slots-rings[r].first)%rings[r].slots>=spectra))return -1;
     }
     cudaError_t rc;
@@ -568,7 +570,8 @@ static int correlate_node_impl(void *opaque,
                 for(uint32_t t=0;t<spectra;t++){
                     auto &slot=staged_slots[t*routes+i];
                     if(slot==UINT32_MAX)continue;
-                    slot=(slot+r.slots-first)%r.slots;copied=max(copied,slot+1);
+                    const uint32_t relative=((slot & 0x00ffffffu)+r.slots-first)%r.slots;
+                    slot=(slot & 0xff000000u)|relative;copied=max(copied,relative+1);
                 }
             }
             if(!copied)continue;

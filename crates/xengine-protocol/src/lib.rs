@@ -17,7 +17,7 @@ pub fn header_bytes(version: u16) -> Option<usize> {
         2 | 3 => Some(128),
         4 => Some(160),
         5 => Some(192),
-        6 | 7 => Some(256),
+        6..=8 => Some(256),
         _ => None,
     }
 }
@@ -298,6 +298,22 @@ impl T510SpecHeader {
             independent: self.independent,
         }
     }
+    pub fn quality_masks(&self) -> [u8; 3] {
+        if self.version != 8 { return [0; 3]; }
+        [(self.spec_status_flags >> 11) as u8, (self.spec_status_flags >> 19) as u8, self.quant_clip_mask]
+    }
+
+    #[inline]
+    pub fn invalid_lanes(&self) -> u8 {
+        let [fir, fft, clip] = self.quality_masks();
+        fir | fft | clip
+    }
+
+    #[inline]
+    pub fn input_valid(&self, lane: u8) -> bool {
+        self.correction_valid() && self.invalid_lanes() & (1 << lane) == 0
+    }
+
     pub fn correction_valid(&self) -> bool {
         (self.version < 6
             || self
@@ -310,7 +326,7 @@ impl T510SpecHeader {
     }
     pub fn header_bytes(&self) -> usize {
         header_bytes(self.version).expect("validated version")
-            + if self.version == 7 {
+            + if self.version >= 7 {
                 128 * usize::from(self.time_count.saturating_sub(1))
             } else {
                 0
@@ -469,7 +485,7 @@ impl T510SpecHeader {
         check(chan_count, CHANNELS_PER_BLOCK, "chan_count")?;
         check(
             time_count,
-            if version == 7 {
+            if version >= 7 {
                 1 << payload_format
             } else {
                 TIME_COUNT
@@ -513,7 +529,11 @@ impl T510SpecHeader {
         };
         if status & SPEC_FFT_ONLY_FLAG != 0
             || status & SPEC_PFB_ACTIVE_FLAG == 0
-            || status & (SPEC_PFB_OVERFLOW_FLAG | SPEC_PFB_DATA_HALT_FLAG) != 0
+            // SPEC7 bit 3 reflects a cumulative board counter. It cannot
+            // identify a bad frame. Preserve it for observation diagnostics.
+            || (version == 8 && status & 0xf800_0088 != 1 << 27)
+            || (version != 7 && status & SPEC_PFB_OVERFLOW_FLAG != 0)
+            || status & SPEC_PFB_DATA_HALT_FLAG != 0
             || status & CONTRACT_STATUS_FLAGS != required_product_status
             || (version >= 4 && pfb_taps != PFB_TAPS)
         {

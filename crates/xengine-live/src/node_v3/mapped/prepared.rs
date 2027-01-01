@@ -194,24 +194,7 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
         drop(approved);
         headers_ns.fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
         if total==0 {thread::yield_now();continue;}
-        let mut slots=None;
-        // A context boundary with all routes valid still has contiguous IQ.
-        // Retain every provenance fragment but avoid a per-frame scatter map.
-        if parts.len() > 1 && parts.iter().any(|p| p.headers.iter()
-            .any(|h| !h.as_ref().is_some_and(|h| h.correction_valid()))) {
-            let mut map=vec![u32::MAX;total*rings.len()];
-            let mut at=0;let mut cursor=starts.clone();
-            for part in &parts {
-                for (i,r) in rings.iter().enumerate() {
-                    if part.headers[i].is_some_and(|h|h.correction_valid()) {
-                        for t in 0..part.spectra {map[(at+t)*rings.len()+i]=((cursor[i]+t as u64)%r.ring.capacity() as u64) as u32;}
-                    }
-                    cursor[i]+=part.consumed[i] as u64;
-                }
-                at+=part.spectra;
-            }
-            slots=Some(map);
-        }
+        let slots=scatter(&parts,&rings,&starts,total)?;
         let batch=Batch {first:group_first,spectra:total,headers:parts[0].headers.clone(),
             consumed:positions.iter().zip(&starts).map(|(a,b)|(a-b) as usize).collect()};
         let job=Prepared {batch,preparation:began.elapsed(),starts,release_through:positions.clone(),preroll_discarded:0,late_discarded:0,
@@ -219,6 +202,32 @@ fn run(c:Contract,rings:Rings,config:Config,approvals:&Mutex<approvals::PacketAp
         if !deliver(job,tx,stop)? {return Ok(());}
     }
     Ok(())
+}
+
+pub(super) fn scatter(parts:&[Batch],rings:&[RouteRing],starts:&[u64],total:usize)->Result<Option<Vec<u32>>> {
+        let mut slots=None;
+        // A context boundary with all routes valid still has contiguous IQ.
+        // Retain every provenance fragment but avoid a per-frame scatter map.
+        if parts.iter().any(|p| p.headers.iter().any(|h|
+            h.is_some_and(|h| h.invalid_lanes()!=0) ||
+            (parts.len()>1 && !h.is_some_and(|h|h.correction_valid())))) {
+            ensure!(rings.iter().all(|r|r.ring.capacity()<1<<24),"scatter ring exceeds 24-bit slot");
+            let mut map=vec![u32::MAX;total*rings.len()];
+            let mut at=0;let mut cursor=starts.to_vec();
+            for part in parts {
+                for (i,r) in rings.iter().enumerate() {
+                    if let Some(h)=part.headers[i].filter(|h|h.correction_valid()) {
+                        // Low 24 bits address IQ. Upper byte excludes individual ADCs.
+                        let mask=u32::from(h.invalid_lanes())<<24;
+                        for t in 0..part.spectra {map[(at+t)*rings.len()+i]=mask | ((cursor[i]+t as u64)%r.ring.capacity() as u64) as u32;}
+                    }
+                    cursor[i]+=part.consumed[i] as u64;
+                }
+                at+=part.spectra;
+            }
+            slots=Some(map);
+        }
+        Ok(slots)
 }
 
 #[cfg(test)]

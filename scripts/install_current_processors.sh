@@ -25,7 +25,14 @@ if x['state']!='IDLE' or x['running'] or x['writer_active'] or any(v['publisher_
 for name in ('bgcal','mswriter'):
     if subprocess.run(['pgrep','-x',name]).returncode!=1:
         sys.exit('processor not stopped: '+name)
-if json.loads(pathlib.Path('/var/lib/xengine/bgcal/session.json').read_text()) is not None:
+session=pathlib.Path('/var/lib/xengine/bgcal/session.json')
+# Fresh nodes have no session until bgcal has run for the first time.
+try:
+    state=json.loads(session.read_text())
+except FileNotFoundError:
+    if session.is_symlink(): raise
+    state=None
+if state is not None:
     sys.exit("unreconciled bgcal session")
 manifest=json.loads((p/'release.json').read_text())
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()

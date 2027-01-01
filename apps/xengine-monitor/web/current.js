@@ -1412,6 +1412,10 @@ function health(value) {
   $('ring').classList.toggle('bad', Number(counts.ring)>0);
   $('receiveState').classList.toggle('healthy', state === 'RECEIVING' && !!status.valid_data);
   counters('receiveLoss', [['接收包数', counts.received], [lossLabel, lossValue, !verbs], ['用户环丢弃', counts.ring, true], ['异常包隔离', integrity?.anomalies?.total, true]]);
+  const flaggedBoards = Object.keys(integrity?.first_numeric_exclusion ?? {});
+  put('pfbHistory', flaggedBoards.length
+    ? `F${flaggedBoards.join('、F')} 检测到数值饱和，已逐谱剔除受影响的输入`
+    : '');
   put('integrity', `重复 / 迟到 ${counts.duplicates ?? '—'} · 隔离 ${counts.quarantined ?? '—'} · 预声明预滚动 ${counts.preroll ?? '—'}`);
   const display = status?.display;
   counters('displayLoss', [['产品丢弃', display?.dropped_products, true], ['预览包丢弃', display?.dropped_packets, true]]);

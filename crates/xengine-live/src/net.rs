@@ -49,6 +49,8 @@ pub struct Ring {
     pub producer: Cursor,
     pub consumer: Cursor,
     pub high_water: Cursor,
+    pub fir_saturated: [AtomicU64; 8],
+    pub fft_overflow: [AtomicU64; 8],
     pub quant_clip_packets: [AtomicU64; 8],
 }
 // Each slot has exactly one producer, and is inaccessible to the consumer
@@ -118,6 +120,8 @@ impl Ring {
             producer: Cursor(AtomicU64::new(0)),
             consumer: Cursor(AtomicU64::new(0)),
             high_water: Cursor(AtomicU64::new(0)),
+            fir_saturated: Default::default(),
+            fft_overflow: Default::default(),
             quant_clip_packets: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
@@ -174,7 +178,7 @@ impl Ring {
             || count != u64::from(headers[0].time_count)
             || payload.len() != headers[0].payload_bytes as usize
             || payload.len() != headers.len()*self.spectrum_bytes
-            || (headers[0].version==7 && payload.len()!=PAYLOAD_BYTES)
+            || (headers[0].version>=7 && payload.len()!=PAYLOAD_BYTES)
             || headers.iter().any(|h| h.payload_format!=self.format || h.time_count!=headers[0].time_count)
         {
             bail!("payload shape");
@@ -200,11 +204,13 @@ impl Ring {
         }
         for (i, &h) in headers.iter().enumerate() {
             unsafe { std::ptr::write(self.headers.as_ptr().add(first+i), h); }
-            let mut mask = h.quant_clip_mask;
-            while mask != 0 {
-                self.quant_clip_packets[mask.trailing_zeros() as usize]
-                    .fetch_add(1, Ordering::Relaxed);
-                mask &= mask - 1;
+            let [fir, fft, _] = h.quality_masks();
+            for (mut mask, counters) in [(fir,&self.fir_saturated), (fft,&self.fft_overflow),
+                                         (h.quant_clip_mask,&self.quant_clip_packets)] {
+                while mask != 0 {
+                    counters[mask.trailing_zeros() as usize].fetch_add(1, Ordering::Relaxed);
+                    mask &= mask - 1;
+                }
             }
         }
         // push has exactly one producer. Avoid an atomic RMW for every packet

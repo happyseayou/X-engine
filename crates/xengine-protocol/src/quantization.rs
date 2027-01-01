@@ -8,8 +8,8 @@ pub const QUANT_SCALE_MODE: u16 = 0x0101;
 pub fn spec_payload_size(version: u16, format: u16, mode: u16) -> Result<usize, ProtocolError> {
     match (version, format, mode) {
         (2..=5, PAYLOAD_FORMAT_IQ16, _) => Ok(PAYLOAD_BYTES),
-        (6 | 7, PAYLOAD_FORMAT_IQ16, _) if mode != QUANT_SCALE_MODE => Ok(PAYLOAD_BYTES),
-        (6 | 7, PAYLOAD_FORMAT_IQ8 | PAYLOAD_FORMAT_IQ4, QUANT_SCALE_MODE) => Ok(if version == 7 {
+        (6..=8, PAYLOAD_FORMAT_IQ16, _) if mode != QUANT_SCALE_MODE => Ok(PAYLOAD_BYTES),
+        (6..=8, PAYLOAD_FORMAT_IQ8 | PAYLOAD_FORMAT_IQ4, QUANT_SCALE_MODE) => Ok(if version >= 7 {
             PAYLOAD_BYTES
         } else {
             PAYLOAD_BYTES >> format

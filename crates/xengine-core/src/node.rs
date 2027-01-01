@@ -9,6 +9,18 @@ pub const MISSING: u32 = 1;
 pub const INVALID: u32 = 2;
 pub const DUPLICATE: u32 = 4;
 pub const LATE: u32 = 8;
+pub const FIR_SATURATION: u32 = 16;
+pub const FFT_OVERFLOW: u32 = 32;
+pub const QUANT_CLIP: u32 = 64;
+
+pub fn input_flags(h: &Header, lane: u8) -> u32 {
+    let [fir, fft, clip] = h.quality_masks();
+    let bit = 1 << lane;
+    u32::from(!h.correction_valid()) * INVALID
+        | u32::from(fir & bit != 0) * FIR_SATURATION
+        | u32::from(fft & bit != 0) * FFT_OVERFLOW
+        | u32::from(clip & bit != 0) * QUANT_CLIP
+}
 
 /// An approved board context, encoded with the official wire encoder so every
 /// 64-bit identity survives JSON/browser transport exactly. Bounds use common
@@ -441,8 +453,8 @@ impl Assembler {
                     match packets.get(&(input.board_id, block)) {
                         None => out.flags[i] = MISSING,
                         Some(p) => {
-                            out.valid[i] = u8::from(p.header.correction_valid());
-                            out.flags[i] = if out.valid[i] == 0 { INVALID } else { 0 }
+                            out.valid[i] = u8::from(p.header.input_valid(input.board_input as u8));
+                            out.flags[i] = input_flags(&p.header, input.board_input as u8)
                                 | if p.duplicate { DUPLICATE } else { 0 };
                             for channel in 0..256 {
                                 let src = (channel * 8 + usize::from(input.board_input)) * 4;

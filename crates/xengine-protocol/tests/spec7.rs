@@ -105,3 +105,27 @@ fn bad_shape_or_late_descriptor_rejects_whole_packet() {
     p[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(SpecGroup::datagram(&p).is_err());
 }
+
+#[test]
+fn overflow_history_is_preserved_in_every_spec7_slot_without_relaxing_other_flags() {
+    for fmt in 0..3 {
+        let clean = fixture(fmt);
+        let contract = SpecGroup::datagram(&clean).unwrap().0.headers()[0].contract();
+        for t in 0..1 << fmt {
+            let mut packet = clean.clone();
+            let offset = if t == 0 { 80 } else { 128 * (1 + t) + 24 };
+            packet[offset] |= SPEC_PFB_OVERFLOW_FLAG as u8;
+            let (group, data) = SpecGroup::datagram(&packet).unwrap();
+            let h = group.headers()[t];
+            assert_eq!(h.contract(), contract);
+            assert_ne!(h.spec_status_flags & SPEC_PFB_OVERFLOW_FLAG, 0);
+            assert_eq!(data, &clean[clean.len() - 8192..]);
+            assert_eq!(SpecGroup::encode(group.headers()).unwrap(), packet[..packet.len()-8192]);
+            packet[offset] |= SPEC_PFB_DATA_HALT_FLAG as u8;
+            assert!(matches!(SpecGroup::datagram(&packet), Err(ProtocolError::Stage32Status(_))));
+            packet[offset] = SPEC_PFB_OVERFLOW_FLAG as u8;
+            packet[offset + 1] = 0;
+            assert!(matches!(SpecGroup::datagram(&packet), Err(ProtocolError::Stage32Status(_))));
+        }
+    }
+}

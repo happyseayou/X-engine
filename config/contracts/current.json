@@ -1,6 +1,6 @@
 {
   "schema": "centerhub.component-contracts.v1",
-  "revision": 3,
+  "revision": 4,
   "authority": "Center-HUB/contracts/current.json",
   "control": {
     "hub_api": "/api/v3/interferometer",
@@ -15,8 +15,9 @@
     "unknown_write": "query original receipt; never replay automatically"
   },
   "data": {
-    "core_version": "0x0001003a",
-    "spec_version": 7,
+    "core_version": "0x0001003b",
+    "spec_version": 8,
+    "spectrum_quality": {"schema":"t510.spec-quality.v1","word":10,"fir_mask_lsb":11,"fft_mask_lsb":19,"valid_bit":27,"structural_fault_bit":28,"quantization_word":11,"quantization_mask_lsb":8,"mask_bits":8},
     "header_bytes_by_bits": {"16":256,"8":384,"4":640},
     "spectra_per_packet_by_bits": {"16":1,"8":2,"4":4},
     "header_bytes": 256,
@@ -130,7 +131,7 @@
       "id": "fengine-rtl",
       "repository": "F-engine",
       "role": "ADC/DAC, independent model executors, channelizer, SPEC packet source",
-      "core": "0x0001003a"
+      "core": "0x0001003b"
     },
     {
       "id": "board-agent",
