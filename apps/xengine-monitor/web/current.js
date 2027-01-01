@@ -2980,6 +2980,7 @@ for (const button of document.querySelectorAll('[data-chart]')) {
       $('fastFallBar').hidden = chart !== 'fastWaterfall';
       $('fastTrend').hidden = chart !== 'fastTrend';
       $('autos').hidden = chart !== 'autos';
+      $('saveAutos').hidden = chart !== 'autos';
     }
     if (chart === 'waterfall') scienceSequence = '';
     if (chart === 'fastWaterfall') fastSequence = '';
@@ -4222,3 +4223,96 @@ function renderRawQueues(s) {
   for (const [key,r] of entries) row([key.replace('-',' / '),r.pps,r.packets,r.posted,r.low,r.free,r.queued]);
   $('rawTable').replaceChildren(table);
 }
+
+// Keep per-ADC diagnostics off the bandwidth-limited display stream.
+const qualityHistory = [];
+let qualityPending = false, qualitySeen = 0;
+function qualityPercent(x) {
+  return x == null ? '—' : x > 0 && x < .00001 ? '<0.001%' : (100*x).toFixed(3)+'%';
+}
+function renderQuality(q) {
+  const table=document.createElement('table');
+  const header=table.createTHead().insertRow();
+  for(const name of ['输入 · 板 / ADC','FIR','FFT','量化','缺样','有效','饱和趋势 · 60 s',...q.blocks.map(b=>'B'+b)]) {
+    const th=document.createElement('th');th.textContent=name;header.append(th);
+  }
+  const body=table.createTBody();
+  for(const [i,x] of q.inputs.entries()) {
+    const row=body.insertRow();
+    row.insertCell().textContent=x.input+' · F'+x.board+' / '+x.adc;
+    const sum=a=>a.reduce((n,v)=>n+v,0);
+    const total=q.expected*q.blocks.length;
+    for(const [key,num,den] of [['fir',x.fir,x.seen],['fft',x.fft,x.seen],
+      ['clip',sum(x.clips),sum(x.received)],['missing',total-sum(x.received),total],['valid',x.valid,total]]) {
+      const cell=row.insertCell(), rate=x[key+'_rate'];
+      cell.textContent=qualityPercent(rate);
+      cell.title=num+' / '+den;
+      if(rate!=null && (key==='valid'?rate<1:rate>0))cell.className='warn';
+    }
+    const trend=row.insertCell();
+    trend.title='每秒 FIR、FFT、量化三者最高比例 · 对数刻度 0 至 100%';
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('width',120);svg.setAttribute('height',20);
+    for(const sample of qualityHistory) {
+      const y=sample.inputs[i];
+      if(!y?.seen)continue;
+      const r=Math.max(y.fft_rate,y.fir_rate,y.clip_rate);
+      const h=1+19*Math.log1p(r*1e6)/Math.log1p(1e6);
+      const bar=document.createElementNS(svg.namespaceURI,'rect');
+      bar.setAttribute('x',118-(q.unix_ms-sample.unix_ms)/500);
+      bar.setAttribute('y',20-h);bar.setAttribute('width',2);bar.setAttribute('height',h);
+      bar.setAttribute('fill',r?'#ffbc60':'#4cd5c3');svg.append(bar);
+    }
+    trend.append(svg);
+    x.clips.forEach((n,j)=>{
+      const cell=row.insertCell(), den=x.received[j], rate=den?n/den:null;
+      cell.className='clip';
+      cell.title='频块 '+q.blocks[j]+' · '+n+' / '+den+' · '+qualityPercent(rate);
+      if(!den)cell.textContent='—';
+      else cell.style.background=n?'rgba(255,155,55,'+(.24+.76*Math.pow(rate,.22))+')':'#16353c';
+    });
+  }
+  $('signalGrid').replaceChildren(table);
+}
+async function readSignalQuality() {
+  if(tab!=='overview'||paused||document.hidden||qualityPending)return;
+  qualityPending=true;
+  try {
+    const res=await fetch('/api/monitor/v1/signal-quality',{cache:'no-store',signal:AbortSignal.timeout(3500)});
+    if(!res.ok)throw Error();
+    const q=await res.json();
+    if(!q?.inputs?.length || (status?.observation_id && q.observation_id!==status.observation_id)) throw Error();
+    const last=qualityHistory.at(-1);
+    if(last?.observation_id!==q.observation_id || last.node_id!==q.node_id)qualityHistory.length=0;
+    if(qualityHistory.at(-1)?.end_sample0===q.end_sample0){
+      if(performance.now()-qualitySeen>3500)throw Error();
+      return;
+    }
+    qualitySeen=performance.now();
+    qualityHistory.push(q);
+    while(q.unix_ms-qualityHistory[0].unix_ms>60000 || qualityHistory.length>90)qualityHistory.shift();
+    put('signalStamp',q.node_id+' · '+new Date(Number(q.unix_ms)).toLocaleTimeString()+' · '+q.expected+' 谱 · B 为量化频块'+(q.write_error?' · 诊断写入失败 '+q.write_error:''));
+    renderQuality(q);
+  } catch {
+    $('signalGrid').replaceChildren();put('signalStamp','等待新的 SPEC8 统计');
+    qualityHistory.length=0;
+  } finally {qualityPending=false;}
+}
+setInterval(readSignalQuality,800);
+document.querySelector('[data-tab="overview"]').addEventListener('click',readSignalQuality);
+$('showAutos').onclick=()=>{
+  document.querySelector('[data-tab="fengine"]').click();
+  document.querySelector('[data-chart="autos"]').click();
+};
+$('saveAutos').onclick=()=>{
+  const s=frame?.science;
+  if(!catalog||!s?.auto_db?.length||!s.bins?.length)return notice('等待自功率频谱',true);
+  const rows=['input,bin,frequency_hz,power_db_spec2,end_sample0'];
+  s.auto_db.forEach((values,i)=>s.bins.forEach((bin,k)=>{
+    rows.push([i,bin,frequency(bin,catalog,i),values[k],s.end_sample0].join(','));
+  }));
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([rows.join('\n')+'\n'],{type:'text/csv'}));
+  a.download='autos-'+catalog.observation_id+'-'+s.sequence+'.csv';
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};

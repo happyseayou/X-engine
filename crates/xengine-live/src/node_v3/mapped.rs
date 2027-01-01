@@ -1248,6 +1248,10 @@ impl DataPlane {
                 frame_slots,
             )?
         };
+        if self.diagnostics.is_some() {
+            let mut v=timing.lock(view);
+            for p in parts {v.signal.add(c,&self.rings,p.first,p.spectra,&p.headers);}
+        }
         self.accumulating = true;
         self.last_batch=Instant::now();
         self.batches+=1;
@@ -1315,7 +1319,11 @@ impl DataPlane {
         for part in parts {
             part.add_coverage(c.boards.len(), &self.pair_lanes, &mut coverage_counts);
         }
-        {let mut v=timing.lock(view);if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
+        {let mut v=timing.lock(view);
+        if self.diagnostics.is_some() {
+            for p in parts {v.signal.add(c,&self.rings,p.first,p.spectra,&p.headers);}
+        }
+        if let Some(coverage)=&mut v.coverage {let status=coverage.observe_frames(batch.spectra as u64,coverage_counts)?;v.compute["coverage"]=status;}}
         for (output,(cursor,end,n,revision,closed,reason)) in plan.into_iter().enumerate() {
             if live.as_ref().unwrap().integration_spectra()?!=Some(n) || timing.lock(view).integration_revision!=revision {
                 live.as_mut().unwrap().reconfigure(n,revision)?;

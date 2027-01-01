@@ -363,6 +363,7 @@
     <div class="view-grid">
       <article class="chart">
         <div class="plot-title">
+          <button hidden id="saveAutos">保存自功率 CSV</button>
           <nav aria-label="F 图表">
             <button data-chart="fastSpectrum" class="active" aria-pressed="true">频谱</button>
             <button data-chart="fastWaterfall" aria-pressed="false">瀑布</button>
@@ -495,6 +496,12 @@
   </section>
 
   <section id="overview" class="workspace" hidden>
+    <article id="signalPanel">
+      <div class="plot-title"><h2>信号质量</h2><span class="muted" id="signalStamp">等待 SPEC8 数据</span>
+        <button id="showAutos">查看输入自功率 ↗</button></div>
+      <div id="signalGrid"></div>
+      <div class="muted">本节点 · FIR 和 FFT 按实收谱去重。量化按实收频块统计，缺样和有效率按应收频块统计。色块越亮，量化饱和率越高。悬停查看计数。</div>
+    </article>
     <div id="nodePerformance">
       <div class="perf-toolbar">
         <h2>节点性能</h2>

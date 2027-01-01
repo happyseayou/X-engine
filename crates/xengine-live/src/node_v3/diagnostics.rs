@@ -211,6 +211,8 @@ fn run(
         if !closing && now.duration_since(last) < Duration::from_secs(1) {
             continue;
         }
+        let interval = std::mem::take(&mut view.lock().signal);
+        interval.publish(&dir,&id,epoch_ms(),&view);
         let observed = view.try_lock().map(|v| v.user_ring_drops);
         let increased = observed.is_some_and(|v| v > drops);
         if let Some(n) = observed {

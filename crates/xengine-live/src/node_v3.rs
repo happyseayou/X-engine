@@ -90,6 +90,7 @@ use xengine_xdp::{
 mod affinity;
 mod capacity;
 mod diagnostics;
+mod signal;
 mod mac_refresh;
 mod mapped;
 mod verbs;
@@ -137,6 +138,8 @@ struct Ownership {
 #[derive(Clone, Serialize, Deserialize)]
 struct IntegrationChange { at:u64, spectra:u64, revision:u64 }
 struct View {
+    signal: signal::Interval,
+    signal_latest: Value,
     model_tails: BTreeMap<u16, approvals::ApprovalTail>,
     loaded_models: BTreeMap<u16, Value>,
     processed:u64,
@@ -217,6 +220,7 @@ impl Default for View {
             discarded_preroll: 0,
             user_ring_drops: 0,
             packet_loss_policy: "strict".into(),
+            signal: Default::default(), signal_latest: Value::Null,
             pfb_history: Default::default(),
             anomalies: Default::default(),
             quarantined_packets: 0,
@@ -481,7 +485,7 @@ impl Engine {
                     "scale_mode":a.scale_mode,"scale_id":a.scale_id})).collect::<Vec<_>>(),
             "sky_time_mapping_id":own.contract.as_ref().and_then(Contract::sky_time_mapping_id),
             "visibility_phase_center":v.product.as_ref().map(|r|&r.provenance["visibility_phase_center"]),
-            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"mac_refresh":v.mac_refresh,"late_packets":v.late_packets,"receive_integrity":{"first_numeric_exclusion":v.pfb_history.boards,"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
+            "base_dump_ms":if c_integer(&own.contract){Value::Null}else{json!(100)},"integration_spectra":v.integration_spectra.to_string(),"integration_revision":v.integration_revision.to_string(),"pending_integration":v.pending_integration.as_ref().map(|p|json!({"effective_sample0":p.at.to_string(),"integration_spectra":p.spectra.to_string(),"integration_revision":p.revision.to_string()})),"processed_sample0":v.processed.to_string(),"window_start_sample0":v.window_start.to_string(),"window_end_sample0":v.window_end.to_string(),"display":v.display.as_ref().map(|d|d.stats()),"rejected_probe_packets":v.rejected_probe_packets,"verbs":v.verbs,"receive_startup":v.receive_startup,"mac_refresh":v.mac_refresh,"late_packets":v.late_packets,"receive_integrity":{"signal_quality":v.signal_latest,"first_numeric_exclusion":v.pfb_history.boards,"anomalies":v.anomalies.status(),"duplicates_or_late":v.reorder_duplicates_or_late.to_string(),"kernel_drops":v.kernel_drops.to_string(),"kernel_freezes":v.kernel_freezes.to_string(),"kernel_drops_before_first_science_frame":v.kernel_drops_before_science.to_string(),"kernel_freezes_before_first_science_frame":v.kernel_freezes_before_science.to_string(),"discarded_predeclared_preroll_packets":v.discarded_preroll.to_string(),"kernel_loss_policy":if v.packet_loss_policy=="bounded_missing" {"retain all counters; ordinary loss becomes explicit missing counts/flags; rolling coverage alerts preserve other valid data"} else {"retain counters before first observed declared-science frame; fail after it; recorded counts/flags stay strict"},"closed_time_policy":"diagnostic_only","packet_loss_policy":v.packet_loss_policy,"user_ring_drops":v.user_ring_drops.to_string()},"quarantined_packets":v.quarantined_packets,"missing_boards":v.missing_boards,"inputs":own.contract.as_ref().map(|c|&c.inputs),"selected_blocks":own.contract.as_ref().map(|c|&c.selected_blocks),"owned_blocks":own.contract.as_ref().and_then(|c|c.assignments.iter().find(|n|n.node_id==c.node_id).map(|a|&a.blocks)),"sample_rate_hz":own.contract.as_ref().map(|c|c.sample_rate_hz),"center_hz":own.contract.as_ref().map(|c|c.center_hz)})
     }
     fn operation_path(&self, id: &str) -> PathBuf {
         self.config

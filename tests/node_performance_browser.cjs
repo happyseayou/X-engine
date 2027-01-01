@@ -21,6 +21,11 @@ const server=http.createServer((req,res)=>{
   res.setHeader('Content-Type','application/json');
   if(req.url==='/api/status'){
     i++;backend.packets+=1000;
+    backend.receive_integrity.signal_quality={
+      observation_id:observation,node_id:backend.node_id,unix_ms:String(Date.now()),end_sample0:String(i),
+      expected:100,blocks:[8],inputs:[{input:0,board:130,adc:2,seen:100,received:[100],
+        valid:97,clips:[2],fft:1,fir:0,fir_rate:0,fft_rate:.01,clip_rate:.02,missing_rate:0,valid_rate:.97}]
+    };
     const c=backend.compute;
     c.pipeline.batches=String(i*4);c.pipeline.timing.gpu_ms=i*24;
     c.diagnostics.last_batch.unix_ms=c.diagnostics.latest_sample.unix_ms=String(Date.now());
@@ -48,6 +53,9 @@ const base='http://127.0.0.1:18977';
     await page.click('[data-tab=overview]');
     const selector='[data-plot=timing] .perf-reading b';
     await page.waitForFunction(s=>document.querySelector(s).innerText==='6.00',selector);
+    await page.waitForSelector('#signalGrid tbody tr');
+    assert.match(await page.locator('#signalGrid tbody').innerText(),/97.000%/);
+    assert.match(await page.locator('#signalGrid .clip').getAttribute('title'),/2 \/ 100/);
     const history=await (await fetch(base+'/api/monitor/v1/performance')).json();
     assert.equal(history.latest.budget_ms,52.4288);
     assert.equal(history.latest.capacity,131072);

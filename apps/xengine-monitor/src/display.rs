@@ -268,6 +268,7 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/api/monitor/v1/performance", get(move |query| performance::read(history, query)))
         .route("/api/monitor/v1/status", get(status))
+        .route("/api/monitor/v1/signal-quality", get(signal_quality))
         .route("/api/monitor/v1/catalog", get(catalog))
         .route("/api/monitor/v1/source-model", get(source_model))
         .route("/api/monitor/v1/recording", get(recording))
@@ -276,6 +277,15 @@ pub fn router(url: String, boards: Option<PathBuf>) -> anyhow::Result<Router> {
         .route("/api/monitor/v1/snapshot", get(snapshot))
         .route("/api/monitor/v1/stream", get(stream))
         .with_state(shared))
+}
+async fn signal_quality(State(s): State<Arc<Shared>>) -> Json<Value> {
+    let status = s.status.read();
+    let sample = &status["receive_integrity"]["signal_quality"];
+    if status["state"] == "RECEIVING" && sample["observation_id"] == status["observation_id"] {
+        Json(sample.clone())
+    } else {
+        Json(Value::Null)
+    }
 }
 async fn status(State(s): State<Arc<Shared>>) -> Json<Value> {
     Json(

@@ -142,3 +142,16 @@
 #rawTable td, #rawTable th { padding: 5px 10px; text-align: right; border-bottom: 1px solid var(--line); }
 #rawTable td:first-child, #rawTable th:first-child { text-align: left; color: var(--teal); font-family: var(--mono); }
 #rawTable th { position: sticky; top: 0; background: #14212e; color: var(--muted); }
+
+#signalPanel { margin-bottom:12px; padding:12px; min-width:0; }
+#signalPanel .plot-title { flex-wrap:wrap; }
+#showAutos { margin-left:auto; }
+#signalGrid { overflow:auto; max-height:340px; margin:8px 0; }
+#signalGrid table { width:100%; white-space:nowrap; border-collapse:separate; border-spacing:2px; font:12px ui-monospace,monospace; font-variant-numeric:tabular-nums; }
+#signalGrid th,#signalGrid td { padding:4px 6px; text-align:right; border:0; }
+#signalGrid th { position:sticky; top:0; background:#152434; color:#acc2d7; z-index:1 }
+#signalGrid td:first-child,#signalGrid th:first-child { text-align:left; }
+#signalGrid tbody tr:hover { background:#203144; }
+#signalGrid .clip { padding:0; min-width:20px; text-align:center; }
+#signalGrid .warn { color:#ffc16b; }
+#signalGrid svg { display:block; margin:auto; }
