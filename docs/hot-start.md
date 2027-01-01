@@ -14,6 +14,7 @@ Hub 沿用 managed v4 的 prepare、探测、bind_grid、stop。直接在 contra
 
 - `GET capabilities` 的 `resources.prewarm` 表示后端支持预热。
 - `POST resources/prepare` 提交 operation_id、contract、formats。使用正式 v4 结构，包含有效身份、时间锚点、板卡、输入、路由、接口、GPU 和积分参数。可在跨板授时证明就绪前省略 common_pps_commissioning。formats 为每板一项的数组，示例项为 `{"board_id":124,"payload_format":0}`，0、1、2 分别表示 IQ16、IQ8、IQ4。预热不安装收包规则，不能授权观测。正式 prepare 仍需要完整证据。
+- `POST resources/check` 使用同样的 contract 和 formats，只计算布局并检查空闲资源，不分配、释放或启动接收。响应 `xengine.resources.check.v1` 返回 node_id、observation_id、layout_sha256 和 reusable。Hub 仅在所有节点返回本次身份且 reusable 为真时缩短共同起点的预留。实际复用以 prepare 回执为准。
 - `GET resources/status` 的 resident、readers、layout_sha256 描述空闲缓存，运行中资源已被取走，另看 observation_active。
 - `POST resources/release` 只需 operation_id。
 
@@ -26,3 +27,11 @@ Hub 沿用 managed v4 的 prepare、探测、bind_grid、stop。直接在 contra
 ```sh
 cargo test --locked -p xengine-live --lib parked_gpu_rebinds_on_a_new_thread_without_carrying_sums -- --ignored
 ```
+
+## 探测后选择共同起点
+
+当各节点都声明 `resources.after_probe_v1`、Processor Agent 支持 `x-prewarm.v1` 时，Hub 可在 F 等待 PPS 的同时调用 `resources/prepare`。该步骤不安装收包规则。Hub 在正式 prepare 前重新按合同和格式查询 `resources/check`。
+
+对于布局全部命中的不限时相对 PPS 观测，Hub 可在 `contract.science.grid_policy` 明确传入 `after_probe_v1`。此时 prepare 的 start_sample0 是首谱证明给出的下界。绑定前 X 只留探测证据，持续清空探测数据。Hub 核对每路连续谱、身份和各节点最新位置之后，在最远位置之后预留一秒并向上对齐到已证相位。X 只接受一次仍在未来的绑定，拒绝过期起点。实际首窗以 bind_grid 回执及运行状态中的 origin_sample0 为准。没有声明该策略时保留原先的预定起点和缓存行为。
+
+验收时分开记录启动回执、每台节点取得本次有效积分和各自覆盖率窗口就绪的时间。10 秒统计窗口在后台滚动。首批有效数据不代表每条基线均已连续覆盖 10 秒。

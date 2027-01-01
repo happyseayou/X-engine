@@ -968,8 +968,11 @@ impl DataPlane {
         probe: &mut Probe,
         view: &Arc<Mutex<View>>,
     ) -> Result<bool> {
+        // This loop also handles bind_grid, so draining cannot race a bind.
+        // Fixed grids must retain packets at or after the declared boundary.
+        let origin=if super::probe_first(c) {u64::MAX} else {decimal(&c.start_sample0)?};
         if probe.frozen.is_some() {
-            let origin=decimal(&c.start_sample0)?;
+
             let mut discarded=0;
             for r in self.rings.iter() {discarded+=r.prune_before(origin)? as u64;}
             view.lock().discarded_preroll+=discarded;
@@ -977,7 +980,7 @@ impl DataPlane {
         }
         let (mut accepted, mut rejected) = (0u64, 0u64);
         let mut discarded=0u64;
-        let origin=decimal(&c.start_sample0)?;
+
         let mut evidence = None;
         for r in self.rings.iter() {
             let n = r.ring.len().min(2) as usize;

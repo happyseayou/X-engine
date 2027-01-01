@@ -158,6 +158,7 @@ struct View {
     probe: Value,
     latest: u64,
     origin: Option<u64>,
+    rx_origin: Arc<std::sync::atomic::AtomicU64>,
     last: Instant,
     rows: u64,
     product: Option<Arc<Row>>,
@@ -202,6 +203,7 @@ impl Default for View {
             probe: json!({"ready":false,"evidence":[]}),
             latest: 0,
             origin: None,
+            rx_origin: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             last: Instant::now(),
             rows: 0,
             product: None,
@@ -653,6 +655,13 @@ impl Engine {
             .as_ref()
             .context("receiver is not running")?
             .command(op, b.clone())?;
+        if op == "bind_grid" {
+            let mut owner = self.owner.lock();
+            if let Some(c) = owner.contract.as_mut().filter(|c| probe_first(c)) {
+                c.start_sample0 = text(&result,"origin_sample0")?.to_owned();
+                durable(&self.config.data_root.join("managed-v3-state.json"), &*owner)?;
+            }
+        }
         if op == "approve" && b["approval_protocol"] != approvals::APPROVAL_PROTOCOL {
             let mut o = self.owner.lock();
             o.approvals = serde_json::from_value(b["approvals"].clone())?;
@@ -678,6 +687,20 @@ fn check_kernel_loss(socket: &verbs::Socket, view: &Arc<Mutex<View>>, science_se
     }
     Ok(())
 }
+// The prepare time is a lower bound for explicitly negotiated probe-first
+// sessions. Never move an already bound integration grid.
+fn probe_first(c: &Contract) -> bool {
+    c.science["grid_policy"] == "after_probe_v1"
+}
+
+fn check_probe_origin(c: &Contract, origin: u64, latest: u64) -> Result<()> {
+    if probe_first(c) {
+        ensure!(origin > latest && origin >= decimal(&c.start_sample0)?
+            && origin < decimal(&c.end_sample0)?, "late or out-of-range grid binding");
+    }
+    Ok(())
+}
+
 fn first_product_deadline(now: Instant, origin: u64, received: u64) -> Result<Instant> {
     // All common sample0 values are in the 320 MHz raw clock, at either F rate.
     let ticks = origin.saturating_sub(received);
@@ -775,6 +798,8 @@ impl Pipeline {
         let began=Instant::now();
         // Validate against the host's actual permitted CPUs before opening any NIC.
         let science_start=decimal(&c.start_sample0)?;
+        let rx_origin=view.lock().rx_origin.clone();
+        if !probe_first(&c) {rx_origin.store(science_start,Ordering::Release);}
         // Scientific dumps stay 100/200/500/1000 ms. Durability may lag by one
         // second, explicitly recorded in the immutable observation contract.
         c.science["archive_commit_ms"]=json!(1000);
@@ -972,6 +997,7 @@ impl Pipeline {
         let admission = Arc::new(AtomicBool::new(false));
         for (index, mut sockets) in sockets.into_iter().enumerate() {
             let rx_rings = rings.clone();
+            let rx_origin=rx_origin.clone();
             let fences=fences.clone();
             let receiver_stop = rx_stop.clone();
             let compute_stop = stop.clone();
@@ -1097,7 +1123,7 @@ impl Pipeline {
                                             category="internal";
                                             return Err(e);
                                         }
-                                        if !science_seen && common+stride*(headers.len()-1) as u64 >= science_start {science_seen=true;}
+                                        if !science_seen && common+stride*(headers.len()-1) as u64 >= rx_origin.load(Ordering::Acquire) {science_seen=true;}
                                         selected_packets+=1;
                                         if let Some(display)=&display {
                                             if display.wants_raw(i%board_count) {
@@ -1563,6 +1589,7 @@ where
                     "bind_grid" => {
                         ensure!(assembler.is_none(), "grid already bound");
                         let origin = probe.bind(&c, &cmd.body)?;
+                        check_probe_origin(&c,origin,view.lock().latest)?;
                         c.science["spectrum_origin_sample0"] = json!(origin.to_string());
                         c.science["grid_binding"] = json!({"origin_sample0":origin.to_string(),"probe_sha256":cmd.body["probe_sha256"],"probe":probe.frozen});
                         c.start_sample0 = origin.to_string();
@@ -1585,6 +1612,7 @@ where
                         first_deadline = Some(first_product_deadline(Instant::now(), origin, v.latest)?);
                         if let Some(n)=c.integration_frames()? {v.integration_spectra=n;v.processed=origin;v.window_start=origin;v.window_end=origin+c.integration_ticks()?;}
                         if let Some(display)=&v.display {display.bind(origin);}
+                        v.rx_origin.store(origin,Ordering::Release);
                         v.origin = Some(origin);
                         v.last = Instant::now();
                         v.state = "RECEIVING".into();
@@ -1968,7 +1996,7 @@ async fn capabilities(State(e): State<Arc<Engine>>) -> Json<Value> {
         "managed_api":"/api/managed/v4",
         "contract_version":4,
         "spec_input":"t510.spec.v8",
-        "resources":{"schema":"xengine.resources.v1","backend":e.config.rx_backend,"prewarm":e.config.rx_backend=="verbs_raw","online_dsa":false},
+        "resources":{"schema":"xengine.resources.v1","layout_check":true,"after_probe_v1":true,"backend":e.config.rx_backend,"prewarm":e.config.rx_backend=="verbs_raw","online_dsa":false},
         "spectrum_quality":registry["data"]["spectrum_quality"],
         "spec_quantization":{"bits":[16,8,4],"time_count_by_bits":{"16":1,"8":2,"4":4},"scope":"per_board","visibility_units":"wire_counts_squared"},
         "visibility_output":"xengine.visibility.v1","wire_schema":"xengine.visibility.v2","delivery":["best_effort","selective_retransmit"],
@@ -2066,6 +2094,7 @@ fn router(e: Arc<Engine>) -> Router {
         .route("/api/monitor/v1/catalog", get(monitor::get_catalog))
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v4/status", get(status))
+        .route("/api/managed/v4/resources/check", post(resources::check))
         .route("/api/managed/v4/resources/status", get(resources::status))
         .route("/api/managed/v4/capabilities", get(capabilities))
         .route("/api/managed/v4/outputs", get(outputs))

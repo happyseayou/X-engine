@@ -87,6 +87,48 @@ struct Format {
     board_id: u16,
     payload_format: u16,
 }
+fn layout(cfg: &Config, b: &Value) -> Result<(Contract, BTreeMap<u16, u16>)> {
+    let c: Contract = serde_json::from_value(b["contract"].clone())?;
+    c.validate_resource_layout()?;
+    ensure!(
+        c.contract_version == 4
+            && !c.routes.is_empty()
+            && c.boards.iter().all(|b| b.protocol_version == 8)
+            && c.science["interface"] == cfg.interface
+            && c.science["gpu_device"] == cfg.gpu_device
+            && c.data_origin == cfg.data_origin,
+        "resource configuration mismatch"
+    );
+    receive_ingresses(&c, cfg)?;
+    let mut formats = BTreeMap::new();
+    for f in serde_json::from_value::<Vec<Format>>(b["formats"].clone())? {
+        ensure!(
+            f.payload_format <= 2 && formats.insert(f.board_id, f.payload_format).is_none(),
+            "invalid or duplicate format"
+        );
+    }
+    ensure!(
+        formats.len() == c.boards.len()
+            && c.boards.iter().all(|b| formats.contains_key(&b.board_id)),
+        "format coverage mismatch"
+    );
+    Ok((c, formats))
+}
+
+// Advisory only. Never reserve, evict, arm steering, or authorize a session.
+// Real prepare recomputes this key from the approved formats.
+pub(super) async fn check(State(e): State<Arc<Engine>>, Json(b): Json<Value>) -> Reply {
+    let (c, formats) = layout(&e.config, &b).map_err(err)?;
+    let key = Cache::key(&c, &formats);
+    let idle = !e.owner.lock().active && e.config.rx_backend == "verbs_raw";
+    let cache = e.idle.lock();
+    let hit = idle && cache.gpu.is_some() && cache.key == key;
+    Ok(Json(
+        json!({"schema":"xengine.resources.check.v1","node_id":c.node_id,
+        "observation_id":c.observation_id,"layout_sha256":key,"reusable":hit,"after_probe_v1":true}),
+    ))
+}
+
 pub(super) fn action(e: &Engine, op: &str, b: &Value) -> Result<Value> {
     ensure!(
         e.pipeline.lock().is_none() && !e.owner.lock().active,
@@ -100,30 +142,7 @@ pub(super) fn action(e: &Engine, op: &str, b: &Value) -> Result<Value> {
         op == "resources/prepare" && e.config.rx_backend == "verbs_raw",
         "expected verbs resource preparation"
     );
-    let c: Contract = serde_json::from_value(b["contract"].clone())?;
-    c.validate_resource_layout()?;
-    ensure!(
-        c.contract_version == 4
-            && !c.routes.is_empty()
-            && c.boards.iter().all(|b| b.protocol_version == 8)
-            && c.science["interface"] == e.config.interface
-            && c.science["gpu_device"] == e.config.gpu_device
-            && c.data_origin == e.config.data_origin,
-        "resource configuration mismatch"
-    );
-    receive_ingresses(&c, &e.config)?;
-    let mut formats = BTreeMap::new();
-    for f in serde_json::from_value::<Vec<Format>>(b["formats"].clone())? {
-        ensure!(
-            f.payload_format <= 2 && formats.insert(f.board_id, f.payload_format).is_none(),
-            "invalid or duplicate format"
-        );
-    }
-    ensure!(
-        formats.len() == c.boards.len()
-            && c.boards.iter().all(|b| formats.contains_key(&b.board_id)),
-        "format coverage mismatch"
-    );
+    let (c, formats) = layout(&e.config, b)?;
     let key = Cache::key(&c, &formats);
     let start = Instant::now();
     let hit = e.idle.lock().key == key;
@@ -198,6 +217,17 @@ mod tests {
     use super::super::tests::{fixture, root};
     use super::*;
     #[test]
+    fn negotiated_origin_must_still_be_in_the_future() {
+        let (mut c, _) = fixture(2, 1, 0, false);
+        c.start_sample0 = "8192".into();
+        c.end_sample0 = "20480".into();
+        c.science["grid_policy"] = json!("after_probe_v1");
+        assert!(check_probe_origin(&c, 4096, 0).is_err());
+        assert!(check_probe_origin(&c, 12288, 12288).is_err());
+        assert!(check_probe_origin(&c, 20480, 12288).is_err());
+        check_probe_origin(&c, 16384, 12288).unwrap();
+    }
+    #[test]
     fn prewarm_layout_cannot_grant_live_authority() {
         let (mut c, _) = fixture(2, 1, 0, false);
         c.contract_version = 4;
@@ -213,6 +243,36 @@ mod tests {
         c.routes.pop();
         assert!(c.validate_resource_layout().is_err());
     }
+    #[tokio::test]
+    async fn check_is_read_only_and_requires_complete_layout() {
+        let dir = root("resource-check");
+        let e = Engine::new(Config {
+            data_root: dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (mut c, _) = fixture(2, 1, 0, false);
+        c.contract_version = 4;
+        c.integration_spectra = Some("8000".into());
+        c.science["interface"] = json!(e.config.interface);
+        c.science["gpu_device"] = json!(e.config.gpu_device);
+        c.data_origin = e.config.data_origin.clone();
+        let mut b = json!({"contract":c,"formats":[{"board_id":0,"payload_format":0},{"board_id":1,"payload_format":0}]});
+        let before = e.idle.lock().status();
+        let Json(reply) = check(State(e.clone()), Json(b.clone())).await.unwrap();
+        assert_eq!(reply["reusable"], false);
+        assert_eq!(reply["observation_id"], c.observation_id);
+        assert_eq!(
+            reply["layout_sha256"],
+            Cache::key(&c, &BTreeMap::from([(0, 0), (1, 0)]))
+        );
+        b["formats"][1]["board_id"] = json!(0);
+        assert!(check(State(e.clone()), Json(b)).await.is_err());
+        assert_eq!(before, e.idle.lock().status());
+        assert!(!e.owner.lock().active);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cache_key_excludes_observation_but_binds_layout() {
         let (mut c, _) = fixture(2, 1, 0, false);
