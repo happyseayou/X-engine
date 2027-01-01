@@ -58,6 +58,17 @@ pub struct Ring {
 unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 impl Ring {
+    // Only after all owners have joined and every QP has entered RESET.
+    pub(super) fn reset_parked(&self) -> Result<()> {
+        let p=self.pool.as_ref().context("park requires DMA ring")?;
+        while p.free.try_recv().is_ok() {}
+        for id in 0..p.packets as u32 {p.recycle.try_send(id).context("reset DMA inventory")?;}
+        for v in [&self.producer,&self.consumer,&self.high_water] {v.store(0,Ordering::Relaxed);}
+        for v in self.fir_saturated.iter().chain(&self.fft_overflow).chain(&self.quant_clip_packets) {
+            v.store(0,Ordering::Relaxed);
+        }
+        Ok(())
+    }
     pub fn capacity(&self)->usize {self.slots}
     pub(crate) fn packet_depth(&self, spectra:u64)->u64 {
         spectra.div_ceil(1u64 << self.format)

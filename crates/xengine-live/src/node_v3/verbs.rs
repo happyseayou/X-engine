@@ -20,6 +20,8 @@ unsafe extern "C" {
     fn raw_post(s: *mut c_void, i: u32, ids: *const u32, n: u32) -> i32;
     fn raw_poll(s: *mut c_void, out: *mut Completion) -> i32;
     fn raw_wait(s: *mut c_void) -> i32;
+    fn raw_park(s:*mut c_void)->i32;
+    fn raw_ready(s:*mut c_void,i:u32)->i32;
     fn raw_close(s: *mut c_void);
 }
 fn check(rc: i32) -> Result<()> {
@@ -43,7 +45,7 @@ pub(super) struct Raw {
     active: bool,
     last: Instant,
 }
-// Moved once to the pinned RX worker. No concurrent CQ access.
+// Exclusive ownership moves between the idle cache and a pinned RX worker. No concurrent CQ access.
 unsafe impl Send for Raw {}
 impl Drop for Raw {
     fn drop(&mut self) {
@@ -51,6 +53,24 @@ impl Drop for Raw {
     }
 }
 impl Raw {
+    pub(super) fn park(mut self)->Result<Self>{
+        check(unsafe { raw_park(self.handle) }).context("quiesce RAW_PACKET queues")?;
+        self.active=false;
+        Ok(self)
+    }
+    pub(super) fn resume(mut self,rings:&mapped::Rings,indices:&[usize])->Result<Socket>{
+        ensure!(self.lanes.len()==indices.len() && !self.active,"invalid parked reader");
+        for (i,(lane,index)) in self.lanes.iter_mut().zip(indices).enumerate(){
+            let r=&rings[*index];
+            ensure!(Arc::ptr_eq(&lane.ring,&r.ring),"DMA binding changed");
+            lane.route=r.route.clone();
+            lane.posted=0; lane.low=8192; lane.packets=0; lane.prior=0; lane.at=Instant::now();
+            check(unsafe {raw_ready(self.handle,i as u32)})?;
+        }
+        self.last=Instant::now();
+        self.fill()?;
+        Ok(Socket::Verbs(self))
+    }
     fn fill(&mut self) -> Result<()> {
         for (i, l) in self.lanes.iter_mut().enumerate() {
             let pool = l.ring.pool.as_ref().unwrap();

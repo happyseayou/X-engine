@@ -54,6 +54,33 @@ fail:
     raw_close(s);
     return NULL;
 }
+// Park only after the RX worker has stopped polling. RESET invalidates every
+// outstanding WQE. Drain CQEs before any cell id can be reused by a new run.
+int raw_park(struct reader *s) {
+    for(unsigned i=0;i<s->nr;i++){
+        struct route *r=s->r+i;
+        if(r->flow){
+            int rc=ibv_destroy_flow(r->flow);
+            if(rc)return rc;
+            r->flow=NULL;
+        }
+        struct ibv_qp_attr a={.qp_state=IBV_QPS_RESET};
+        int rc=ibv_modify_qp(r->qp,&a,IBV_QP_STATE);
+        if(rc)return rc;
+    }
+    struct ibv_wc w[64];
+    int n;
+    do { n=ibv_poll_cq(s->cq,64,w); } while(n>0);
+    return n<0?EIO:0;
+}
+int raw_ready(struct reader *s,unsigned i) {
+    struct route *r=s->r+i;
+    struct ibv_qp_attr v={.qp_state=IBV_QPS_INIT,.port_num=1};
+    int rc=ibv_modify_qp(r->qp,&v,IBV_QP_STATE|IBV_QP_PORT);
+    if(rc)return rc;
+    v.qp_state=IBV_QPS_RTR;
+    return ibv_modify_qp(r->qp,&v,IBV_QP_STATE);
+}
 int raw_add(struct reader *s,unsigned i,void *p,size_t len,unsigned offset) {
     struct route *r=s->r+i;
     r->offset=offset;
@@ -63,11 +90,7 @@ int raw_add(struct reader *s,unsigned i,void *p,size_t len,unsigned offset) {
         .cap={.max_recv_wr=8192,.max_recv_sge=1},.qp_type=IBV_QPT_RAW_PACKET};
     r->qp=ibv_create_qp(s->pd,&a);
     if(!r->qp)return errno;
-    struct ibv_qp_attr v={.qp_state=IBV_QPS_INIT,.port_num=1};
-    int rc=ibv_modify_qp(r->qp,&v,IBV_QP_STATE|IBV_QP_PORT);
-    if(rc)return rc;
-    v.qp_state=IBV_QPS_RTR;
-    return ibv_modify_qp(r->qp,&v,IBV_QP_STATE);
+    return raw_ready(s,i);
 }
 int raw_flow(struct reader *s,unsigned i,unsigned src,unsigned dst,unsigned sp,unsigned dp) {
     struct {

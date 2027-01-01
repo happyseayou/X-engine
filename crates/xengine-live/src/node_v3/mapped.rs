@@ -481,7 +481,7 @@ pub(super) fn allocate_rx(c:&Contract,slots:usize,approvals:&[Approval],dma:bool
     allocate_routes(c,slots,dma,|id| approvals.iter().find(|a|a.board_id==id)
         .map(|a|a.payload_format).context("missing approved Ring format"))
 }
-fn allocate_routes(c:&Contract,slots:usize,dma:bool,format:impl Fn(u16)->Result<u16>)->Result<Rings>{
+pub(super) fn allocate_routes(c:&Contract,slots:usize,dma:bool,format:impl Fn(u16)->Result<u16>)->Result<Rings>{
     ensure!(
         slots >= REORDER as usize + 512,
         "ring must cover reorder horizon plus one GPU batch"
@@ -801,6 +801,27 @@ pub(super) struct DataPlane {
     streaming: Option<Config>,
     prepared: Option<prepared::Stage>,
 }
+// Only synchronized CUDA objects cross threads. Mappings are dropped before
+// the backing rings, including on cache eviction or failed preparation.
+pub(super) struct Resident {
+    gpu: GpuCorrelator,
+    mapped: Vec<MappedHostRegion>,
+    pub rings: Rings,
+}
+unsafe impl Send for Resident {}
+
+impl Resident {
+    pub fn reset(&mut self,c:&Contract)->Result<()> {
+        for route in Arc::get_mut(&mut self.rings).context("ring observer still active")? {
+            let b=c.boards.iter().find(|b|b.board_id==route.route.board_id).context("board removed")?;
+            route.delta=i128::from(decimal(&b.common_anchor_sample0)?)-i128::from(decimal(&b.local_anchor_sample0)?);
+            route.anomalies=None;
+            route.rejected_until=Default::default();
+            route.ring.reset_parked()?;
+        }
+        Ok(())
+    }
+}
 impl DataPlane {
     pub fn new(
         c: &Contract,
@@ -808,11 +829,19 @@ impl DataPlane {
         batch: usize,
         memory: xengine_gpu::RingMemory,
     ) -> Result<Self> {
-        let mut gpu = GpuCorrelator::new(batch, c.bins().len(), c.inputs.len())?;
+        let gpu = GpuCorrelator::new(batch, c.bins().len(), c.inputs.len())?;
         let mapped = rings
             .iter()
             .map(|r| r.ring.map_gpu())
             .collect::<Result<Vec<_>>>()?;
+        Self::resume(c,Resident{gpu,mapped,rings},batch,memory)
+    }
+    pub(super) fn park(mut self)->Resident {
+        drop(self.prepared.take());
+        Resident{gpu:self.gpu,mapped:self.mapped,rings:self.rings}
+    }
+    pub(super) fn resume(c:&Contract, resident:Resident,batch:usize,memory:xengine_gpu::RingMemory)->Result<Self>{
+        let Resident{mut gpu,mapped,rings}=resident;
         let inputs: Vec<RingInput> = c
             .inputs
             .iter()
@@ -1378,4 +1407,40 @@ impl DataPlane {
         products(live,view)?;if let Some(l)=live.as_ref(){let mut v=view.lock();v.window_start=l.interval_start();v.window_end=l.mapped_interval_end();}Ok(())
     }
 
+}
+
+#[cfg(all(test,feature="cuda"))]
+#[test]
+#[ignore="native CUDA mapped memory; synthetic DMA cells, no NIC"]
+fn parked_gpu_rebinds_on_a_new_thread_without_carrying_sums() {
+    let (mut c,_) = super::tests::fixture(1,4,0,true);
+    let memory=xengine_gpu::RingMemory::Mapped;
+    xengine_gpu::memory_info(0).unwrap();
+    let rings=allocate_routes(&c,8192,true,|_|Ok(0)).unwrap();
+    let mut data=DataPlane::new(&c,rings,64,memory).unwrap();
+    let ring=&data.rings[0].ring;
+    let pool=ring.pool.as_ref().unwrap();
+    let id=pool.free.try_recv().unwrap() as usize;
+    // Exactly one synthetic cell, exclusively held until the synchronous launch.
+    let payload=unsafe {std::slice::from_raw_parts_mut((pool.base+id*crate::net::CELL+768) as *mut u8,8192)};
+    payload.fill(1);
+    let mut h=Header::new(0,0,0);
+    h.version=8;
+    h.spec_status_flags|=1<<27;
+    ring.push(h,payload).unwrap();
+    let views=[ring.gpu_view(&data.mapped[0])];
+    let (sum,count)=unsafe{data.gpu.correlate_node_rings(&views,&[1],1,&data.inputs,1,memory)}.unwrap();
+    assert!(sum[0]>0 && count[0]==1);
+    let mut resident=data.park();
+    c.observation_id="second".into();
+    c.boards[0].common_anchor_sample0="5000".into();
+    thread::spawn(move ||{
+        xengine_gpu::memory_info(0).unwrap();
+        resident.reset(&c).unwrap();
+        let mut data=DataPlane::resume(&c,resident,64,memory).unwrap();
+        assert!(!data.accumulating && !data.raw_oracle_done && data.next.is_none());
+        assert!(data.rings[0].ring.header_at(0).is_none());
+        let (sum,count)=data.gpu.node_products().unwrap();
+        assert!(sum.iter().all(|&x|x==0) && count.iter().all(|&n|n==0));
+    }).join().unwrap();
 }

@@ -91,6 +91,7 @@ mod affinity;
 mod capacity;
 mod diagnostics;
 mod signal;
+mod resources;
 mod mac_refresh;
 mod mapped;
 mod verbs;
@@ -138,6 +139,7 @@ struct Ownership {
 #[derive(Clone, Serialize, Deserialize)]
 struct IntegrationChange { at:u64, spectra:u64, revision:u64 }
 struct View {
+    parking: resources::Cache,
     signal: signal::Interval,
     signal_latest: Value,
     model_tails: BTreeMap<u16, approvals::ApprovalTail>,
@@ -220,6 +222,7 @@ impl Default for View {
             discarded_preroll: 0,
             user_ring_drops: 0,
             packet_loss_policy: "strict".into(),
+            parking: Default::default(),
             signal: Default::default(), signal_latest: Value::Null,
             pfb_history: Default::default(),
             anomalies: Default::default(),
@@ -403,6 +406,7 @@ fn update_observation_geometry(geom: &mut Value, evidence: &Value) {
     }
 }
 struct Engine {
+    idle: Mutex<resources::Cache>,
     config: Config,
     owner: Mutex<Ownership>,
     view: Arc<Mutex<View>>,
@@ -471,6 +475,7 @@ impl Engine {
         }
         Ok(Arc::new(Self {
             config,
+            idle: Mutex::default(),
             owner: Mutex::new(owner),
             view: Arc::new(Mutex::new(view)),
             pipeline: Mutex::new(None),
@@ -542,6 +547,7 @@ impl Engine {
         Ok(value)
     }
     fn action(&self, op: &str, b: &Value) -> Result<Value> {
+        if op.starts_with("resources/") {return resources::action(self,op,b);}
         if op.starts_with("outputs/") {
             xengine_output::visibility::uuid_bytes(text(b, "operation_id")?)?;
         }
@@ -593,9 +599,11 @@ impl Engine {
             // Ownership survives socket/GPU setup failures; explicit stop reconciles it.
             durable(&self.config.data_root.join("managed-v3-state.json"), &owner)?;
             *self.owner.lock() = owner;
-            match Pipeline::start(&self.config, c, a, self.view.clone()) {
+            let idle=std::mem::take(&mut *self.idle.lock());
+            match Pipeline::start_with(&self.config, c, a, self.view.clone(),idle) {
                 Ok(p) => *self.pipeline.lock() = Some(p),
                 Err(e) => {
+                    self.view.lock().parking=Default::default();
                     fault(&self.view, &format!("{e:#}"));
                     return Err(e);
                 }
@@ -612,7 +620,18 @@ impl Engine {
         }
         if op == "stop" {
             if let Some(mut p) = self.pipeline.lock().take() {
-                p.shutdown(b.clone())?;
+                let began=Instant::now();
+                let result=p.shutdown(b.clone());
+                let cache=std::mem::take(&mut self.view.lock().parking);
+                let drained=result?["drained"]==true;
+                let mut v=self.view.lock();
+                if drained && v.state!="FAULT" && cache.gpu.is_some() && !cache.readers.is_empty() {
+                    *self.idle.lock()=cache;
+                }
+                if v.compute.is_object(){
+                    v.compute["stop_ms"]=json!(began.elapsed().as_secs_f64()*1000.);
+                    v.compute["resources_parked"]=json!(self.idle.lock().gpu.is_some());
+                }
             }
             let mut owner = self.owner.lock();
             owner.active = false;
@@ -692,11 +711,16 @@ fn worker_reply(
 
 impl Pipeline {
     fn shutdown(&mut self, body: Value) -> Result<Value> {
+        let started = Instant::now();
         self.rx_stop.store(true, Ordering::Release);
+        // Join every owner even when another RX thread panicked. Dropping the
+        // remaining JoinHandles here would detach live DMA/compute owners.
+        let mut rx_failed = false;
         for h in self.threads.drain(1..) {
-            h.join().map_err(|_| anyhow!("receive worker panicked"))?;
+            rx_failed |= h.join().is_err();
         }
-        let faulted = self.view.lock().state == "FAULT"
+        let rx_ms = started.elapsed().as_secs_f64() * 1000.;
+        let faulted = rx_failed || self.view.lock().state == "FAULT"
             || self.stop.load(Ordering::Acquire)
             || self.threads.first().is_some_and(|h| h.is_finished());
         let result = if faulted {
@@ -706,13 +730,21 @@ impl Pipeline {
             self.command("stop", body)
         };
         self.stop.store(true, Ordering::Release);
+        let mut compute_failed = false;
         for h in self.threads.drain(..) {
-            h.join().map_err(|_| anyhow!("compute worker panicked"))?;
+            compute_failed |= h.join().is_err();
         }
-        if let Some(h)=self.observer.take() {
-            h.join().map_err(|_| anyhow!("diagnostic worker panicked"))?;
+        let drained_ms = started.elapsed().as_secs_f64() * 1000.;
+        let observer_failed = self.observer.take().is_some_and(|h| h.join().is_err());
+        let mut v = self.view.lock();
+        v.anomalies.finish();
+        if v.compute.is_object() {
+            v.compute["shutdown"] = json!({"rx_ms":rx_ms, "drain_ms":drained_ms-rx_ms,
+                "observer_ms":started.elapsed().as_secs_f64()*1000.-drained_ms});
         }
-        self.view.lock().anomalies.finish();
+        ensure!(!rx_failed,"receive worker panicked");
+        ensure!(!compute_failed,"compute worker panicked");
+        ensure!(!observer_failed,"diagnostic worker panicked");
         result
     }
     fn command(&self, op: &str, body: Value) -> Result<Value> {
@@ -729,12 +761,18 @@ impl Pipeline {
             .map_err(|_| anyhow!("worker command queue unavailable"))?;
         worker_reply(op, rx, Duration::from_secs(15))
     }
-    fn start(
+    #[cfg(test)]
+    fn start(config:&Config,c:Contract,a:Vec<Approval>,view:Arc<Mutex<View>>)->Result<Self>{
+        Self::start_with(config,c,a,view,Default::default())
+    }
+    fn start_with(
         config: &Config,
         mut c: Contract,
         a: Vec<Approval>,
         view: Arc<Mutex<View>>,
+        mut idle:resources::Cache,
     ) -> Result<Self> {
+        let began=Instant::now();
         // Validate against the host's actual permitted CPUs before opening any NIC.
         let science_start=decimal(&c.start_sample0)?;
         // Scientific dumps stay 100/200/500/1000 ms. Durability may lag by one
@@ -766,12 +804,28 @@ impl Pipeline {
         ports.dedup();
         let raw=config.rx_backend=="verbs_raw";
         ensure!(raw || config.rx_backend=="packet_mmap","invalid RX backend");
-        let mut rings = mapped::allocate_rx(&c, config.ring_slots, &a,raw)?;
+        let key=resources::Cache::key(&c,&a.iter().map(|a|(a.board_id,a.payload_format)).collect());
+        let hit=raw && idle.key==key && idle.gpu.is_some();
+        if !hit {idle=Default::default();}
+        if raw {view.lock().parking.key=key;}
+        let mut resident=idle.gpu.take();
+        let mut fresh;
+        let rings=if let Some(data)=resident.as_mut() {
+            data.reset(&c)?;
+            &mut data.rings
+        } else {
+            fresh=mapped::allocate_rx(&c,config.ring_slots,&a,raw)?;
+            &mut fresh
+        };
         let anomalies=view.lock().anomalies.clone();
         let observation=c.observation_id.clone();
         if config.packet_loss_policy=="bounded_missing" {
-            for r in Arc::get_mut(&mut rings).unwrap() {r.anomalies=Some(anomalies.clone());}
+            for r in Arc::get_mut(rings).context("unexpected shared route table")? {r.anomalies=Some(anomalies.clone());}
         }
+        let rings=rings.clone();
+        let ring_ms=began.elapsed().as_secs_f64()*1000.;
+        let nic_start=Instant::now();
+        let fences=resources::Fence::routes(&c,&a,&rings)?;
         let route_keys = rings
             .iter()
             .map(|r| (r.route.board_id, r.route.block_index))
@@ -788,8 +842,10 @@ impl Pipeline {
                 let (members,owners)=&ingress_owners[port_index];
                 if !members.contains(&worker) {continue;}
                 if raw {
-                    let routes=route_keys.iter().enumerate().filter_map(|(i,(b,_))|(boards.contains(b)&&i%workers==worker).then_some(i)).collect();
-                    let socket=verbs::Socket::open(interface,&rings,routes)?;
+                    let routes:Vec<usize>=route_keys.iter().enumerate().filter_map(|(i,(b,_))|(boards.contains(b)&&i%workers==worker).then_some(i)).collect();
+                    let socket=if hit {
+                        idle.readers.remove(&(worker,interface.clone())).context("missing parked reader")?.resume(&rings,&routes)?
+                    } else {verbs::Socket::open(interface,&rings,routes)?};
                     worker_sockets.push((interface.clone(),boards.clone(),socket));
                     continue;
                 }
@@ -820,7 +876,9 @@ impl Pipeline {
         // during that setup can belong to a different SPSC worker. Preserve
         // startup counters, drain those packets before PROBING, then enforce
         // the original strict loss/ownership checks for every admitted packet.
-        thread::sleep(Duration::from_millis(20));
+        if !raw {thread::sleep(Duration::from_millis(20));}
+        ensure!(idle.readers.is_empty(),"unexpected parked reader");
+        let nic_ms=nic_start.elapsed().as_secs_f64()*1000.;
         let mut startup = Vec::new();
         for (worker, ingresses) in sockets.iter_mut().enumerate() {
             for (interface, _, socket) in ingresses {
@@ -872,15 +930,24 @@ impl Pipeline {
                 let capabilities=xengine_gpu::memory_capabilities(cfg.gpu_device)?;
                 let memory=xengine_gpu::RingMemory::select(&cfg.gpu_memory_mode,capabilities)?;
                 ensure!(!raw || memory==xengine_gpu::RingMemory::Mapped,"verbs requires mapped GPU memory");
-                for ring in compute_rings.iter() {ring.ring.prepare_host_pages()?;}
+                let host_start=Instant::now();
+                if !hit {for ring in compute_rings.iter() {ring.ring.prepare_host_pages()?;}}
+                let host_ms=host_start.elapsed().as_secs_f64()*1000.;
+                let gpu_start=Instant::now();
                 c.science["compute"] = json!({"backend":"cuda_integer","memory_mode":memory.name(),"memory_capability_flags":capabilities,"device_index":cfg.gpu_device,"device_name":device.name,"device_uuid":device.uuid.iter().map(|b|format!("{b:02x}")).collect::<String>(),"pci_bus_id":device.pci_bus_id,"evidence":"cuda_runtime_readback","science_qualification":"not_assessed","packet_loss_policy":cfg.packet_loss_policy,"prepare_cpu":cfg.prepare_cpu,"prepared_batches":cfg.prepared_batches,"gpu_batch":cfg.gpu_batch,"lateness_allowance_ms":cfg.pipeline_lag_ms});
-                let mut data=mapped::DataPlane::new(&c,compute_rings,cfg.gpu_batch,memory)?;
+                let mut data=match resident {
+                    Some(data)=>mapped::DataPlane::resume(&c,data,cfg.gpu_batch,memory)?,
+                    None=>mapped::DataPlane::new(&c,compute_rings,cfg.gpu_batch,memory)?,
+                };
+                let gpu_ms=gpu_start.elapsed().as_secs_f64()*1000.;
                 data.configure_streaming(&cfg);
                 data.diagnostics=Some(metrics);
                 c.science["compute"]["startup_warmup"] = json!({"data_origin":"synthetic","valid_inputs":0,"before_rx_admission":true,"science_credited":false});
                 let mut host_pages=crate::net::verify_host_pages(data.rings.iter().map(|r|r.ring.as_ref()))?;
                 host_pages["cuda_registered"]=json!(true);
                 c.science["compute"]["host_pages"]=host_pages;
+                c.science["compute"]["preparation"]=json!({"reused":hit,"rings_ms":ring_ms,"nic_ms":nic_ms,
+                    "host_ms":host_ms,"gpu_ms":gpu_ms,"ready_ms":began.elapsed().as_secs_f64()*1000.});
                 v.lock().compute = c.science["compute"].clone();
                 ready_tx.send(Ok(())).ok();
                 worker(cfg, c, a, v.clone(), s.clone(), WorkerChannels { packets: rx, commands, rx_stop: receiver_stop.clone(), mapped:Some(data) },
@@ -901,14 +968,17 @@ impl Pipeline {
             }
         }
         let (rx_ready_tx, rx_ready_rx) = bounded(workers);
+        let (armed_tx,armed_rx)=bounded(workers);
         let admission = Arc::new(AtomicBool::new(false));
         for (index, mut sockets) in sockets.into_iter().enumerate() {
             let rx_rings = rings.clone();
+            let fences=fences.clone();
             let receiver_stop = rx_stop.clone();
             let compute_stop = stop.clone();
             let view = view.clone();
             let selected = blocks.clone();
             let ready = rx_ready_tx.clone();
+            let armed=armed_tx.clone();
             let admission = admission.clone();
             let ports = ports.clone();
             let cpu = config.rx_cpus[index % config.rx_cpus.len()];
@@ -931,6 +1001,8 @@ impl Pipeline {
                         }
                         if receiver_stop.load(Ordering::Acquire) { return Ok(()); }
                         for (_, _, socket) in &mut sockets { socket.enable_selected(&ports)?; }
+                        armed.send(()).context("admission cancelled")?;
+                        drop(armed);
                         let mut last_affinity_check = Instant::now();
                         let mut last_statistics = Instant::now();
                         let mut science_seen=false;
@@ -994,6 +1066,10 @@ impl Pipeline {
                                         let r = &rx_rings[i];
                                         category="format";
                                         ensure!(headers.len()==r.group_size,"expected {} spectra, got {}",r.group_size,headers.len());
+                                        if !fences[i].accepts(headers) {
+                                            anomalies.reject(&observation,"stale_session",Some(&h),||"session, mapping or PPS epoch mismatch".into());
+                                            return Ok(false);
+                                        }
                                         let common=r.common(h)?;
                                         ensure!(common%stride==science_start%stride,"sample grid expected={} actual={}",science_start%stride,common%stride);
                                         ensure!(h.sample0.checked_add(stride*headers.len() as u64).is_some(),"packet time overflow");
@@ -1095,6 +1171,14 @@ impl Pipeline {
                             q.finish(&rx_rings[i].ring, stride)?;
                             if q.overflow_drops!=before {view.lock().user_ring_drops+=q.overflow_drops-before;}
                         }
+                        if raw && !compute_stop.load(Ordering::Acquire) {
+                            for (interface,_,socket) in sockets {
+                                if let verbs::Socket::Verbs(reader)=socket {
+                                    let parked=reader.park()?;
+                                    view.lock().parking.readers.insert((index,interface),parked);
+                                }
+                            }
+                        }
                         Ok(())
                     })();
                     if let Err(e) = result {
@@ -1121,7 +1205,14 @@ impl Pipeline {
         if !refresh.is_empty() {
             threads.handles.push(mac_refresh::start(refresh, view.clone(), rx_stop.clone(), stop.clone())?);
         }
+        drop(armed_tx);
         admission.store(true,Ordering::Release);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        for _ in 0..workers {
+            armed_rx.recv_deadline(deadline).context("RX flow installation failed")?;
+        }
+        ensure!(!stop.load(Ordering::Acquire) && !rx_stop.load(Ordering::Acquire),"worker failed at admission");
+        view.lock().compute["preparation"]["admitted_ms"]=json!(began.elapsed().as_secs_f64()*1000.);
         // The observer exits when compute drops its sender. Joining either
         // alongside RX workers would block the compute stop command.
         let mut workers=threads.finish();
@@ -1556,7 +1647,10 @@ where
                     }
                     "stop" => {
                         view.lock().state = "DRAINING".into();
-                        if let Some(m) = &mut mapped {
+                        // Before bind_grid there is no science interval to drain.
+                        // A full pre-origin ring can otherwise repeat the same
+                        // unbound probe forever while waiting for a missing route.
+                        if let Some(m) = mapped.as_mut().filter(|_|assembler.is_some()) {
                             while m.poll(
                                 &c,
                                 &packet_approvals,
@@ -1617,6 +1711,12 @@ where
             let failed = result.is_err();
             cmd.reply.send(result.map_err(|e| format!("{e:#}"))).ok();
             if quit && !failed {
+                if config.rx_backend=="verbs_raw" {
+                    if let Some(data)=mapped.take(){
+                        let resident=data.park();
+                        view.lock().parking.gpu=Some(resident);
+                    }
+                }
                 return Ok(());
             }
         }
@@ -1860,7 +1960,7 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
 async fn status(State(e): State<Arc<Engine>>) -> Json<Value> {
     Json(e.status())
 }
-async fn capabilities() -> Json<Value> {
+async fn capabilities(State(e): State<Arc<Engine>>) -> Json<Value> {
     let registry: Value = serde_json::from_str(include_str!("../../../config/contracts/current.json"))
         .expect("compiled contract");
     Json(json!({
@@ -1868,6 +1968,7 @@ async fn capabilities() -> Json<Value> {
         "managed_api":"/api/managed/v4",
         "contract_version":4,
         "spec_input":"t510.spec.v8",
+        "resources":{"schema":"xengine.resources.v1","backend":e.config.rx_backend,"prewarm":e.config.rx_backend=="verbs_raw","online_dsa":false},
         "spectrum_quality":registry["data"]["spectrum_quality"],
         "spec_quantization":{"bits":[16,8,4],"time_count_by_bits":{"16":1,"8":2,"4":4},"scope":"per_board","visibility_units":"wire_counts_squared"},
         "visibility_output":"xengine.visibility.v1","wire_schema":"xengine.visibility.v2","delivery":["best_effort","selective_retransmit"],
@@ -1965,6 +2066,7 @@ fn router(e: Arc<Engine>) -> Router {
         .route("/api/monitor/v1/catalog", get(monitor::get_catalog))
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v4/status", get(status))
+        .route("/api/managed/v4/resources/status", get(resources::status))
         .route("/api/managed/v4/capabilities", get(capabilities))
         .route("/api/managed/v4/outputs", get(outputs))
         .route("/api/managed/v4/record/start", post(record_moved))

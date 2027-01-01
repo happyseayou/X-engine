@@ -122,6 +122,13 @@ impl Contract {
         })
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_structure(true)
+    }
+    /// Idle resource sizing only. Never authorizes a receiver or time grid.
+    pub fn validate_resource_layout(&self) -> Result<()> {
+        self.validate_structure(false)
+    }
+    fn validate_structure(&self, require_clock: bool) -> Result<()> {
         ensure!([3,4].contains(&self.contract_version), "unsupported node contract");
         self.integration_frames()?;
         ensure!(self.contract_version!=4 || self.integration_spectra.is_some(), "v4 requires integration_spectra");
@@ -173,7 +180,7 @@ impl Contract {
                 !b.synchronization_id.is_empty() && b.provenance.is_object(),
                 "missing board provenance"
             );
-            if self.boards.len() > 1 {
+            if require_clock && self.boards.len() > 1 {
                 ensure!(
                     (self.data_origin == "simulator")
                         || (b.time_qualified && self.time_kind != "relative") || commissioning.is_some(),
