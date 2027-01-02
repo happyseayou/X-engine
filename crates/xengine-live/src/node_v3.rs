@@ -407,7 +407,9 @@ fn update_observation_geometry(geom: &mut Value, evidence: &Value) {
         _ => {}
     }
 }
+mod shutdown;
 struct Engine {
+    shutdown_progress: Mutex<shutdown::Progress>,
     idle: Mutex<resources::Cache>,
     config: Config,
     owner: Mutex<Ownership>,
@@ -477,6 +479,7 @@ impl Engine {
         }
         Ok(Arc::new(Self {
             config,
+            shutdown_progress: Mutex::default(),
             idle: Mutex::default(),
             owner: Mutex::new(owner),
             view: Arc::new(Mutex::new(view)),
@@ -509,6 +512,10 @@ impl Engine {
             let mut v: Value = serde_json::from_slice(&fs::read(path)?)?;
             if v["state"] == "PENDING" {
                 v["state"] = json!("UNKNOWN");
+                if v["operation"]=="stop" {
+                    let progress=shutdown::snapshot(self);
+                    if progress["operation_id"]==id {v["progress"]=progress;}
+                }
             }
             Ok(v)
         } else {
@@ -621,11 +628,15 @@ impl Engine {
             );
         }
         if op == "stop" {
+            self.shutdown_progress.lock().begin(text(b,"operation_id")?);
+            let mut confirmed = false;
             if let Some(mut p) = self.pipeline.lock().take() {
                 let began=Instant::now();
-                let result=p.shutdown(b.clone());
+                let result=p.shutdown_tracked(b.clone(),&self.shutdown_progress);
+                if result.is_err(){self.shutdown_progress.lock().finish(None);}
                 let cache=std::mem::take(&mut self.view.lock().parking);
                 let drained=result?["drained"]==true;
+                confirmed=drained;
                 let mut v=self.view.lock();
                 if drained && v.state!="FAULT" && cache.gpu.is_some() && !cache.readers.is_empty() {
                     *self.idle.lock()=cache;
@@ -636,14 +647,20 @@ impl Engine {
                 }
             }
             let mut owner = self.owner.lock();
-            owner.active = false;
+            self.shutdown_progress.lock().phase("RELEASING_RESOURCES");
+            let mut released=owner.clone();
+            released.active = false;
             durable(
                 &self.config.data_root.join("managed-v3-state.json"),
-                &*owner,
-            )?;
+                &released,
+            ).inspect_err(|_|self.shutdown_progress.lock().finish(None))?;
+            *owner=released;
             drop(owner);
             self.view.lock().state = "IDLE".into();
-            return Ok(self.status());
+            self.shutdown_progress.lock().finish(Some(confirmed));
+            let mut result=self.status();
+            result["drained"]=json!(confirmed);
+            return Ok(result);
         }
         ensure!(
             self.view.lock().state != "FAULT",
@@ -709,6 +726,19 @@ fn first_product_deadline(now: Instant, origin: u64, received: u64) -> Result<In
     now.checked_add(lead + Duration::from_secs(3))
         .context("declared start exceeds the host's monotonic clock range")
 }
+// The final window is finite. Waiting for a stop command after reaching
+// its declared end must not turn a valid tail into a receiver fault.
+fn expects_progress(processed: u64, end: u64, stopping: bool) -> bool {
+    !stopping && processed < end
+}
+
+#[test]
+fn watchdog_only_applies_to_open_acquisition_windows() {
+    assert!(expects_progress(99, 100, false));
+    assert!(!expects_progress(100, 100, false));
+    assert!(!expects_progress(99, 100, true));
+}
+
 fn product_progress_stalled(now: Instant, last: Instant, first_deadline: Option<Instant>) -> bool {
     match first_deadline {
         Some(deadline) => now >= deadline,
@@ -716,6 +746,19 @@ fn product_progress_stalled(now: Instant, last: Instant, first_deadline: Option<
     }
 }
 const UNKNOWN_WORKER: &str = "worker outcome unknown; reconcile operation receipt before any retry";
+
+// Carrier packets can continue past a finite receiver window during shutdown.
+fn drain_watermark(latest: u64, stride: u64, end: u64) -> u64 {
+    latest.saturating_add(stride).min(end)
+}
+
+#[test]
+fn finite_drain_respects_both_received_and_contract_limits() {
+    assert_eq!(drain_watermark(40, 8, 100), 48);
+    assert_eq!(drain_watermark(96, 8, 100), 100);
+    assert_eq!(drain_watermark(120, 8, 100), 100);
+    assert_eq!(drain_watermark(u64::MAX, 8, u64::MAX), u64::MAX);
+}
 
 fn worker_reply(
     op: &str,
@@ -734,6 +777,9 @@ fn worker_reply(
 
 impl Pipeline {
     fn shutdown(&mut self, body: Value) -> Result<Value> {
+        self.shutdown_tracked(body,&Mutex::default())
+    }
+    fn shutdown_tracked(&mut self,body:Value,progress:&Mutex<shutdown::Progress>)->Result<Value>{
         let started = Instant::now();
         self.rx_stop.store(true, Ordering::Release);
         // Join every owner even when another RX thread panicked. Dropping the
@@ -742,6 +788,7 @@ impl Pipeline {
         for h in self.threads.drain(1..) {
             rx_failed |= h.join().is_err();
         }
+        progress.lock().phase("DRAINING_COMPUTE");
         let rx_ms = started.elapsed().as_secs_f64() * 1000.;
         let faulted = rx_failed || self.view.lock().state == "FAULT"
             || self.stop.load(Ordering::Acquire)
@@ -753,6 +800,7 @@ impl Pipeline {
             self.command("stop", body)
         };
         self.stop.store(true, Ordering::Release);
+        progress.lock().phase("FINALIZING_OUTPUTS");
         let mut compute_failed = false;
         for h in self.threads.drain(..) {
             compute_failed |= h.join().is_err();
@@ -1474,6 +1522,7 @@ where
     let mut live: Option<Recorder> = None;
     let mut last_packet = Instant::now();
     let mut received = false;
+    let declared_end = decimal(&c.end_sample0)?;
     let mut first_deadline = None;
     let mut last_affinity_check = Instant::now();
     let verify_affinity = view.lock().thread_affinity.contains_key("compute");
@@ -1491,7 +1540,8 @@ where
         if assembler.is_some() {
             let v = view.lock();
             if v.rows > 0 || v.processed>v.origin.unwrap_or(u64::MAX) { first_deadline = None; }
-            ensure!(!product_progress_stalled(Instant::now(), v.last, first_deadline),
+            ensure!(!expects_progress(v.processed, declared_end, rx_stop.load(Ordering::Acquire))
+                    || !product_progress_stalled(Instant::now(), v.last, first_deadline),
                 "no advancing base products for three seconds after the declared start");
         }
         if stop.load(Ordering::Acquire) {
@@ -1679,6 +1729,7 @@ where
                         // A full pre-origin ring can otherwise repeat the same
                         // unbound probe forever while waiting for a missing route.
                         if let Some(m) = mapped.as_mut().filter(|_|assembler.is_some()) {
+                            let mut guard = shutdown::DrainGuard::default();
                             while m.poll(
                                 &c,
                                 &packet_approvals,
@@ -1687,7 +1738,15 @@ where
                                 &mut live,
                                 &view,
                                 true,
-                            )? {}
+                            )? {
+                                let mut v=view.lock();
+                                if !guard.advancing(v.latest,v.processed) {
+                                    v.outputs.finish(EndReason::ReceiverFault);
+                                    v.error=Some("mapped drain stalled; incomplete tail".to_owned());
+                                    v.state="FAULT".into();
+                                    return Ok(json!({"state":"FAULT","drained":false,"reason":"DRAIN_STALLED"}));
+                                }
+                            }
                         }
                         while let Ok(p) = packets.try_recv() {
                             accept_packet(
@@ -1705,7 +1764,7 @@ where
                         // RX workers have stopped before this command. Drain all accepted packets,
                         // then publish only complete base intervals; a sub-base tail is explicit.
                         if c.integration_spectra.is_some() {if let Some(m)=&mut mapped {m.seal_partial(&mut live,&view,"stopped")?;}}
-                        let watermark = view.lock().latest.saturating_add(probe.stride);
+                        let watermark = drain_watermark(view.lock().latest, probe.stride, declared_end);
                         if let Some(a) = &mut assembler {
                             let frames = a.drain_before(watermark)?;
                             if c.integration_spectra.is_some() && mapped.is_none() {
@@ -1739,6 +1798,7 @@ where
             let failed = result.is_err();
             cmd.reply.send(result.map_err(|e| format!("{e:#}"))).ok();
             if quit && !failed {
+                if view.lock().state=="FAULT"{return Ok(())}
                 if config.rx_backend=="verbs_raw" {
                     if let Some(data)=mapped.take(){
                         let resident=data.park();
@@ -1766,6 +1826,7 @@ where
             Ok(p) => p,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if received && assembler.is_some() && last_packet.elapsed() > Duration::from_secs(3)
+                    && expects_progress(view.lock().processed, declared_end, rx_stop.load(Ordering::Acquire))
                 {
                     bail!("all node input stopped; no data-time cutoff can be inferred")
                 };
@@ -2094,6 +2155,7 @@ fn router(e: Arc<Engine>) -> Router {
         .route("/api/monitor/v1/catalog", get(monitor::get_catalog))
         .route("/api/monitor/v1/snapshot", get(monitor::snapshot))
         .route("/api/managed/v4/status", get(status))
+        .route("/api/managed/v4/stop/progress", get(shutdown::status))
         .route("/api/managed/v4/resources/check", post(resources::check))
         .route("/api/managed/v4/resources/status", get(resources::status))
         .route("/api/managed/v4/capabilities", get(capabilities))
@@ -2197,8 +2259,9 @@ fn release_timed_out_stop(config: &Config, id: &str) -> Result<Value> {
     )?)?;
     let body = json!({"operation_id":id,"observation_id":c.observation_id,
                       "owner_generation":c.owner_generation});
-    ensure!(receipt["operation_id"] == id && receipt["state"] == "UNKNOWN"
-        && receipt["result"]["error"] == UNKNOWN_WORKER
+    ensure!(receipt["operation_id"] == id &&
+        ((receipt["state"] == "UNKNOWN" && receipt["result"]["error"] == UNKNOWN_WORKER)
+          || (receipt["state"] == "PENDING" && receipt["operation"]=="stop" && receipt["result"].is_null()))
         && receipt["request_sha256"] == digest(&json!({"operation":"stop","body":body})),
         "no matching timed-out stop for current owner");
     let evidence = json!({"request":body,"original_receipt":receipt,"drain_confirmed":false,
@@ -3078,7 +3141,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_stop_requires_exact_owner_and_final_unknown_receipt() {
+    fn offline_stop_requires_exact_owner_and_stop_receipt() {
         let dir = root("offline-stop");
         let e = Engine::new(Config { data_root: dir.clone(), ..Default::default() }).unwrap();
         let (c, approvals) = fixture(1, 1, 0, true);
@@ -3099,6 +3162,19 @@ mod tests {
         assert_eq!(release_timed_out_stop(&e.config, "s").unwrap()["drain_confirmed"], false);
         assert_eq!(e.receipt("s").unwrap(), r);
         assert!(release_timed_out_stop(&e.config, "s").is_err());
+        let mut owner: Ownership = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        owner.active = true;
+        durable(&path, &owner).unwrap();
+        r["state"] = json!("PENDING");
+        r["result"] = Value::Null;
+        r["operation"] = json!("approve");
+        durable(&e.operation_path("s"), &r).unwrap();
+        assert!(release_timed_out_stop(&e.config, "s").is_err());
+        r["operation"] = json!("stop");
+        durable(&e.operation_path("s"), &r).unwrap();
+        assert_eq!(release_timed_out_stop(&e.config, "s").unwrap()["drain_confirmed"], false);
+        let saved: Value = serde_json::from_slice(&fs::read(e.operation_path("s")).unwrap()).unwrap();
+        assert_eq!(saved, r);
         drop(lock);
         fs::remove_dir_all(dir).unwrap();
     }
